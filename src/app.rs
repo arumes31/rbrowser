@@ -54,6 +54,8 @@ struct Tab {
     loader_gen: Option<u64>,
     /// When the tab was last the selected one; drives unloading.
     last_active: Instant,
+    /// Tests only: added to the idle time.
+    idle_bonus: Duration,
     /// Unloaded: no engine page; selecting the tab opens `initial_url` again.
     discarded: bool,
 }
@@ -98,7 +100,7 @@ pub struct BrowserApp {
     import_sources: Option<Vec<crate::import::Source>>,
     import_status: Option<String>,
     settings: Settings,
-    unload_checked: Instant,
+    unload_checked: Option<Instant>,
 }
 
 impl BrowserApp {
@@ -133,7 +135,7 @@ impl BrowserApp {
             import_sources: None,
             import_status: None,
             settings: Settings::open(profile.as_deref()),
-            unload_checked: Instant::now(),
+            unload_checked: Some(Instant::now()),
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -206,13 +208,13 @@ impl BrowserApp {
             return;
         }
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.last_active = Instant::now();
+            (t.last_active, t.idle_bonus) = (Instant::now(), Duration::ZERO);
         }
         if let Some(s) = self.tabs.get(self.active).and_then(|t| t.session.clone()) {
             self.cdp.send("Page.stopScreencast", json!({}), Some(&s));
         }
         self.active = index;
-        self.tabs[index].last_active = Instant::now();
+        (self.tabs[index].last_active, self.tabs[index].idle_bonus) = (Instant::now(), Duration::ZERO);
         if self.tabs[index].discarded {
             self.tabs[index].discarded = false;
             let id = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
@@ -255,6 +257,9 @@ impl BrowserApp {
     fn navigate(&mut self, input: &str) {
         let Some(url) = normalize_url(input) else { return };
         self.url_text = url.clone();
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.initial_url = url.clone();
+        }
         self.send_active("Page.navigate", json!({ "url": url }));
         self.focus_page_later();
     }
@@ -340,7 +345,7 @@ impl BrowserApp {
                 if self.viewport != (0, 0) {
                     self.set_metrics(&session);
                 }
-                let url = std::mem::take(&mut self.tabs[index].initial_url);
+                let url = self.tabs[index].initial_url.clone();
                 if url != "about:blank" && !url.is_empty() {
                     self.cdp.send("Page.navigate", json!({ "url": url }), Some(&session));
                 }
@@ -354,10 +359,14 @@ impl BrowserApp {
                 }
             }
             Pending::MediaCheck(key) => {
-                let playing = result["result"]["value"].as_bool().unwrap_or(true); // unsure: keep it
                 let Some(i) = self.tabs.iter().position(|t| t.key == key) else { return };
-                if playing && self.settings.keep_tabs_playing_media {
-                    self.tabs[i].last_active = Instant::now();
+                let v = &result["result"]["value"];
+                // Anything but a clear answer keeps the tab.
+                let keep = !v.is_object()
+                    || v["media"].as_bool().unwrap_or(true) && self.settings.keep_tabs_playing_media
+                    || v["form"].as_bool().unwrap_or(true) && self.settings.keep_tabs_with_unsaved_forms;
+                if keep {
+                    (self.tabs[i].last_active, self.tabs[i].idle_bonus) = (Instant::now(), Duration::ZERO);
                 } else if i != self.active && self.idle_too_long(&self.tabs[i]) {
                     self.discard(i);
                 }
@@ -452,15 +461,15 @@ impl BrowserApp {
 
     fn idle_too_long(&self, tab: &Tab) -> bool {
         let minutes = self.settings.unload_tabs_after_minutes;
-        minutes > 0 && tab.last_active.elapsed() >= Duration::from_secs(minutes * 60)
+        minutes > 0 && tab.last_active.elapsed() + tab.idle_bonus >= Duration::from_secs(minutes * 60)
     }
 
     /// Unloads background tabs that were not used for `unload_tabs_after_minutes`.
     fn unload_idle_tabs(&mut self) {
-        if self.unload_checked.elapsed() < Duration::from_secs(10) {
+        if self.unload_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
             return;
         }
-        self.unload_checked = Instant::now();
+        self.unload_checked = Some(Instant::now());
         let waiting: Vec<u64> = self.pending.values().filter_map(|p| if let Pending::MediaCheck(k) = p { Some(*k) } else { None }).collect();
         for i in 0..self.tabs.len() {
             let tab = &self.tabs[i];
@@ -468,8 +477,8 @@ impl BrowserApp {
                 continue;
             }
             let Some(session) = tab.session.clone() else { continue };
-            // shortcut: Web Audio without a media element is not detected; add an AudioContext hook when the engine has audio.
-            let expression = "[...document.querySelectorAll('video, audio')].some(m => !m.paused && !m.ended)";
+            // shortcut: media in iframes, detached `new Audio()` and Web Audio are not seen; ask the engine per tab once it plays media.
+            let expression = UNLOAD_CHECK;
             let id = self.cdp.send("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true }), Some(&session));
             self.pending.insert(id, Pending::MediaCheck(tab.key));
         }
@@ -486,7 +495,7 @@ impl BrowserApp {
         if let Some(s) = tab.session.take() {
             self.interceptor.blocker.forget(&s);
         }
-        if !tab.url.is_empty() {
+        if !tab.url.is_empty() && tab.url != "about:blank" {
             tab.initial_url = tab.url.clone();
         }
         tab.discarded = true;
@@ -501,7 +510,7 @@ impl BrowserApp {
     /// For tests and the settings file: minutes before background tabs unload (0 = never).
     pub fn set_unload_after_minutes(&mut self, minutes: u64) {
         self.settings.unload_tabs_after_minutes = minutes;
-        self.unload_checked = Instant::now() - Duration::from_secs(60);
+        self.unload_checked = None;
     }
 
     /// For tests: pretend every background tab was last used this long ago.
@@ -509,10 +518,20 @@ impl BrowserApp {
         let active = self.active;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if i != active {
-                t.last_active -= by;
+                t.idle_bonus += by;
             }
         }
-        self.unload_checked = Instant::now() - Duration::from_secs(60);
+        self.unload_checked = None;
+    }
+
+    /// For tests: navigates the selected tab, as typing in the address bar does.
+    pub fn open_url_in_active(&mut self, url: &str) {
+        self.navigate(url);
+    }
+
+    /// For tests: (url, unloaded) of every tab.
+    pub fn tab_summary(&self) -> Vec<(String, bool)> {
+        self.tabs.iter().map(|t| (t.url.clone(), t.discarded)).collect()
     }
 
     /// Obscura reports titles only on load, not when scripts change `document.title`.
@@ -1100,9 +1119,6 @@ impl BrowserApp {
                 chosen = Some(crate::import::Source { name: "HTML file".into(), path, kind: crate::import::Kind::Html });
             }
         }
-        if let Some(status) = &self.import_status {
-            ui.weak(status);
-        }
         if let Some(s) = chosen {
             let folder = format!("Imported from {}", s.name);
             self.import_status = Some(match crate::import::read(&s) {
@@ -1132,28 +1148,45 @@ impl BrowserApp {
             ui.weak("No bookmarks yet");
         }
         let mut open = None;
-        let pick = |ui: &mut egui::Ui, i: usize, b: &crate::bookmarks::Bookmark, open: &mut Option<(usize, bool)>| {
+        let mut delete = None;
+        let mut delete_folder = None;
+        let pick = |ui: &mut egui::Ui, i: usize, b: &crate::bookmarks::Bookmark, open: &mut Option<(usize, bool)>, delete: &mut Option<usize>| {
             let r = ui.add(egui::Button::new(truncate(&b.title, 48)).truncate()).on_hover_text(&b.url);
             if r.clicked() {
                 *open = Some((i, false));
             } else if r.middle_clicked() {
                 *open = Some((i, true));
             }
+            r.context_menu(|ui| {
+                if ui.button("Delete").clicked() {
+                    *delete = Some(i);
+                }
+            });
         };
         for folder in self.bookmarks.folders() {
             ui.menu_button(format!("📁 {folder}"), |ui| {
+                if ui.button("Delete this folder").clicked() {
+                    delete_folder = Some(folder.clone());
+                }
+                ui.separator();
                 egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
                     for (i, b) in self.bookmarks.items.iter().enumerate().filter(|(_, b)| b.folder == folder) {
-                        pick(ui, i, b, &mut open);
+                        pick(ui, i, b, &mut open, &mut delete);
                     }
                 });
             });
         }
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
             for (i, b) in self.bookmarks.items.iter().enumerate().filter(|(_, b)| b.folder.is_empty()) {
-                pick(ui, i, b, &mut open);
+                pick(ui, i, b, &mut open, &mut delete);
             }
         });
+        if let Some(i) = delete {
+            self.bookmarks.remove(i);
+        }
+        if let Some(f) = delete_folder {
+            self.bookmarks.remove_folder(&f);
+        }
         ui.separator();
         ui.menu_button("Import bookmarks", |ui| self.import_menu(ui));
         if let Some((i, new_tab)) = open {
@@ -1286,6 +1319,18 @@ impl BrowserApp {
             .show(ui, |ui| self.page(ui));
 
         self.addons_window(&ctx);
+        if let Some(msg) = self.import_status.clone() {
+            egui::Area::new(egui::Id::unique("import-status")).anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -16.0)).show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(msg);
+                        if ui.button("OK").clicked() {
+                            self.import_status = None;
+                        }
+                    });
+                });
+            });
+        }
 
         let title = match self.tabs.get(self.active) {
             Some(t) if !t.title.is_empty() => format!("{} — rBrowser", t.title),
@@ -1297,6 +1342,22 @@ impl BrowserApp {
         }
     }
 }
+
+/// Asked before unloading a tab: is it playing media, or holding form input not yet sent?
+/// Compares with the HTML attributes, not `defaultValue`/`defaultChecked`: Obscura lacks those.
+const UNLOAD_CHECK: &str = "(() => {
+  const media = [...document.querySelectorAll('video, audio')].some(m => !m.paused && !m.ended);
+  const form = [...document.querySelectorAll('input, textarea, select')].some(e => {
+    if (e.tagName === 'SELECT') {
+      const d = [...e.options].findIndex(o => o.hasAttribute('selected'));
+      return e.selectedIndex !== (d < 0 ? (e.multiple ? -1 : 0) : d);
+    }
+    if (e.type === 'checkbox' || e.type === 'radio') return e.checked !== e.hasAttribute('checked');
+    if (['hidden', 'submit', 'button', 'reset', 'image'].includes(e.type)) return false;
+    return e.value !== (e.tagName === 'TEXTAREA' ? e.textContent : e.getAttribute('value') ?? '');
+  });
+  return { media, form };
+})()";
 
 fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Tab {
     Tab {
@@ -1315,6 +1376,7 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         loader_id: None,
         loader_gen: None,
         last_active: Instant::now(),
+        idle_bonus: Duration::ZERO,
         discarded: false,
     }
 }

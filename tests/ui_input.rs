@@ -186,18 +186,26 @@ fn idle_background_tabs_unload_unless_playing_and_reload_when_selected() {
         h.app.age_background_tabs(std::time::Duration::from_secs(16 * 60));
         h.frame(vec![]);
         let sent = h.sent();
-        let check = sent.iter().find(|m| m["method"] == "Runtime.evaluate" && m["sessionId"] == "s1" && m["params"]["expression"].as_str().unwrap().contains("video")).cloned();
-        assert!(!sent.iter().any(|m| m["sessionId"] == "s2" && m["method"] == "Runtime.evaluate" && m["params"]["expression"].as_str().unwrap().contains("video")), "the active tab is never unloaded");
+        let check = sent.iter().find(|m| m["method"] == "Runtime.evaluate" && m["sessionId"] == "s1" && m["params"]["expression"].as_str().unwrap().contains("textarea")).cloned();
+        assert!(!sent.iter().any(|m| m["sessionId"] == "s2" && m["method"] == "Runtime.evaluate" && m["params"]["expression"].as_str().unwrap().contains("textarea")), "the active tab is never unloaded");
         check.expect("media check for the idle tab")
     };
     let check = media_check(&mut h);
-    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "boolean", "value": true } } }));
+    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "object", "value": { "media": true, "form": false } } } }));
     h.frame(vec![]);
     assert!(!h.sent().iter().any(|m| m["method"] == "Target.closeTarget"), "a playing tab must stay loaded");
+    let check = media_check(&mut h);
+    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "object", "value": { "media": false, "form": true } } } }));
+    h.frame(vec![]);
+    assert!(!h.sent().iter().any(|m| m["method"] == "Target.closeTarget"), "a tab with unsent form input must stay loaded");
+    let check = media_check(&mut h);
+    h.engine(json!({ "id": check["id"], "exceptionDetails": {}, "result": { "result": { "type": "undefined" } } }));
+    h.frame(vec![]);
+    assert!(!h.sent().iter().any(|m| m["method"] == "Target.closeTarget"), "an unclear answer keeps the tab");
 
     // Idle and silent: its page is closed, the tab stays.
     let check = media_check(&mut h);
-    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "boolean", "value": false } } }));
+    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "object", "value": { "media": false, "form": false } } } }));
     h.frame(vec![]);
     let sent = h.sent();
     assert!(sent.iter().any(|m| m["method"] == "Target.closeTarget" && m["params"]["targetId"] == "t1"), "{sent:#?}");
@@ -214,4 +222,29 @@ fn idle_background_tabs_unload_unless_playing_and_reload_when_selected() {
     h.frame(vec![]);
     let sent = h.sent();
     assert!(sent.iter().any(|m| m["method"] == "Page.navigate" && m["sessionId"] == "s3" && m["params"]["url"] == "https://example.com/page"), "{sent:#?}");
+}
+
+#[test]
+fn a_tab_unloaded_before_its_page_loaded_comes_back_with_the_requested_url() {
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let mut h = Harness::new(); // navigated to https://example.com/, but the engine never reported it
+    h.frame(vec![key(egui::Key::T, Modifiers::CTRL)]);
+    let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").unwrap();
+    h.engine(json!({ "id": create["id"], "result": { "targetId": "t2" } }));
+    h.frame(vec![]);
+    h.app.set_unload_after_minutes(1);
+    h.app.age_background_tabs(std::time::Duration::from_secs(120));
+    h.frame(vec![]);
+    let check = h.sent().into_iter().find(|m| m["method"] == "Runtime.evaluate" && m["sessionId"] == "s1").unwrap();
+    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "object", "value": { "media": false, "form": false } } } }));
+    h.frame(vec![]);
+    assert_eq!(h.app.tab_summary()[0].1, true, "unloaded");
+    h.frame(vec![key(egui::Key::Tab, Modifiers::CTRL)]);
+    let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").unwrap();
+    h.engine(json!({ "id": create["id"], "result": { "targetId": "t3" } }));
+    h.frame(vec![]);
+    let attach = h.sent().into_iter().find(|m| m["method"] == "Target.attachToTarget" && m["params"]["targetId"] == "t3").unwrap();
+    h.engine(json!({ "id": attach["id"], "result": { "sessionId": "s3" } }));
+    h.frame(vec![]);
+    assert!(h.sent().iter().any(|m| m["method"] == "Page.navigate" && m["sessionId"] == "s3" && m["params"]["url"] == "https://example.com/"));
 }

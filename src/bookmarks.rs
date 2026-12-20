@@ -79,6 +79,12 @@ impl Bookmarks {
         added
     }
 
+    /// Deletes a folder and every bookmark in it (undoes an import).
+    pub fn remove_folder(&mut self, folder: &str) {
+        self.items.retain(|b| b.folder != folder);
+        self.save();
+    }
+
     /// Folder names in first-seen order (toolbar bookmarks excluded).
     pub fn folders(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -119,7 +125,12 @@ mod tests {
         assert_eq!(added, 1, "already bookmarked URLs are skipped");
         assert_eq!(reloaded.folders(), ["Imported from Chrome"]);
         let again = Bookmarks::open(Some(path.clone()));
-        assert_eq!(again.items[1], Bookmark { title: "https://docs.rs/".into(), url: "https://docs.rs/".into(), folder: "Imported from Chrome".into() });
+        let mut again = again;
+        again.remove_folder("Imported from Chrome");
+        assert_eq!(again.items.len(), 1);
+        let again = Bookmarks::open(Some(path.clone()));
+        assert_eq!(again.items.len(), 1, "folder removal is saved");
+        assert_eq!(reloaded.items[1], Bookmark { title: "https://docs.rs/".into(), url: "https://docs.rs/".into(), folder: "Imported from Chrome".into() });
 
         std::fs::write(&path, "not json").unwrap();
         assert!(Bookmarks::open(Some(path.clone())).items.is_empty());

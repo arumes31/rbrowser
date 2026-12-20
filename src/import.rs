@@ -5,6 +5,8 @@
 //! - Firefox keeps them in `places.sqlite`. The file is locked while Firefox runs, so it is
 //!   copied (with its `-wal` journal) before reading.
 //! - Every browser can export the Netscape bookmark HTML format.
+//!
+//! The source's own folders are not kept: everything lands in one "Imported from ..." folder.
 
 use crate::bookmarks::Bookmark;
 use serde_json::Value;
@@ -43,8 +45,8 @@ pub fn detect() -> Vec<Source> {
     }
     if let Some(roaming) = &roaming {
         for (name, dir) in [("Opera", r"Opera Software\Opera Stable"), ("Opera GX", r"Opera Software\Opera GX Stable")] {
-            let file = roaming.join(dir).join("Bookmarks");
-            if file.is_file() {
+            // Older Opera keeps the file at the top, newer in a Default profile folder.
+            if let Some(file) = [roaming.join(dir).join("Bookmarks"), roaming.join(dir).join(r"Default\Bookmarks")].into_iter().find(|f| f.is_file()) {
                 found.push(Source { name: name.into(), path: file, kind: Kind::ChromiumJson });
             }
         }
@@ -258,10 +260,18 @@ mod tests {
         )
         .unwrap();
         drop(db);
+        // Like a running Firefox: WAL mode, the newest bookmark only in the -wal file, the database still open.
+        let live = rusqlite::Connection::open(&path).unwrap();
+        live.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             INSERT INTO moz_places VALUES (4, 'https://only-in-wal.test/');
+             INSERT INTO moz_bookmarks VALUES (14, 1, 4, 10, 3, 'WAL');").unwrap();
+        assert!(dir.join("places.sqlite-wal").metadata().unwrap().len() > 0);
         let items = read(&Source { name: "Firefox".into(), path: path.clone(), kind: Kind::FirefoxPlaces }).unwrap();
+        drop(live);
         assert_eq!(items, vec![
             Bookmark { title: "Mozilla".into(), url: "https://www.mozilla.org/".into(), folder: String::new() },
             Bookmark { title: String::new(), url: "https://untitled.test/".into(), folder: String::new() },
+            Bookmark { title: "WAL".into(), url: "https://only-in-wal.test/".into(), folder: String::new() },
         ]);
         let _ = std::fs::remove_dir_all(&dir);
     }

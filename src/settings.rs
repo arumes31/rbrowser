@@ -13,11 +13,13 @@ pub struct Settings {
     pub unload_tabs_after_minutes: u64,
     /// Never unload a tab whose page is playing video or audio.
     pub keep_tabs_playing_media: bool,
+    /// Never unload a tab with typed form input that was not sent yet.
+    pub keep_tabs_with_unsaved_forms: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true }
+        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true }
     }
 }
 
