@@ -2,6 +2,8 @@
 //! reserved origin and lets everything else through. Every paused request must get an
 //! answer, or the page hangs.
 
+use crate::blocker::Blocker;
+use std::sync::Arc;
 use crate::addons::{EXT_ORIGIN_SUFFIX, safe_join};
 use base64::Engine as _;
 use serde_json::{Value, json};
@@ -13,11 +15,12 @@ use std::sync::RwLock;
 pub struct Interceptor {
     /// Add-on origin host (`x1234…`) -> its folder.
     pub ext_dirs: RwLock<HashMap<String, PathBuf>>,
+    pub blocker: Arc<Blocker>,
 }
 
 impl Interceptor {
     /// The CDP command (method, params) that answers a `Fetch.requestPaused` event.
-    pub fn answer(&self, params: &Value) -> (&'static str, Value) {
+    pub fn answer(&self, session: &str, params: &Value) -> (&'static str, Value) {
         let id = params["requestId"].clone();
         let url = params["request"]["url"].as_str().unwrap_or_default();
         if let Some(response) = self.extension_file(url) {
@@ -35,6 +38,21 @@ impl Interceptor {
                     "body": base64::engine::general_purpose::STANDARD.encode(body),
                 }),
             );
+        }
+        if self.blocker.should_block(session, params) {
+            if let Some(js) = crate::blocker::surrogate(url) {
+                // Pages that wait for a blocked ad library get a no-op stand-in instead.
+                return (
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": id,
+                        "responseCode": 200,
+                        "responseHeaders": [{ "name": "Content-Type", "value": "text/javascript" }],
+                        "body": base64::engine::general_purpose::STANDARD.encode(js),
+                    }),
+                );
+            }
+            return ("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }));
         }
         ("Fetch.continueRequest", json!({ "requestId": id }))
     }
@@ -90,7 +108,7 @@ mod tests {
         std::fs::write(dir.join("img/a b.svg"), "<svg/>").unwrap();
         let i = Interceptor::default();
         i.ext_dirs.write().unwrap().insert("xabc".into(), dir.clone());
-        let ask = |url: &str| i.answer(&json!({ "requestId": "r1", "request": { "url": url } }));
+        let ask = |url: &str| i.answer("s", &json!({ "requestId": "r1", "request": { "url": url } }));
 
         let (m, p) = ask("https://xabc.ext.rbrowser.invalid/img/a%20b.svg");
         assert_eq!((m, p["responseCode"].as_u64()), ("Fetch.fulfillRequest", Some(200)));

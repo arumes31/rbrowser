@@ -392,7 +392,16 @@ impl BrowserApp {
                             tab.url = url.to_string();
                         }
                     }
-                    let key = tab.key;
+                    let (key, url) = (tab.key, tab.url.clone());
+                    let css = (main && v["method"] == "Page.frameNavigated").then(|| self.interceptor.blocker.cosmetic_css(&url)).flatten();
+                    if let Some(css) = css {
+                        // Element hiding; waits for <html> because Obscura commits before parsing.
+                        let expression = format!(
+                            "(function f(){{var r=document.documentElement;if(!r)return setTimeout(f,0);var s=document.createElement('style');s.textContent={};r.appendChild(s)}})()",
+                            Value::String(css)
+                        );
+                        self.cdp.send("Runtime.evaluate", json!({ "expression": expression }), Some(&session));
+                    }
                     let id = self.cdp.send("Page.getNavigationHistory", json!({}), Some(&session));
                     self.pending.insert(id, Pending::History(key));
                 }
@@ -423,7 +432,8 @@ impl BrowserApp {
         self.cdp.send("Runtime.addBinding", json!({ "name": "__rb_ext" }), Some(session));
         self.cdp.send(
             "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": format!("*{}/*", crate::addons::EXT_ORIGIN_SUFFIX), "requestStage": "Request" }] }),
+            // Every request: add-on files are served and ads blocked on the CDP I/O thread.
+            json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }),
             Some(session),
         );
         self.register_loader(index);
@@ -813,7 +823,7 @@ impl BrowserApp {
             }
             ui.add_space(4.0);
 
-            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 76.0, 32.0), Sense::hover());
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 112.0, 32.0), Sense::hover());
             let edit_id = egui::Id::unique("urlbar");
             let focused = ui.memory(|m| m.has_focus(edit_id));
             ui.painter().rect(field, CornerRadius::same(4), FIELD_BG, Stroke::new(if focused { 2.0 } else { 0.0 }, ACCENT), StrokeKind::Inside);
@@ -863,6 +873,40 @@ impl BrowserApp {
             }
 
             ui.add_space(4.0);
+            let blocker = self.interceptor.blocker.clone();
+            let session = self.tabs.get(self.active).and_then(|t| t.session.clone()).unwrap_or_default();
+            let blocked = blocker.blocked_count(&session);
+            let host = self.tabs.get(self.active).and_then(|t| url::Url::parse(&t.url).ok()?.host_str().map(String::from));
+            let active = blocker.enabled() && !host.as_deref().is_some_and(|h| blocker.site_allowed(h));
+            let tip = if active { format!("Ad blocker: {blocked} blocked on this page") } else { "Ad blocker is off here".into() };
+            let shield = icon_button(ui, if active { Icon::Shield } else { Icon::ShieldOff }, true, &tip);
+            if active && blocked > 0 {
+                let r = shield.rect;
+                let text = if blocked > 99 { "99+".to_string() } else { blocked.to_string() };
+                let badge = Rect::from_center_size(pos2(r.right() - 8.0, r.bottom() - 8.0), vec2(6.0 + 6.0 * text.len() as f32, 13.0));
+                ui.painter().rect_filled(badge, CornerRadius::same(6), ACCENT);
+                ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(9.5), STRIP_BG);
+            }
+            egui::Popup::menu(&shield).show(|ui| {
+                ui.set_min_width(260.0);
+                let mut on = blocker.enabled();
+                if ui.checkbox(&mut on, "Block ads and trackers").changed() {
+                    blocker.set_enabled(on);
+                }
+                if let Some(h) = &host {
+                    let mut off = blocker.site_allowed(h);
+                    if ui.add_enabled(on, egui::Checkbox::new(&mut off, format!("Off for {h}"))).changed() {
+                        blocker.set_site_allowed(h, off);
+                    }
+                }
+                ui.separator();
+                ui.weak(blocker.status.lock().map(|s| s.clone()).unwrap_or_default());
+                if ui.button("Update filter lists").clicked() {
+                    let b = blocker.clone();
+                    std::thread::spawn(move || b.refresh(true));
+                }
+                ui.weak("Changes apply on the next page load.");
+            });
             if icon_button(ui, Icon::Puzzle, true, "Add-ons (Ctrl+Shift+A)").clicked() {
                 self.addons_open = !self.addons_open;
             }
@@ -1160,7 +1204,7 @@ fn key_info(key: Key) -> Option<(&'static str, &'static str, u32)> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Icon {
     Back,
     Forward,
@@ -1171,6 +1215,8 @@ enum Icon {
     StarFilled,
     Library,
     Puzzle,
+    Shield,
+    ShieldOff,
 }
 
 fn icon_button(ui: &mut egui::Ui, kind: Icon, enabled: bool, tooltip: &str) -> egui::Response {
@@ -1234,6 +1280,21 @@ fn icon(p: &egui::Painter, r: Rect, kind: Icon, color: Color32) {
                 p.line_segment([pos2(x, r.bottom()), pos2(x, r.bottom() - r.height() * h)], s);
             }
             p.line_segment([pos2(r.right() - 4.0, r.bottom()), pos2(r.right(), r.top() + 2.0)], s);
+        }
+        Icon::Shield | Icon::ShieldOff => {
+            let q = r.expand(1.0);
+            let pts = vec![
+                pos2(q.center().x, q.top()),
+                pos2(q.right(), q.top() + 2.5),
+                pos2(q.right() - 0.5, q.center().y + 1.0),
+                pos2(q.center().x, q.bottom()),
+                pos2(q.left() + 0.5, q.center().y + 1.0),
+                pos2(q.left(), q.top() + 2.5),
+            ];
+            p.add(egui::Shape::closed_line(pts, s));
+            if kind == Icon::ShieldOff {
+                p.line_segment([q.left_bottom(), q.right_top()], s);
+            }
         }
         Icon::Puzzle => {
             let q = r.shrink(1.0);

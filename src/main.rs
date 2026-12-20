@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window in release
 
 use eframe::egui;
+use rbrowser::blocker::Blocker;
 use rbrowser::intercept::Interceptor;
 use rbrowser::{app, cdp, engine, store};
 use std::sync::Arc;
@@ -33,7 +34,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
-            let interceptor = Arc::new(Interceptor::default());
+            let interceptor = Arc::new(Interceptor { blocker: Blocker::open(profile.as_deref()), ..Default::default() });
             let connected = started.and_then(|e| cdp::connect(e.port, &e.token, interceptor.clone(), move || ctx.request_repaint()));
             Ok(match connected {
                 Ok((cdp, rx)) => {

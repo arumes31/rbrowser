@@ -108,13 +108,18 @@ pub fn connect(
                     busy = true;
                     let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                     if trace() && v["method"] != "Page.screencastFrame" {
-                        eprintln!("<- {}", text.chars().take(400).collect::<String>());
+                        eprintln!("<- {}", text.chars().take(trace_len()).collect::<String>());
                     }
                     if v["method"] == "Fetch.requestPaused" {
                         // Answered here, not on the UI thread: a paused request blocks the page.
-                        let (method, params) = interceptor.answer(&v["params"]);
+                        let (method, params) = interceptor.answer(v["sessionId"].as_str().unwrap_or_default(), &v["params"]);
                         acker.send(method, params, v["sessionId"].as_str());
                         continue;
+                    }
+                    if v["method"] == "Page.frameNavigated" && v["params"]["frame"]["parentId"].is_null() {
+                        let frame = &v["params"]["frame"];
+                        let (id, url) = (frame["id"].as_str().unwrap_or_default(), frame["url"].as_str().unwrap_or_default());
+                        interceptor.blocker.frame_committed(v["sessionId"].as_str().unwrap_or_default(), id, url);
                     }
                     let msg = if v["method"] == "Page.screencastFrame" {
                         let session = v["sessionId"].as_str().unwrap_or_default().to_string();
@@ -151,6 +156,11 @@ pub fn connect(
 fn trace() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RBROWSER_TRACE").is_some())
+}
+
+/// `RBROWSER_TRACE=full` logs whole messages instead of their first 400 characters.
+fn trace_len() -> usize {
+    if std::env::var_os("RBROWSER_TRACE").is_some_and(|v| v == "full") { usize::MAX } else { 400 }
 }
 
 fn is_would_block(e: &tungstenite::Error) -> bool {
