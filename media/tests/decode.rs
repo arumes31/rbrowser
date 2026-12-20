@@ -35,3 +35,43 @@ fn decodes_pictures_and_sound_with_timestamps() {
     let f = d.next_video().unwrap().unwrap();
     assert!(f.pts_us <= 1_200_000 + 40_000, "seek lands at or before the target key frame: {}", f.pts_us);
 }
+
+#[test]
+fn decodes_mediasource_fragments_at_their_presentation_time() {
+    let read = |n: &str| std::fs::read(format!("{}/../tests/fixtures/dash/{n}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut sb = rbrowser_media::mse::TrackBuffer::default();
+    for n in ["init-0.m4s", "seg-0-1.m4s", "seg-0-2.m4s"] {
+        sb.append(&read(n)).unwrap();
+    }
+    // From 1.5 s: the decoder starts at the fragment holding it, which begins at 1.0 s.
+    let (bytes, shift_us) = sb.media_from(1.5, 10.0).unwrap();
+    let mut d = Decoder::open(&bytes, "video/mp4").expect("fragments without edit list decode");
+    let f = d.next_video().unwrap().expect("a picture");
+    let t = f.pts_us + shift_us;
+    assert!((t - 1_000_000).abs() < 45_000, "first picture at 1.0 s, got {t} us");
+    let px = &f.bgra[(60 * 160 + 80) * 4..(60 * 160 + 80) * 4 + 4];
+    assert!(px[0] > 200 && px[2] < 60, "blue second, got {px:?}");
+
+    // The whole buffer from 0: red first, presentation time starting at 0.
+    let (bytes, shift_us) = sb.media_from(0.0, 10.0).unwrap();
+    let mut d = Decoder::open(&bytes, "video/mp4").unwrap();
+    let f = d.next_video().unwrap().unwrap();
+    assert!((f.pts_us + shift_us).abs() < 45_000, "starts at 0, got {}", f.pts_us + shift_us);
+    let mut n = 1;
+    while d.next_video().unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!(n, 50, "both fragments decode");
+
+    let mut audio = rbrowser_media::mse::TrackBuffer::default();
+    for n in ["init-1.m4s", "seg-1-1.m4s", "seg-1-2.m4s", "seg-1-3.m4s"] {
+        audio.append(&read(n)).unwrap();
+    }
+    let (bytes, _) = audio.media_from(0.0, 10.0).unwrap();
+    let mut d = Decoder::open(&bytes, "audio/mp4").unwrap();
+    let mut samples = 0;
+    while let Some(a) = d.next_audio().unwrap() {
+        samples += a.samples.len() / a.channels as usize;
+    }
+    assert!(samples > 80_000, "{samples}");
+}

@@ -4,6 +4,7 @@
 
 #[cfg(windows)]
 mod mf;
+pub mod mse;
 #[cfg(windows)]
 pub use mf::Decoder;
 

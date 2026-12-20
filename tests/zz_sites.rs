@@ -63,6 +63,11 @@ fn sites() {
                         cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
                         cdp.send("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }), s);
                         cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 70 }), s);
+                        if let Ok(path) = std::env::var("SWEEP_PRELOAD") {
+                            // A script file that runs before the page's own scripts, in every document.
+                            let source = std::fs::read_to_string(path).expect("SWEEP_PRELOAD file");
+                            cdp.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source }), s);
+                        }
                         cdp.send("Page.navigate", json!({ "url": url }), s);
                     } else if pending_eval != 0 && v["id"] == pending_eval {
                         pending_eval = 0;
@@ -110,6 +115,8 @@ fn sites() {
                 let _ = image::DynamicImage::ImageRgba8(small).to_rgb8().save(out.join(format!("{n:02}.jpg")));
             }
         }
+        let _ = std::fs::write(out.join(format!("{n:02}.facts.json")), &facts);
+        let facts = if facts.len() > 1500 { format!("{}… ({} bytes, full text in {n:02}.facts.json)", &facts[..facts.char_indices().nth(1500).map_or(facts.len(), |(i, _)| i)], facts.len()) } else { facts };
         let mut uniq: Vec<String> = Vec::new();
         for e in &errors {
             if !uniq.contains(e) {

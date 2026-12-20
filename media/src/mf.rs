@@ -67,6 +67,9 @@ impl Decoder {
 
     /// The next picture, or `None` at the end.
     pub fn next_video(&mut self) -> Result<Option<VideoFrame>> {
+        if !self.info.has_video {
+            return Ok(None);
+        }
         let Some((pts, sample)) = self.read(VIDEO)? else { return Ok(None) };
         let (w, h) = (self.info.width as usize, self.info.height as usize);
         let mut bgra = vec![0u8; w * h * 4];
@@ -86,6 +89,9 @@ impl Decoder {
 
     /// The next run of audio, or `None` at the end.
     pub fn next_audio(&mut self) -> Result<Option<AudioChunk>> {
+        if !self.info.has_audio {
+            return Ok(None);
+        }
         let Some((pts, sample)) = self.read(AUDIO)? else { return Ok(None) };
         let mut samples = Vec::new();
         with_bytes(&sample, |src| {
@@ -104,6 +110,7 @@ impl Decoder {
         loop {
             let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
             unsafe { self.reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
+            if std::env::var_os("RB_MEDIA_DEBUG").is_some() { eprintln!("read stream={stream:#x} flags={flags:#x} ts={ts} sample={}", sample.is_some()); }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(None);
             }
