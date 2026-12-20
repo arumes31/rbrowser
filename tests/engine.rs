@@ -36,7 +36,10 @@ fn response(rx: &std::sync::mpsc::Receiver<Incoming>, id: u64) -> Value {
 #[test]
 fn engine_renders_and_takes_input() {
     let engine = rbrowser::engine::start(None).expect("engine starts");
-    let (cdp, rx) = cdp::connect(engine.port, &engine.token, || {}).expect("CDP connects");
+    // Without the token, other local programs and web pages can't drive the engine.
+    let anonymous = tungstenite::connect(format!("ws://127.0.0.1:{}/devtools/browser", engine.port));
+    assert!(anonymous.is_err(), "CDP without the bearer token must be refused");
+    let (cdp, rx) = cdp::connect(engine.port, &engine.token, Default::default(), || {}).expect("CDP connects");
 
     let id = cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
     let target = response(&rx, id)["result"]["targetId"].as_str().unwrap().to_string();

@@ -17,7 +17,7 @@ impl Harness {
     fn new() -> Self {
         let (tx, out) = mpsc::channel();
         let (inject, rx) = mpsc::channel();
-        let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None);
+        let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None, Default::default());
         let mut h = Self { app, ctx: egui::Context::default(), out, inject };
         // Engine answers: createTarget (id 2), then attachToTarget (id 3).
         h.engine(json!({ "id": 2, "result": { "targetId": "t1" } }));
@@ -64,7 +64,7 @@ fn find<'a>(sent: &'a [Value], method: &str, kind: &str) -> &'a Value {
 fn opening_navigates_the_attached_tab() {
     let (tx, out) = mpsc::channel();
     let (inject, rx) = mpsc::channel();
-    let mut app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None);
+    let mut app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None, Default::default());
     let ctx = egui::Context::default();
     inject.send(Incoming::Msg(json!({ "id": 2, "result": { "targetId": "t1" } }))).unwrap();
     ctx.run_ui(RawInput::default(), |ui| app.show(ui)).textures_delta.clear();

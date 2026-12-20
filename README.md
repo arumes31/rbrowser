@@ -56,6 +56,35 @@ The first build compiles Obscura and links V8, which takes a while.
 Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
+## Add-ons
+
+rBrowser runs **WebExtension content scripts** and **userscripts**. It is not compatible with
+Firefox add-ons in general: Obscura has no WebExtensions runtime, so rBrowser implements a subset
+of the API itself.
+
+Install from the add-ons button (`Ctrl+Shift+A`) with *Install from file…* (`.xpi`, `.zip`,
+`.crx`, `.user.js`) or *Install unpacked folder…*. You can also drop files onto the window, or
+open one with rBrowser (`rbrowser.exe addon.xpi`). Changes apply on the next page load
+(*Reload all tabs*).
+
+| Area | Supported |
+|---|---|
+| `content_scripts` | `matches`, `exclude_matches`, `exclude_globs`, `js`, `css`, `run_at`, `all_frames` |
+| `runtime` | `id`, `getURL`, `getManifest`, `sendMessage` (fails until background pages exist), `onMessage` |
+| `storage` | `local` / `sync` / `session` (all persistent, per add-on): `get`, `set`, `remove`, `clear`, `onChanged` |
+| `i18n` | `getMessage` (numbered and named placeholders), `getUILanguage`; `__MSG_*__` in the manifest |
+| Add-on files | served from `https://<id>.ext.rbrowser.invalid/` (`runtime.getURL`) |
+| Userscripts | `@match`, `@include`, `@exclude`, `@exclude-match`, `@run-at`, `@noframes`; `GM_getValue` / `setValue` / `deleteValue` / `listValues`, `GM_addStyle`, `GM_openInTab`, `GM_xmlhttpRequest` (plain `fetch`, so CORS applies), `GM_info`, `GM.*` promise versions, `unsafeWindow` |
+
+Both callback (`chrome.*`) and promise (`browser.*`) styles work.
+
+**Security model.** Content scripts run in the page's own JavaScript world, because Obscura has
+no isolated worlds for injected scripts. Each tab's loader holds a random secret, and the browser
+ignores add-on calls without it, so a web page cannot use an add-on's storage or APIs. A hostile
+page can still tamper with built-ins (`Array.prototype`, DOM methods) that a content script uses
+after the page has loaded. Add-on files on the reserved origin can be read by any page, so pages
+can tell which add-ons are installed.
+
 ## Limits
 
 - Obscura is a young, independent engine: long-tail CSS, some Web APIs, video and audio, and

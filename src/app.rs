@@ -1,6 +1,8 @@
 //! Browser chrome (tab strip + navigation toolbar) drawn with egui; pages come from the engine.
 
+use crate::addons::{Addons, Kind};
 use crate::bookmarks::Bookmarks;
+use crate::intercept::Interceptor;
 use crate::cdp::{Cdp, Incoming};
 use eframe::egui::{
     self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
@@ -8,7 +10,8 @@ use eframe::egui::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -39,12 +42,19 @@ struct Tab {
     loading: bool,
     history: Vec<i64>,
     history_index: usize,
+    /// Proves add-on bridge calls come from our loader, not the page (see addons.js).
+    secret: String,
+    loader_id: Option<String>,
+    /// `Addons::generation` the registered loader was built from.
+    loader_gen: Option<u64>,
 }
 
 enum Pending {
     Create(u64),
     Attach(u64),
     History(u64),
+    Loader(u64),
+    Title(u64),
 }
 
 pub struct BrowserApp {
@@ -68,11 +78,17 @@ pub struct BrowserApp {
     window_title: String,
     bookmarks: Bookmarks,
     show_bookmarks_bar: bool,
+    addons: Addons,
+    interceptor: Arc<Interceptor>,
+    dirs_gen: Option<u64>,
+    addons_open: bool,
+    addons_status: Option<String>,
+    title_polled: Instant,
 }
 
 impl BrowserApp {
     /// `profile` is the folder for bookmarks and other saved state; `None` keeps it in memory.
-    pub fn new(cdp: Cdp, rx: Receiver<Incoming>, start_url: Option<String>, profile: Option<PathBuf>) -> Self {
+    pub fn new(cdp: Cdp, rx: Receiver<Incoming>, start_url: Option<String>, profile: Option<PathBuf>, interceptor: Arc<Interceptor>) -> Self {
         let mut app = Self {
             cdp,
             rx,
@@ -93,6 +109,12 @@ impl BrowserApp {
             window_title: String::new(),
             bookmarks: Bookmarks::open(profile.as_ref().map(|d| d.join("bookmarks.json"))),
             show_bookmarks_bar: true,
+            addons: Addons::open(profile.as_deref()),
+            interceptor,
+            dirs_gen: None,
+            addons_open: false,
+            addons_status: None,
+            title_polled: Instant::now(),
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -107,6 +129,14 @@ impl BrowserApp {
         self.tabs.push(new_tab_state(key, None, url));
         self.activate(self.tabs.len() - 1);
         self.url_focus_request = self.tabs[self.active].initial_url == "about:blank";
+    }
+
+    pub fn addons_mut(&mut self) -> &mut Addons {
+        &mut self.addons
+    }
+
+    pub fn active_title(&self) -> &str {
+        self.tabs.get(self.active).map_or("", |t| t.title.as_str())
     }
 
     pub fn bookmarks(&self) -> &Bookmarks {
@@ -274,6 +304,8 @@ impl BrowserApp {
                 for method in ["Page.enable", "Runtime.enable"] {
                     self.cdp.send(method, json!({}), Some(&session));
                 }
+                // Before the first navigation, so add-ons see the first page too.
+                self.setup_addons(index, &session);
                 if self.viewport != (0, 0) {
                     self.set_metrics(&session);
                 }
@@ -283,6 +315,16 @@ impl BrowserApp {
                 }
                 if index == self.active {
                     self.start_screencast(&session);
+                }
+            }
+            Pending::Loader(key) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) {
+                    tab.loader_id = result["identifier"].as_str().map(String::from);
+                }
+            }
+            Pending::Title(key) => {
+                if let (Some(tab), Some(title)) = (self.tabs.iter_mut().find(|t| t.key == key), result["result"]["value"].as_str()) {
+                    tab.title = title.to_string();
                 }
             }
             Pending::History(key) => {
@@ -338,6 +380,10 @@ impl BrowserApp {
                     }
                 }
             }
+            "Runtime.bindingCalled" if params["name"] == "__rb_ext" => {
+                let payload = params["payload"].as_str().unwrap_or_default().to_string();
+                self.on_addon_message(&session, &payload);
+            }
             "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
                 let main = params["frame"]["parentId"].is_null();
                 if let Some(tab) = self.tab_by_session(&session) {
@@ -355,6 +401,226 @@ impl BrowserApp {
         }
     }
 
+    /// Obscura reports titles only on load, not when scripts change `document.title`.
+    fn poll_titles(&mut self, ctx: &egui::Context) {
+        const EVERY: Duration = Duration::from_secs(1);
+        if self.title_polled.elapsed() < EVERY {
+            ctx.request_repaint_after(EVERY);
+            return;
+        }
+        self.title_polled = Instant::now();
+        let tabs: Vec<(u64, String)> = self.tabs.iter().filter_map(|t| Some((t.key, t.session.clone()?))).collect();
+        for (key, session) in tabs {
+            let id = self.cdp.send("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true }), Some(&session));
+            self.pending.insert(id, Pending::Title(key));
+        }
+        ctx.request_repaint_after(EVERY);
+    }
+
+    // ---- add-ons ----
+
+    fn setup_addons(&mut self, index: usize, session: &str) {
+        self.cdp.send("Runtime.addBinding", json!({ "name": "__rb_ext" }), Some(session));
+        self.cdp.send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": format!("*{}/*", crate::addons::EXT_ORIGIN_SUFFIX), "requestStage": "Request" }] }),
+            Some(session),
+        );
+        self.register_loader(index);
+    }
+
+    /// (Re)registers the add-on loader of a tab; it takes effect on the next page load.
+    fn register_loader(&mut self, index: usize) {
+        let generation = self.addons.generation;
+        let tab = &mut self.tabs[index];
+        let Some(session) = tab.session.clone() else { return };
+        tab.loader_gen = Some(generation);
+        if let Some(old) = tab.loader_id.take() {
+            self.cdp.send("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": old }), Some(&session));
+        }
+        if !self.addons.any_enabled() {
+            return;
+        }
+        let (key, secret) = (tab.key, tab.secret.clone());
+        let source = self.addons.loader(&secret);
+        let id = self.cdp.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": source }), Some(&session));
+        self.pending.insert(id, Pending::Loader(key));
+    }
+
+    /// Keeps tabs and the file server in step with the installed add-ons.
+    fn sync_addons(&mut self) {
+        let generation = self.addons.generation;
+        if self.dirs_gen != Some(generation) {
+            self.dirs_gen = Some(generation);
+            if let Ok(mut dirs) = self.interceptor.ext_dirs.write() {
+                *dirs = self.addons.origins();
+            }
+        }
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].session.is_some() && self.tabs[i].loader_gen != Some(generation) {
+                self.register_loader(i);
+            }
+        }
+    }
+
+    fn on_addon_message(&mut self, session: &str, payload: &str) {
+        let Some(tab) = self.tabs.iter().find(|t| t.session.as_deref() == Some(session)) else { return };
+        let secret = tab.secret.clone();
+        let Ok(msg) = serde_json::from_str::<Value>(payload) else { return };
+        // Pages can call the binding hook too; only our loader knows the secret.
+        if msg["s"].as_str() != Some(secret.as_str()) {
+            return;
+        }
+        if msg["kind"] != "call" {
+            return; // runtime.onMessage replies need a background page
+        }
+        let ext = msg["ext"].as_str().unwrap_or_default().to_string();
+        let api = msg["api"].as_str().unwrap_or_default();
+        let args = msg["args"].as_array().cloned().unwrap_or_default();
+        let result = match api {
+            "storage.get" | "storage.set" | "storage.remove" | "storage.clear" => {
+                self.addons.storage_call(&ext, &api[8..], &args).map(|(value, changes)| {
+                    if let Some(changes) = changes {
+                        self.broadcast(&ext, "storage.onChanged", json!([changes, "local"]));
+                    }
+                    value
+                })
+            }
+            "tabs.create" => {
+                let url = args.first().and_then(|o| o["url"].as_str()).unwrap_or("about:blank").to_string();
+                if url.starts_with("http://") || url.starts_with("https://") || url == "about:blank" {
+                    self.new_tab(url);
+                    Ok(Value::Null)
+                } else {
+                    Err(format!("tabs.create: {url} is not allowed"))
+                }
+            }
+            "runtime.sendMessage" => Err("Could not establish connection. Receiving end does not exist.".into()),
+            other => Err(format!("{other} is not supported in rBrowser")),
+        };
+        let reply = match result {
+            Ok(v) => json!({ "re": msg["id"], "ok": v }),
+            Err(e) => json!({ "re": msg["id"], "err": e }),
+        };
+        self.to_loader(session, &secret, &reply);
+    }
+
+    /// Sends an add-on event to every tab; loaders without that add-on ignore it.
+    fn broadcast(&self, ext: &str, event: &str, args: Value) {
+        let msg = json!({ "ext": ext, "event": event, "args": args });
+        for tab in &self.tabs {
+            if let Some(s) = &tab.session {
+                self.to_loader(s, &tab.secret, &msg);
+            }
+        }
+    }
+
+    fn to_loader(&self, session: &str, secret: &str, msg: &Value) {
+        let expression = format!(
+            "globalThis.__rb_ext_in && globalThis.__rb_ext_in({}, {})",
+            Value::String(secret.into()),
+            Value::String(msg.to_string())
+        );
+        self.cdp.send("Runtime.evaluate", json!({ "expression": expression }), Some(session));
+    }
+
+    /// Installs an add-on and opens the add-on manager to show the result.
+    pub fn install_addon(&mut self, path: &Path) {
+        self.addons_status = Some(match self.addons.install(path) {
+            Ok(id) => {
+                let name = self.addons.list.iter().find(|a| a.meta.id == id).map(|a| a.name.clone()).unwrap_or(id);
+                format!("Installed {name}. Reload a page to use it.")
+            }
+            Err(e) => format!("Could not install {}: {e}", path.display()),
+        });
+        self.addons_open = true;
+    }
+
+    fn addons_window(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for path in dropped {
+            self.install_addon(&path);
+        }
+        if !self.addons_open {
+            return;
+        }
+        let mut open = true;
+        let mut action: Option<(String, Option<bool>)> = None; // (id, Some(enable) | None = remove)
+        let mut install = None;
+        let mut reload = false;
+        egui::Window::new("Add-ons")
+            .open(&mut open)
+            .default_width(520.0)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Install from file…").clicked() {
+                        install = rfd::FileDialog::new()
+                            .add_filter("Add-ons and userscripts", &["xpi", "zip", "crx", "js"])
+                            .pick_file();
+                    }
+                    if ui.button("Install unpacked folder…").clicked() {
+                        install = rfd::FileDialog::new().pick_folder();
+                    }
+                    if ui.button("Reload all tabs").clicked() {
+                        reload = true;
+                    }
+                });
+                ui.weak("You can also drop .xpi, .zip and .user.js files onto the window.");
+                if let Some(s) = &self.addons_status {
+                    ui.label(s);
+                }
+                ui.separator();
+                if self.addons.list.is_empty() {
+                    ui.weak("No add-ons installed.");
+                }
+                egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                    for a in &self.addons.list {
+                        ui.horizontal(|ui| {
+                            let mut enabled = a.meta.enabled;
+                            if ui.checkbox(&mut enabled, "").on_hover_text(if enabled { "Disable" } else { "Enable" }).changed() {
+                                action = Some((a.meta.id.clone(), Some(enabled)));
+                            }
+                            ui.vertical(|ui| {
+                                let kind = if a.meta.kind == Kind::UserScript { "userscript" } else { "extension" };
+                                ui.strong(format!("{} {}", a.name, a.version));
+                                ui.weak(format!("{kind} · {}", a.meta.id));
+                                if !a.description.is_empty() {
+                                    ui.label(truncate(&a.description, 120));
+                                }
+                                if let Some(e) = &a.error {
+                                    ui.colored_label(Color32::LIGHT_RED, e);
+                                }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Remove").clicked() {
+                                    action = Some((a.meta.id.clone(), None));
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            });
+        self.addons_open = open;
+        if let Some(path) = install {
+            self.install_addon(&path);
+        }
+        if let Some((id, change)) = action {
+            let result = match change {
+                Some(on) => self.addons.set_enabled(&id, on),
+                None => self.addons.remove(&id),
+            };
+            self.addons_status = Some(result.err().unwrap_or_else(|| "Saved. Reload a page to apply.".into()));
+        }
+        if reload {
+            let sessions: Vec<String> = self.tabs.iter().filter_map(|t| t.session.clone()).collect();
+            for s in sessions {
+                self.cdp.send("Page.reload", json!({}), Some(&s));
+            }
+        }
+    }
+
     // ---- input ----
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -364,6 +630,9 @@ impl BrowserApp {
         }
         if pressed(Modifiers::CTRL, Key::W) && !self.tabs.is_empty() {
             self.close_tab(self.active);
+        }
+        if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::A) {
+            self.addons_open = !self.addons_open;
         }
         if pressed(Modifiers::CTRL, Key::D) {
             self.toggle_bookmark();
@@ -544,7 +813,7 @@ impl BrowserApp {
             }
             ui.add_space(4.0);
 
-            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 40.0, 32.0), Sense::hover());
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 76.0, 32.0), Sense::hover());
             let edit_id = egui::Id::unique("urlbar");
             let focused = ui.memory(|m| m.has_focus(edit_id));
             ui.painter().rect(field, CornerRadius::same(4), FIELD_BG, Stroke::new(if focused { 2.0 } else { 0.0 }, ACCENT), StrokeKind::Inside);
@@ -594,6 +863,9 @@ impl BrowserApp {
             }
 
             ui.add_space(4.0);
+            if icon_button(ui, Icon::Puzzle, true, "Add-ons (Ctrl+Shift+A)").clicked() {
+                self.addons_open = !self.addons_open;
+            }
             let menu = icon_button(ui, Icon::Library, true, "Bookmarks");
             egui::Popup::menu(&menu).show(|ui| self.bookmarks_menu(ui));
         });
@@ -730,6 +1002,8 @@ impl BrowserApp {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.poll_titles(&ctx);
+        self.sync_addons();
         self.shortcuts(&ctx);
 
         egui::Panel::top("tabs")
@@ -749,6 +1023,8 @@ impl BrowserApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ui, |ui| self.page(ui));
+
+        self.addons_window(&ctx);
 
         let title = match self.tabs.get(self.active) {
             Some(t) if !t.title.is_empty() => format!("{} — rBrowser", t.title),
@@ -774,6 +1050,9 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         loading: false,
         history: Vec::new(),
         history_index: 0,
+        secret: uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string(),
+        loader_id: None,
+        loader_gen: None,
     }
 }
 
@@ -891,6 +1170,7 @@ enum Icon {
     Star,
     StarFilled,
     Library,
+    Puzzle,
 }
 
 fn icon_button(ui: &mut egui::Ui, kind: Icon, enabled: bool, tooltip: &str) -> egui::Response {
@@ -954,6 +1234,12 @@ fn icon(p: &egui::Painter, r: Rect, kind: Icon, color: Color32) {
                 p.line_segment([pos2(x, r.bottom()), pos2(x, r.bottom() - r.height() * h)], s);
             }
             p.line_segment([pos2(r.right() - 4.0, r.bottom()), pos2(r.right(), r.top() + 2.0)], s);
+        }
+        Icon::Puzzle => {
+            let q = r.shrink(1.0);
+            p.rect_stroke(Rect::from_min_max(pos2(q.left(), q.top() + 3.0), pos2(q.right() - 3.0, q.bottom())), CornerRadius::same(2), s, StrokeKind::Middle);
+            p.circle_stroke(pos2(q.center().x - 1.5, q.top() + 2.0), 2.2, s);
+            p.circle_stroke(pos2(q.right() - 1.0, q.center().y + 1.5), 2.2, s);
         }
         Icon::Plus => {
             p.line_segment([pos2(c.x, r.top()), pos2(c.x, r.bottom())], s);

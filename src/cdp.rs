@@ -61,6 +61,7 @@ impl Cdp {
 pub fn connect(
     port: u16,
     token: &str,
+    interceptor: Arc<crate::intercept::Interceptor>,
     wake: impl Fn() + Send + 'static,
 ) -> anyhow::Result<(Cdp, Receiver<Incoming>)> {
     let mut req = format!("ws://127.0.0.1:{port}/devtools/browser").into_client_request()?;
@@ -108,6 +109,12 @@ pub fn connect(
                     let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                     if trace() && v["method"] != "Page.screencastFrame" {
                         eprintln!("<- {}", text.chars().take(400).collect::<String>());
+                    }
+                    if v["method"] == "Fetch.requestPaused" {
+                        // Answered here, not on the UI thread: a paused request blocks the page.
+                        let (method, params) = interceptor.answer(&v["params"]);
+                        acker.send(method, params, v["sessionId"].as_str());
+                        continue;
                     }
                     let msg = if v["method"] == "Page.screencastFrame" {
                         let session = v["sessionId"].as_str().unwrap_or_default().to_string();
