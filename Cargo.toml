@@ -7,9 +7,10 @@ description = "A native Windows browser: egui UI with Obscura's Rust/V8 engine e
 
 [dependencies]
 # Obscura's engine, embedded in-process. Pinned: its internal API is not semver-stable.
-obscura-cdp = { git = "https://github.com/h4ckf0r0day/obscura", rev = "d379fd9ce23bf2dc57e27361a075b3d3b53ffa36", features = ["render"] }
-obscura-js = { git = "https://github.com/h4ckf0r0day/obscura", rev = "d379fd9ce23bf2dc57e27361a075b3d3b53ffa36" }
-obscura-net = { git = "https://github.com/h4ckf0r0day/obscura", rev = "d379fd9ce23bf2dc57e27361a075b3d3b53ffa36" }
+obscura-cdp = { path = "engine/obscura/crates/obscura-cdp", features = ["render"] }
+obscura-js = { path = "engine/obscura/crates/obscura-js" }
+obscura-net = { path = "engine/obscura/crates/obscura-net" }
+rbrowser-media = { path = "media" }
 tokio = { version = "1", features = ["rt"] }
 eframe = "0.38"
 tungstenite = "0.30"
@@ -33,5 +34,3 @@ opt-level = 2 # the engine (layout, raster, JPEG) is unusably slow unoptimized
 [dev-dependencies]
 regex = "1"
 
-[workspace]
-members = [".", "media"]
