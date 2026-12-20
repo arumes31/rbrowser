@@ -88,7 +88,7 @@ fn sites() {
             let expr = expr0.as_deref().unwrap_or("JSON.stringify({ title: document.title.slice(0, 50), url: location.href.slice(0, 60), text: (document.body && document.body.innerText || '').length, imgs: [...document.images].filter(i => i.complete && i.naturalWidth > 0).length + '/' + document.images.length, videos: document.querySelectorAll('video').length })");
             let id = cdp.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }), Some(&session));
             let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(10) {
+            while t.elapsed() < Duration::from_secs(30) {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(Incoming::Msg(v)) if v["id"] == id => {
                         facts = v["result"]["result"]["value"].as_str().unwrap_or("?").to_string();
