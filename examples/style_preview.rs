@@ -27,7 +27,6 @@ impl eframe::App for Preview {
                         ui.menu_button("Import bookmarks", |_| {});
                     });
                 });
-                });
                 ui.add_space(330.0);
                 ui.group(|ui| {
                     ui.horizontal(|ui| {
