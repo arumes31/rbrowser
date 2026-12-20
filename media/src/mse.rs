@@ -19,6 +19,9 @@ pub struct Track {
     pub edit_offset: i64,
     /// From `trex`: used when fragments give no per-sample durations.
     pub default_sample_duration: u32,
+    /// Display size from `tkhd` (0 for audio).
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -166,8 +169,9 @@ impl TrackBuffer {
 
     /// Bytes to decode from `time` on: the init segment and the contiguous fragments from the
     /// one holding `time`, up to `max_seconds` of them. Also returns what to add to the
-    /// decoder's timestamps (in microseconds) to get presentation time.
-    pub fn media_from(&self, time: f64, max_seconds: f64) -> Option<(Vec<u8>, i64)> {
+    /// decoder's timestamps (in microseconds) to get presentation time, and where the
+    /// returned run ends (seconds): continue from there when the decoder runs out.
+    pub fn media_from(&self, time: f64, max_seconds: f64) -> Option<(Vec<u8>, i64, f64)> {
         let init = self.init.as_ref()?;
         let first = self.fragments.iter().enumerate().position(|(i, f)| self.seconds_at(f, self.offsets[i]).end > time + 0.0005)?;
         let mut bytes = init.bytes.clone();
@@ -186,7 +190,7 @@ impl TrackBuffer {
         }
         let track = self.track(self.fragments[first].track_id)?;
         let shift_us = ((self.offsets[first] - track.edit_offset as f64 / track.timescale.max(1) as f64) * 1e6) as i64;
-        Some((bytes, shift_us))
+        Some((bytes, shift_us, end))
     }
 }
 
@@ -243,7 +247,11 @@ pub fn parse_init(data: &[u8]) -> Result<Init, String> {
         }
         let bad = || format!("broken trak in init segment");
         let tkhd = find(trak, b"tkhd").ok_or_else(bad)?;
-        let id = u32_at(tkhd, if tkhd[0] == 1 { 20 } else { 12 }).ok_or_else(bad)?;
+        let v1 = tkhd[0] == 1;
+        let id = u32_at(tkhd, if v1 { 20 } else { 12 }).ok_or_else(bad)?;
+        // 16.16 fixed point at the end of the box.
+        let width = u32_at(tkhd, if v1 { 88 } else { 76 }).unwrap_or(0) >> 16;
+        let height = u32_at(tkhd, if v1 { 92 } else { 80 }).unwrap_or(0) >> 16;
         let mdia = find(trak, b"mdia").ok_or_else(bad)?;
         let mdhd = find(mdia, b"mdhd").ok_or_else(bad)?;
         let timescale = u32_at(mdhd, if mdhd[0] == 1 { 20 } else { 12 }).ok_or_else(bad)?;
@@ -257,7 +265,7 @@ pub fn parse_init(data: &[u8]) -> Result<Init, String> {
                 (t >= 0).then_some(t)
             })
         }).unwrap_or(0);
-        tracks.push(Track { id, timescale, video: handler == b"vide", edit_offset, default_sample_duration: 0 });
+        tracks.push(Track { id, timescale, video: handler == b"vide", edit_offset, default_sample_duration: 0, width, height });
     }
     if let Some(mvex) = find(moov, b"mvex") {
         for (kind, trex) in children(mvex) {
@@ -369,6 +377,7 @@ mod tests {
         assert_eq!(init.tracks.len(), 1);
         let t = &init.tracks[0];
         assert!(t.video && t.edit_offset > 0, "B-frames give an edit list: {t:?}");
+        assert_eq!((t.width, t.height), (160, 120));
         assert!(!init.bytes.windows(4).any(|w| w == b"edts"), "edit list removed");
         let b = sb.buffered();
         assert_eq!(b.len(), 1, "{b:?}");

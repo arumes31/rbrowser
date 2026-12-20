@@ -9,7 +9,7 @@ fn main() {
         sb.append(&std::fs::read(&f).unwrap()).unwrap();
     }
     println!("buffered {:?}", sb.buffered());
-    let (bytes, shift) = sb.media_from(time, 30.0).expect("buffered at time");
+    let (bytes, shift, _) = sb.media_from(time, 30.0).expect("buffered at time");
     let mut d = rbrowser_media::Decoder::open(&bytes, &mime).expect("open");
     let (mut n, mut first, mut last) = (0, None, 0);
     while let Some(f) = d.next_video().unwrap() {

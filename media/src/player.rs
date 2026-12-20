@@ -1,0 +1,340 @@
+//! Playback of one media element: a decoder thread keeps a few pictures ahead of the
+//! playback position; the page asks for the picture to show at its clock time.
+
+use crate::mse::TrackBuffer;
+use crate::{Decoder, Info};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const AHEAD: usize = 6;
+
+/// One picture ready to show: RGBA, alpha 255.
+struct Picture {
+    pts_us: i64,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// What [`Player::frame_into`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameResult {
+    /// The picture for this time is already shown.
+    NoChange,
+    /// A new picture was copied.
+    NewFrame,
+    /// The picture has another size: allocate `width * height * 4` and ask again.
+    SizeChanged { width: u32, height: u32 },
+    /// Nothing decoded for this time yet (still decoding, or MediaSource data missing).
+    Waiting,
+    /// Past the last picture.
+    Ended,
+}
+
+/// Where the decoder gets its bytes.
+enum Source {
+    File { bytes: Arc<Vec<u8>>, mime: String },
+    Mse { buffer: Arc<Mutex<TrackBuffer>>, mime: String },
+}
+
+impl Source {
+    /// A decoder positioned at `us`, the shift to presentation time, and where its data ends.
+    fn open(&self, us: i64) -> Option<(Decoder, i64, Option<i64>)> {
+        match self {
+            Source::File { bytes, mime } => {
+                let mut d = Decoder::open(bytes, mime).ok()?;
+                if us > 0 {
+                    d.seek(us).ok()?;
+                }
+                Some((d, 0, None))
+            }
+            Source::Mse { buffer, mime } => {
+                let (bytes, shift, end) = buffer.lock().ok()?.media_from(us as f64 / 1e6, 30.0)?;
+                // Media Foundation wants decoder time; the run's fragments start at its first key frame.
+                let d = Decoder::open(&bytes, mime).ok()?;
+                Some((d, shift, Some((end * 1e6) as i64)))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    /// The clock time the page last asked for.
+    target_us: i64,
+    queue: VecDeque<Picture>,
+    shown_pts: Option<i64>,
+    seek_to: Option<i64>,
+    /// The decoder ran out and there is nothing more (files), or nothing more buffered yet (MSE).
+    exhausted: bool,
+    /// MediaSource: no more data will come.
+    end_of_stream: bool,
+    stop: bool,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+/// Video playback. Audio output is separate (see `audio.rs`).
+pub struct Player {
+    shared: Arc<Shared>,
+    pub info: Info,
+    mse: bool,
+}
+
+impl Player {
+    /// A whole file in memory.
+    pub fn from_file(bytes: Vec<u8>, mime: &str) -> Result<Self, String> {
+        let info = Decoder::open(&bytes, mime).map_err(|e| e.to_string())?.info.clone();
+        Ok(Self::start(Source::File { bytes: Arc::new(bytes), mime: mime.into() }, info, false))
+    }
+
+    /// A MediaSource video buffer; it may still be empty.
+    pub fn from_mse(buffer: Arc<Mutex<TrackBuffer>>, mime: &str) -> Self {
+        let info = buffer.lock().ok().and_then(|b| {
+            let t = b.init.as_ref()?.tracks.iter().find(|t| t.video)?.clone();
+            Some(Info { width: t.width, height: t.height, has_video: true, ..Default::default() })
+        }).unwrap_or_default();
+        Self::start(Source::Mse { buffer, mime: mime.into() }, info, true)
+    }
+
+    fn start(source: Source, info: Info, mse: bool) -> Self {
+        let shared = Arc::new(Shared { state: Mutex::new(State::default()), wake: Condvar::new() });
+        let s = shared.clone();
+        std::thread::Builder::new().name("rbrowser-video".into()).spawn(move || decode_loop(source, s)).ok();
+        Self { shared, info, mse }
+    }
+
+    /// Copies the picture for `time_us` into `rgba` when it is not shown yet.
+    /// `rgba` must be `width * height * 4` of the picture's size.
+    pub fn frame_into(&self, time_us: i64, rgba: &mut [u8]) -> FrameResult {
+        let Ok(mut st) = self.shared.state.lock() else { return FrameResult::Waiting };
+        st.target_us = time_us;
+        // Drop pictures whose time has passed, keeping the latest one that is due.
+        while st.queue.len() >= 2 && st.queue[1].pts_us <= time_us {
+            st.queue.pop_front();
+        }
+        self.shared.wake.notify_all();
+        let done = if !self.mse || st.end_of_stream { FrameResult::Ended } else { FrameResult::Waiting };
+        let Some(p) = st.queue.front() else {
+            return if st.exhausted { done } else { FrameResult::Waiting };
+        };
+        // The last picture there is has been shown and its time is over.
+        if st.queue.len() == 1 && st.shown_pts == Some(p.pts_us) && time_us > p.pts_us + 100_000 {
+            // The decoder is behind, or there is nothing more.
+            return if st.exhausted { done } else { FrameResult::Waiting };
+        }
+        // Up to one frame early is fine: the clock and the frame rate never line up exactly.
+        if p.pts_us > time_us + 20_000 {
+            return if st.shown_pts.is_some() { FrameResult::NoChange } else { FrameResult::Waiting };
+        }
+        if st.shown_pts == Some(p.pts_us) {
+            return FrameResult::NoChange;
+        }
+        if rgba.len() != p.rgba.len() {
+            return FrameResult::SizeChanged { width: p.width, height: p.height };
+        }
+        rgba.copy_from_slice(&p.rgba);
+        let pts = p.pts_us;
+        st.shown_pts = Some(pts);
+        FrameResult::NewFrame
+    }
+
+    /// Restarts decoding at `time_us` (`currentTime = ...`).
+    pub fn seek(&self, time_us: i64) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.seek_to = Some(time_us);
+            st.target_us = time_us;
+            st.queue.clear();
+            st.shown_pts = None;
+            st.exhausted = false;
+        }
+        self.shared.wake.notify_all();
+    }
+
+    /// MediaSource: new data arrived (retry if waiting) or `endOfStream()` was called.
+    pub fn data_changed(&self, end_of_stream: bool) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.end_of_stream = end_of_stream;
+            st.exhausted = false;
+        }
+        self.shared.wake.notify_all();
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.state.lock() {
+            st.stop = true;
+        }
+        self.shared.wake.notify_all();
+    }
+}
+
+fn decode_loop(source: Source, shared: Arc<Shared>) {
+    let mut decoder: Option<(Decoder, i64, Option<i64>)> = None;
+    let mut from_us = 0i64;
+    // After a seek: pictures before this time are dropped except the last one.
+    let mut trim_before: Option<i64> = None;
+    loop {
+        {
+            let Ok(mut st) = shared.state.lock() else { return };
+            loop {
+                if st.stop {
+                    return;
+                }
+                if let Some(t) = st.seek_to.take() {
+                    decoder = None;
+                    from_us = t;
+                    trim_before = Some(t);
+                }
+                // Free room by dropping pictures older than the clock.
+                while st.queue.len() >= AHEAD && st.queue.front().is_some_and(|p| p.pts_us < st.target_us) && st.queue.len() >= 2 {
+                    st.queue.pop_front();
+                }
+                if st.queue.len() < AHEAD && !st.exhausted {
+                    break;
+                }
+                st = match shared.wake.wait_timeout(st, Duration::from_millis(200)) {
+                    Ok((g, _)) => g,
+                    Err(_) => return,
+                };
+            }
+        }
+        if decoder.is_none() {
+            decoder = source.open(from_us);
+            if decoder.is_none() {
+                // MSE: nothing buffered there yet. File: unreadable. Wait for news.
+                if let Ok(mut st) = shared.state.lock() {
+                    st.exhausted = true;
+                }
+                continue;
+            }
+        }
+        let (d, shift, run_end) = decoder.as_mut().unwrap();
+        match d.next_video() {
+            Ok(Some(f)) => {
+                let pts = f.pts_us + *shift;
+                let mut rgba = f.bgra;
+                rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+                let Ok(mut st) = shared.state.lock() else { return };
+                if st.seek_to.is_some() {
+                    continue;
+                }
+                // After a seek the decoder starts at the key frame before the target: keep only
+                // the last picture before it.
+                if let Some(t) = trim_before {
+                    if pts < t && st.queue.back().is_some_and(|p| p.pts_us < t) {
+                        st.queue.pop_back();
+                    }
+                    if pts >= t {
+                        trim_before = None;
+                    }
+                }
+                if st.queue.back().is_none_or(|p| p.pts_us < pts) {
+                    st.queue.push_back(Picture { pts_us: pts, width: f.width, height: f.height, rgba });
+                }
+            }
+            Ok(None) | Err(_) => {
+                // A MediaSource run is used up: continue from its end with what is buffered now.
+                match run_end.take() {
+                    Some(end) => {
+                        from_us = end;
+                        decoder = None;
+                    }
+                    None => {
+                        decoder = None;
+                        if let Ok(mut st) = shared.state.lock() {
+                            st.exhausted = true;
+                            st.end_of_stream = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/../tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// Asks for `us` until a picture comes (the decoder thread needs a moment).
+    fn show(p: &Player, us: i64, buf: &mut Vec<u8>) -> FrameResult {
+        for _ in 0..200 {
+            match p.frame_into(us, buf) {
+                FrameResult::SizeChanged { width, height } => *buf = vec![0; (width * height * 4) as usize],
+                FrameResult::Waiting => std::thread::sleep(Duration::from_millis(10)),
+                r => return r,
+            }
+        }
+        FrameResult::Waiting
+    }
+
+    /// Past the end: the last picture may still come once, then it ends.
+    fn ends(p: &Player, us: i64, buf: &mut Vec<u8>) -> FrameResult {
+        let mut r = show(p, us, buf);
+        for _ in 0..3 {
+            if r != FrameResult::NewFrame {
+                break;
+            }
+            r = show(p, us, buf);
+        }
+        r
+    }
+
+    fn center(buf: &[u8]) -> [u8; 4] {
+        let i = (60 * 160 + 80) * 4;
+        buf[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn file_playback_shows_the_picture_for_the_clock_and_seeks() {
+        let p = Player::from_file(fixture("red-blue-2s.mp4"), "video/mp4").unwrap();
+        assert_eq!((p.info.width, p.info.height), (160, 120));
+        let mut buf = Vec::new();
+        assert_eq!(show(&p, 0, &mut buf), FrameResult::NewFrame);
+        assert!(center(&buf)[0] > 200 && center(&buf)[2] < 60, "red first (RGBA): {:?}", center(&buf));
+        assert_eq!(p.frame_into(0, &mut buf), FrameResult::NoChange);
+        for t in (40_000..1_400_000).step_by(40_000) {
+            show(&p, t, &mut buf); // playing forward
+        }
+        assert!(center(&buf)[2] > 200, "blue after 1 s: {:?}", center(&buf));
+        p.seek(200_000);
+        assert_eq!(show(&p, 200_000, &mut buf), FrameResult::NewFrame);
+        assert!(center(&buf)[0] > 200, "red again after seeking back: {:?}", center(&buf));
+        p.seek(1_960_000);
+        show(&p, 1_960_000, &mut buf);
+        assert_eq!(ends(&p, 2_500_000, &mut buf), FrameResult::Ended);
+    }
+
+    #[test]
+    fn mediasource_playback_waits_for_data_and_continues_across_appends() {
+        let buffer = Arc::new(Mutex::new(TrackBuffer::default()));
+        buffer.lock().unwrap().append(&[fixture("dash/init-0.m4s"), fixture("dash/seg-0-1.m4s")].concat()).unwrap();
+        let p = Player::from_mse(buffer.clone(), "video/mp4");
+        assert_eq!((p.info.width, p.info.height), (160, 120));
+        let mut buf = Vec::new();
+        assert_eq!(show(&p, 0, &mut buf), FrameResult::NewFrame);
+        assert!(center(&buf)[0] > 200, "red: {:?}", center(&buf));
+        for t in (40_000..1_000_000).step_by(40_000) {
+            show(&p, t, &mut buf);
+        }
+        // The second second is not appended yet: the player waits instead of ending.
+        assert_eq!(show(&p, 1_300_000, &mut buf), FrameResult::Waiting);
+        buffer.lock().unwrap().append(&fixture("dash/seg-0-2.m4s")).unwrap();
+        p.data_changed(false);
+        assert_eq!(show(&p, 1_300_000, &mut buf), FrameResult::NewFrame);
+        assert!(center(&buf)[2] > 200, "blue once appended: {:?}", center(&buf));
+        p.data_changed(true);
+        show(&p, 1_960_000, &mut buf);
+        assert_eq!(ends(&p, 2_400_000, &mut buf), FrameResult::Ended);
+    }
+}

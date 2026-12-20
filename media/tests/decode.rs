@@ -44,7 +44,7 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
         sb.append(&read(n)).unwrap();
     }
     // From 1.5 s: the decoder starts at the fragment holding it, which begins at 1.0 s.
-    let (bytes, shift_us) = sb.media_from(1.5, 10.0).unwrap();
+    let (bytes, shift_us, _) = sb.media_from(1.5, 10.0).unwrap();
     let mut d = Decoder::open(&bytes, "video/mp4").expect("fragments without edit list decode");
     let f = d.next_video().unwrap().expect("a picture");
     let t = f.pts_us + shift_us;
@@ -53,7 +53,7 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
     assert!(px[0] > 200 && px[2] < 60, "blue second, got {px:?}");
 
     // The whole buffer from 0: red first, presentation time starting at 0.
-    let (bytes, shift_us) = sb.media_from(0.0, 10.0).unwrap();
+    let (bytes, shift_us, _) = sb.media_from(0.0, 10.0).unwrap();
     let mut d = Decoder::open(&bytes, "video/mp4").unwrap();
     let f = d.next_video().unwrap().unwrap();
     assert!((f.pts_us + shift_us).abs() < 45_000, "starts at 0, got {}", f.pts_us + shift_us);
@@ -67,7 +67,7 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
     for n in ["init-1.m4s", "seg-1-1.m4s", "seg-1-2.m4s", "seg-1-3.m4s"] {
         audio.append(&read(n)).unwrap();
     }
-    let (bytes, _) = audio.media_from(0.0, 10.0).unwrap();
+    let (bytes, _, _) = audio.media_from(0.0, 10.0).unwrap();
     let mut d = Decoder::open(&bytes, "audio/mp4").unwrap();
     let mut samples = 0;
     while let Some(a) = d.next_audio().unwrap() {
