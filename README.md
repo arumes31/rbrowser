@@ -1,7 +1,8 @@
 # rBrowser
 
 A native Windows desktop browser written in Rust. It has a familiar dark browser layout: tabs
-on top, then back / forward / reload and an address bar. Pages are rendered by
+and the window buttons share the top row (no Windows title bar), then back / forward / reload
+and an address bar. Pages are rendered by
 [Obscura](https://github.com/h4ckf0r0day/obscura)'s engine (V8, its own DOM, CSS layout and
 raster), which is **compiled into the same executable**. There is no Chromium, no WebView and
 no separate `obscura.exe`.
@@ -39,7 +40,9 @@ cargo run --release -- example.com
 cargo test --release             # unit, headless UI and engine tests (debug builds abort in V8, see Limits)
 ```
 
-The first build compiles Obscura and links V8, which takes a while.
+The first build compiles Obscura and links V8, which takes a while. `.cargo/config.toml` puts
+the build output in `C:/cargo-target/rbrowser`: V8's build script links files from the cargo
+registry, which only works when both are on the same drive (no symlink privilege needed).
 
 ## Using it
 
@@ -52,6 +55,9 @@ The first build compiles Obscura and links V8, which takes a while.
 | Reload / stop | button, `F5`, `Ctrl+R` |
 | Bookmark page | star in the address bar, `Ctrl+D` (again removes it) |
 | Bookmarks | toolbar under the address bar (`Ctrl+Shift+B` hides it), the bookmarks button; middle-click opens in a new tab, right-click to delete |
+| Ad blocker | shield button: on/off, off for this site, update lists; the badge counts blocked requests |
+| Add-ons | puzzle button, `Ctrl+Shift+A` |
+| Window | drag the empty part of the tab row, double-click it to maximize, drag the edges to resize |
 
 Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
@@ -78,12 +84,34 @@ open one with rBrowser (`rbrowser.exe addon.xpi`). Changes apply on the next pag
 
 Both callback (`chrome.*`) and promise (`browser.*`) styles work.
 
+Not there: background pages and service workers, popups and toolbar buttons
+(`browser_action`), `runtime.connect`, `tabs.*` other than `create`, `webRequest`, `contextMenus`,
+`scripting` / `tabs.executeScript`. Add-ons built around a background page therefore install
+but do nothing; **Bitwarden** is one (tested with 2026.11.2: its content scripts start, then
+fail on `runtime.connect` and on messages to the missing background page). There are no NPAPI
+plugins: Firefox itself removed them in 2017.
+
 **Security model.** Content scripts run in the page's own JavaScript world, because Obscura has
 no isolated worlds for injected scripts. Each tab's loader holds a random secret, and the browser
 ignores add-on calls without it, so a web page cannot use an add-on's storage or APIs. A hostile
 page can still tamper with built-ins (`Array.prototype`, DOM methods) that a content script uses
 after the page has loaded. Add-on files on the reserved origin can be read by any page, so pages
 can tell which add-ons are installed.
+
+## Ad blocker
+
+Blocks ads and trackers with [EasyList and EasyPrivacy](https://easylist.to/) through Brave's
+[adblock-rust](https://github.com/brave/adblock-rust) engine. The lists are downloaded into
+`<profile>/adblock/` on first start and refreshed weekly; they are not shipped here because of
+their licences (GPL-3 / CC BY-SA). Every request passes `Fetch` interception on the CDP I/O
+thread, which fails matches with `BlockedByClient`; site-specific hiding rules (`##`) are added
+as CSS after each navigation. Generic hiding rules and scriptlets (`##+js`) are not applied.
+
+Some sites react badly when their ad library is missing. On The Verge, blocking Google's
+`gpt.js` keeps the page's scripts busy for seconds, and because Obscura runs page scripts and
+image loading on one thread, images arrive 10–30 s late (they all load in the end). The same
+happens with Obscura's own `Network.setBlockedURLs`, so it is the engine and the page, not the
+interception. Turn the blocker off for such a site with the shield button.
 
 ## Limits
 
