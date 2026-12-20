@@ -4327,6 +4327,7 @@ dependencies = [
  "obscura-cdp",
  "obscura-js",
  "obscura-net",
+ "serde",
  "serde_json",
  "tokio",
  "tungstenite 0.30.0",

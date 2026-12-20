@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // no console window in release
 
 use eframe::egui;
-use rbrowser::{app, cdp, engine};
-use std::path::PathBuf;
+use rbrowser::{app, cdp, engine, store};
 
 fn main() -> eframe::Result {
     // Starts V8 before eframe spawns threads (engine::start sets env vars).
-    let storage = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("rBrowser").join("storage"));
+    let profile = store::profile_dir();
+    let storage = profile.as_ref().map(|d| d.join("storage"));
     if let Some(dir) = &storage {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -27,7 +27,7 @@ fn main() -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             let connected = started.and_then(|e| cdp::connect(e.port, &e.token, move || ctx.request_repaint()));
             Ok(match connected {
-                Ok((cdp, rx)) => Box::new(app::BrowserApp::new(cdp, rx, start_url)) as Box<dyn eframe::App>,
+                Ok((cdp, rx)) => Box::new(app::BrowserApp::new(cdp, rx, start_url, profile)) as Box<dyn eframe::App>,
                 Err(e) => Box::new(ErrorApp(format!("{e:#}"))),
             })
         }),

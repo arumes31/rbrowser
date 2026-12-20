@@ -1,5 +1,6 @@
 //! Browser chrome (tab strip + navigation toolbar) drawn with egui; pages come from the engine.
 
+use crate::bookmarks::Bookmarks;
 use crate::cdp::{Cdp, Incoming};
 use eframe::egui::{
     self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
@@ -7,6 +8,7 @@ use eframe::egui::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -64,10 +66,13 @@ pub struct BrowserApp {
     last_press: Option<(Instant, Pos2, PointerButton, u32)>,
     fatal: Option<String>,
     window_title: String,
+    bookmarks: Bookmarks,
+    show_bookmarks_bar: bool,
 }
 
 impl BrowserApp {
-    pub fn new(cdp: Cdp, rx: Receiver<Incoming>, start_url: Option<String>) -> Self {
+    /// `profile` is the folder for bookmarks and other saved state; `None` keeps it in memory.
+    pub fn new(cdp: Cdp, rx: Receiver<Incoming>, start_url: Option<String>, profile: Option<PathBuf>) -> Self {
         let mut app = Self {
             cdp,
             rx,
@@ -86,6 +91,8 @@ impl BrowserApp {
             last_press: None,
             fatal: None,
             window_title: String::new(),
+            bookmarks: Bookmarks::open(profile.as_ref().map(|d| d.join("bookmarks.json"))),
+            show_bookmarks_bar: true,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -100,6 +107,28 @@ impl BrowserApp {
         self.tabs.push(new_tab_state(key, None, url));
         self.activate(self.tabs.len() - 1);
         self.url_focus_request = self.tabs[self.active].initial_url == "about:blank";
+    }
+
+    pub fn bookmarks(&self) -> &Bookmarks {
+        &self.bookmarks
+    }
+
+    /// Opens a URL in the current tab, or in a new one.
+    fn open(&mut self, url: &str, new_tab: bool) {
+        if new_tab || self.active_session().is_none() && self.tabs.is_empty() {
+            self.new_tab(url.to_string());
+        } else {
+            self.navigate(url);
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if tab.url.is_empty() || tab.url == "about:blank" {
+            return;
+        }
+        let (title, url) = (tab.title.clone(), tab.url.clone());
+        self.bookmarks.toggle(&title, &url);
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -336,6 +365,12 @@ impl BrowserApp {
         if pressed(Modifiers::CTRL, Key::W) && !self.tabs.is_empty() {
             self.close_tab(self.active);
         }
+        if pressed(Modifiers::CTRL, Key::D) {
+            self.toggle_bookmark();
+        }
+        if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::B) {
+            self.show_bookmarks_bar = !self.show_bookmarks_bar;
+        }
         if pressed(Modifiers::CTRL, Key::L) || pressed(Modifiers::NONE, Key::F6) {
             self.url_focus_request = true;
         }
@@ -509,11 +544,12 @@ impl BrowserApp {
             }
             ui.add_space(4.0);
 
-            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 4.0, 32.0), Sense::hover());
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 40.0, 32.0), Sense::hover());
             let edit_id = egui::Id::unique("urlbar");
             let focused = ui.memory(|m| m.has_focus(edit_id));
             ui.painter().rect(field, CornerRadius::same(4), FIELD_BG, Stroke::new(if focused { 2.0 } else { 0.0 }, ACCENT), StrokeKind::Inside);
-            let inner = field.shrink2(vec2(10.0, 7.0));
+            let star_rect = Rect::from_center_size(pos2(field.right() - 18.0, field.center().y), vec2(28.0, 28.0));
+            let inner = Rect::from_min_max(field.min + vec2(10.0, 7.0), pos2(star_rect.left() - 4.0, field.bottom() - 7.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             let out = egui::TextEdit::singleline(&mut self.url_text)
                 .id(edit_id)
@@ -541,7 +577,96 @@ impl BrowserApp {
                     }
                 }
             }
+
+            // Star: bookmark the current page.
+            let page_url = self.tabs.get(self.active).map(|t| t.url.clone()).unwrap_or_default();
+            if !page_url.is_empty() && page_url != "about:blank" {
+                let marked = self.bookmarks.contains(&page_url);
+                let tip = if marked { "Remove bookmark (Ctrl+D)" } else { "Bookmark this page (Ctrl+D)" };
+                let star = ui.interact(star_rect, ui.scope_id().with("star"), Sense::click()).on_hover_text(tip);
+                if star.hovered() {
+                    ui.painter().rect_filled(star_rect, CornerRadius::same(4), BUTTON_HOVER);
+                }
+                icon(ui.painter(), star_rect.shrink(7.0), if marked { Icon::StarFilled } else { Icon::Star }, if marked { ACCENT } else { TEXT });
+                if star.clicked() {
+                    self.toggle_bookmark();
+                }
+            }
+
+            ui.add_space(4.0);
+            let menu = icon_button(ui, Icon::Library, true, "Bookmarks");
+            egui::Popup::menu(&menu).show(|ui| self.bookmarks_menu(ui));
         });
+    }
+
+    fn bookmarks_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(260.0);
+        let url = self.tabs.get(self.active).map(|t| t.url.clone()).unwrap_or_default();
+        let label = if self.bookmarks.contains(&url) { "Remove bookmark for this page" } else { "Bookmark this page" };
+        if ui.add_enabled(!url.is_empty() && url != "about:blank", egui::Button::new(label).shortcut_text("Ctrl+D")).clicked() {
+            self.toggle_bookmark();
+        }
+        let bar = if self.show_bookmarks_bar { "Hide bookmarks toolbar" } else { "Show bookmarks toolbar" };
+        if ui.add(egui::Button::new(bar).shortcut_text("Ctrl+Shift+B")).clicked() {
+            self.show_bookmarks_bar = !self.show_bookmarks_bar;
+        }
+        ui.separator();
+        if self.bookmarks.items.is_empty() {
+            ui.weak("No bookmarks yet");
+        }
+        let mut open = None;
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            for (i, b) in self.bookmarks.items.iter().enumerate() {
+                let r = ui.add(egui::Button::new(truncate(&b.title, 48)).truncate()).on_hover_text(&b.url);
+                if r.clicked() {
+                    open = Some((i, false));
+                } else if r.middle_clicked() {
+                    open = Some((i, true));
+                }
+            }
+        });
+        if let Some((i, new_tab)) = open {
+            let url = self.bookmarks.items[i].url.clone();
+            self.open(&url, new_tab);
+            ui.close();
+        }
+    }
+
+    fn bookmarks_bar(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let more_width = 34.0;
+            let mut hidden = Vec::new();
+            for (i, b) in self.bookmarks.items.iter().enumerate() {
+                let text = truncate(&b.title, 24);
+                let width = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), TEXT).size().x) + 30.0;
+                if !hidden.is_empty() || width > ui.available_width() - more_width {
+                    hidden.push(i);
+                    continue;
+                }
+                let r = ui.add(egui::Button::new(egui::RichText::new(text).size(13.0).color(TEXT)).frame(false).min_size(vec2(0.0, 24.0))).on_hover_text(&b.url);
+                bookmark_actions(&r, i, &mut action);
+            }
+            if !hidden.is_empty() {
+                let more = ui.add(egui::Button::new(egui::RichText::new("»").size(15.0).color(TEXT)).frame(false).min_size(vec2(28.0, 24.0))).on_hover_text("More bookmarks");
+                egui::Popup::menu(&more).show(|ui| {
+                    for i in hidden {
+                        let b = &self.bookmarks.items[i];
+                        let r = ui.add(egui::Button::new(truncate(&b.title, 48)).truncate()).on_hover_text(&b.url);
+                        bookmark_actions(&r, i, &mut action);
+                    }
+                });
+            }
+        });
+        match action {
+            Some(BookmarkAction::Open(i, new_tab)) => {
+                let url = self.bookmarks.items[i].url.clone();
+                self.open(&url, new_tab);
+            }
+            Some(BookmarkAction::Delete(i)) => self.bookmarks.remove(i),
+            None => {}
+        }
     }
 
     fn page(&mut self, ui: &mut egui::Ui) {
@@ -615,6 +740,12 @@ impl BrowserApp {
             .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin::symmetric(6, 4)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui));
+        if self.show_bookmarks_bar && !self.bookmarks.items.is_empty() {
+            egui::Panel::top("bookmarks")
+                .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 }))
+                .show_separator_line(false)
+                .show(ui, |ui| self.bookmarks_bar(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ui, |ui| self.page(ui));
@@ -644,6 +775,36 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         history: Vec::new(),
         history_index: 0,
     }
+}
+
+enum BookmarkAction {
+    Open(usize, bool),
+    Delete(usize),
+}
+
+/// Click opens, middle-click opens in a new tab, right-click offers both plus delete.
+fn bookmark_actions(r: &egui::Response, i: usize, action: &mut Option<BookmarkAction>) {
+    if r.clicked() {
+        *action = Some(BookmarkAction::Open(i, false));
+    } else if r.middle_clicked() {
+        *action = Some(BookmarkAction::Open(i, true));
+    }
+    r.context_menu(|ui| {
+        if ui.button("Open").clicked() {
+            *action = Some(BookmarkAction::Open(i, false));
+        }
+        if ui.button("Open in new tab").clicked() {
+            *action = Some(BookmarkAction::Open(i, true));
+        }
+        ui.separator();
+        if ui.button("Delete").clicked() {
+            *action = Some(BookmarkAction::Delete(i));
+        }
+    });
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
 }
 
 fn select_all(ctx: &egui::Context, out: &egui::text_edit::TextEditOutput, len: usize) {
@@ -727,6 +888,9 @@ enum Icon {
     Reload,
     Close,
     Plus,
+    Star,
+    StarFilled,
+    Library,
 }
 
 fn icon_button(ui: &mut egui::Ui, kind: Icon, enabled: bool, tooltip: &str) -> egui::Response {
@@ -767,6 +931,29 @@ fn icon(p: &egui::Painter, r: Rect, kind: Icon, color: Color32) {
         Icon::Close => {
             p.line_segment([r.left_top(), r.right_bottom()], s);
             p.line_segment([r.right_top(), r.left_bottom()], s);
+        }
+        Icon::Star | Icon::StarFilled => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let radius = if i % 2 == 0 { r.width() / 2.0 } else { r.width() / 4.6 };
+                    let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    c + radius * Vec2::angled(a)
+                })
+                .collect();
+            if matches!(kind, Icon::StarFilled) {
+                p.add(egui::Shape::convex_polygon(pts.clone(), color, Stroke::NONE));
+                // convex_polygon fills the hull; redraw the outline so the star shape reads
+                p.add(egui::Shape::closed_line(pts, s));
+            } else {
+                p.add(egui::Shape::closed_line(pts, s));
+            }
+        }
+        Icon::Library => {
+            for (i, h) in [0.75f32, 1.0, 0.85].iter().enumerate() {
+                let x = r.left() + 2.0 + i as f32 * r.width() / 3.2;
+                p.line_segment([pos2(x, r.bottom()), pos2(x, r.bottom() - r.height() * h)], s);
+            }
+            p.line_segment([pos2(r.right() - 4.0, r.bottom()), pos2(r.right(), r.top() + 2.0)], s);
         }
         Icon::Plus => {
             p.line_segment([pos2(c.x, r.top()), pos2(c.x, r.bottom())], s);

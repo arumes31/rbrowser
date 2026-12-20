@@ -50,9 +50,11 @@ The first build compiles Obscura and links V8, which takes a while.
 | Address bar | `Ctrl+L` or `F6`; text that isn't a URL searches DuckDuckGo |
 | Back / forward | buttons, `Alt+Left` / `Alt+Right` |
 | Reload / stop | button, `F5`, `Ctrl+R` |
+| Bookmark page | star in the address bar, `Ctrl+D` (again removes it) |
+| Bookmarks | toolbar under the address bar (`Ctrl+Shift+B` hides it), the bookmarks button; middle-click opens in a new tab, right-click to delete |
 
-Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies are kept
-in `%LOCALAPPDATA%\rBrowser\storage`.
+Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
+`%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
 ## Limits
 
@@ -61,5 +63,5 @@ in `%LOCALAPPDATA%\rBrowser\storage`.
 - Printable keys reach the page as text input (`Input.insertText`), so pages that listen for
   `keydown` on letters (games, some editors) won't see them.
 - Debug builds abort inside V8 at startup (`table->address(index) == table->address(encoded_index)`); use `--release`.
-- Not built yet: favicons, bookmarks, downloads, the menu, find-in-page, zoom, cursor shapes
+- Not built yet: favicons, downloads, history, the menu, find-in-page, zoom, cursor shapes
   from the page, and text selection copy.

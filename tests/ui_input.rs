@@ -17,7 +17,7 @@ impl Harness {
     fn new() -> Self {
         let (tx, out) = mpsc::channel();
         let (inject, rx) = mpsc::channel();
-        let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()));
+        let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None);
         let mut h = Self { app, ctx: egui::Context::default(), out, inject };
         // Engine answers: createTarget (id 2), then attachToTarget (id 3).
         h.engine(json!({ "id": 2, "result": { "targetId": "t1" } }));
@@ -64,7 +64,7 @@ fn find<'a>(sent: &'a [Value], method: &str, kind: &str) -> &'a Value {
 fn opening_navigates_the_attached_tab() {
     let (tx, out) = mpsc::channel();
     let (inject, rx) = mpsc::channel();
-    let mut app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()));
+    let mut app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None);
     let ctx = egui::Context::default();
     inject.send(Incoming::Msg(json!({ "id": 2, "result": { "targetId": "t1" } }))).unwrap();
     ctx.run_ui(RawInput::default(), |ui| app.show(ui)).textures_delta.clear();
@@ -118,4 +118,26 @@ fn clicks_outside_the_page_are_not_forwarded() {
     let mut h = Harness::new();
     h.click(Pos2::new(500.0, 10.0)); // tab strip
     assert!(!h.sent().iter().any(|m| m["params"]["type"] == "mousePressed"));
+}
+
+#[test]
+fn ctrl_d_bookmarks_the_page_and_the_toolbar_opens_it() {
+    let mut h = Harness::new();
+    h.engine(json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": {
+        "targetId": "t1", "type": "page", "title": "Example Domain", "url": "https://example.com/" } } }));
+    h.frame(vec![]);
+    let ctrl_d = |pressed| Event::Key { key: egui::Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::CTRL };
+    h.frame(vec![ctrl_d(true), ctrl_d(false)]);
+    assert_eq!(h.app.bookmarks().items.len(), 1);
+    assert_eq!(h.app.bookmarks().items[0].title, "Example Domain");
+    h.frame(vec![]); // lay out the bookmarks toolbar
+    h.sent();
+
+    // The toolbar sits under the navigation bar; its first item starts at the left edge.
+    h.click(Pos2::new(30.0, 94.0));
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| m["method"] == "Page.navigate" && m["params"]["url"] == "https://example.com/"), "{sent:#?}");
+
+    h.frame(vec![ctrl_d(true), ctrl_d(false)]);
+    assert!(h.app.bookmarks().items.is_empty(), "Ctrl+D again removes it");
 }
