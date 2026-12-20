@@ -26,7 +26,9 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("rBrowser")
             .with_inner_size([1280.0, 860.0])
-            .with_min_inner_size([480.0, 320.0]),
+            .with_min_inner_size([480.0, 320.0])
+            // Firefox-style: tabs and window buttons share the top row (see app.rs tab_strip).
+            .with_decorations(false),
         ..Default::default()
     };
     eframe::run_native(

@@ -4,7 +4,7 @@ use crate::addons::{Addons, Kind};
 use crate::bookmarks::Bookmarks;
 use crate::intercept::Interceptor;
 use crate::cdp::{Cdp, Incoming};
-use eframe::egui::{
+use eframe::egui::{ViewportCommand, 
     self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
@@ -23,6 +23,8 @@ const TAB_HOVER: Color32 = Color32::from_rgb(0x32, 0x31, 0x3a);
 const BUTTON_HOVER: Color32 = Color32::from_rgb(0x52, 0x52, 0x5e);
 const FIELD_BG: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x22);
 const ACCENT: Color32 = Color32::from_rgb(0x00, 0xdd, 0xff);
+/// Width of the minimize, maximize and close buttons, as in Windows 11.
+const CAPTION_W: f32 = 46.0;
 const TEXT: Color32 = Color32::from_rgb(0xfb, 0xfb, 0xfe);
 const TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x9d);
 
@@ -757,7 +759,8 @@ impl BrowserApp {
         let mut add = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let reserve = 40.0;
+            // + button, a strip to grab the window by, and the three window buttons.
+            let reserve = 40.0 + 48.0 + CAPTION_W * 3.0;
             let n = self.tabs.len().max(1) as f32;
             let width = ((ui.available_width() - reserve) / n).clamp(60.0, 240.0);
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -794,6 +797,7 @@ impl BrowserApp {
                 }
             }
             add = icon_button(ui, Icon::Plus, true, "Open a new tab (Ctrl+T)").clicked();
+            self.window_controls(ui);
         });
         if let Some(i) = close {
             self.close_tab(i);
@@ -802,6 +806,65 @@ impl BrowserApp {
         }
         if add {
             self.new_tab("about:blank".into());
+        }
+    }
+
+    /// The title bar's job, since the window has no decorations: drag area and window buttons.
+    fn window_controls(&self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let drag_w = (ui.available_width() - CAPTION_W * 3.0).max(0.0);
+        let (_, drag) = ui.allocate_exact_size(vec2(drag_w, 32.0), Sense::click_and_drag());
+        if drag.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        } else if drag.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let caption = |ui: &mut egui::Ui, kind: Icon, tip: &str, hover: Color32| {
+            let (rect, resp) = ui.allocate_exact_size(vec2(CAPTION_W, 32.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), hover);
+            }
+            icon(ui.painter(), Rect::from_center_size(rect.center(), vec2(11.0, 11.0)), kind, TEXT);
+            resp.on_hover_text(tip).clicked()
+        };
+        if caption(ui, Icon::Minimize, "Minimize", BUTTON_HOVER) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        let (kind, tip) = if maximized { (Icon::Restore, "Restore Down") } else { (Icon::Maximize, "Maximize") };
+        if caption(ui, kind, tip, BUTTON_HOVER) {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+        if caption(ui, Icon::Close, "Close", Color32::from_rgb(0xe8, 0x11, 0x23)) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    /// Resizing from the window edges, which an undecorated window doesn't do by itself.
+    fn resize_edges(&self, ctx: &egui::Context) {
+        const EDGE: f32 = 5.0;
+        if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            return;
+        }
+        let Some(p) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let r = ctx.content_rect();
+        let (w, e, n, s) = (p.x < r.left() + EDGE, p.x > r.right() - EDGE, p.y < r.top() + EDGE, p.y > r.bottom() - EDGE);
+        use egui::{CursorIcon as C, ResizeDirection as D};
+        let (dir, cursor) = match (n, s, w, e) {
+            (true, _, true, _) => (D::NorthWest, C::ResizeNwSe),
+            (true, _, _, true) => (D::NorthEast, C::ResizeNeSw),
+            (_, true, true, _) => (D::SouthWest, C::ResizeNeSw),
+            (_, true, _, true) => (D::SouthEast, C::ResizeNwSe),
+            (true, ..) => (D::North, C::ResizeVertical),
+            (_, true, ..) => (D::South, C::ResizeVertical),
+            (_, _, true, _) => (D::West, C::ResizeHorizontal),
+            (_, _, _, true) => (D::East, C::ResizeHorizontal),
+            _ => return,
+        };
+        ctx.set_cursor_icon(cursor);
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
         }
     }
 
@@ -1049,6 +1112,7 @@ impl BrowserApp {
         self.poll_titles(&ctx);
         self.sync_addons();
         self.shortcuts(&ctx);
+        self.resize_edges(&ctx);
 
         egui::Panel::top("tabs")
             .frame(egui::Frame::new().fill(STRIP_BG).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 2 }))
@@ -1217,6 +1281,9 @@ enum Icon {
     Puzzle,
     Shield,
     ShieldOff,
+    Minimize,
+    Maximize,
+    Restore,
 }
 
 fn icon_button(ui: &mut egui::Ui, kind: Icon, enabled: bool, tooltip: &str) -> egui::Response {
@@ -1280,6 +1347,19 @@ fn icon(p: &egui::Painter, r: Rect, kind: Icon, color: Color32) {
                 p.line_segment([pos2(x, r.bottom()), pos2(x, r.bottom() - r.height() * h)], s);
             }
             p.line_segment([pos2(r.right() - 4.0, r.bottom()), pos2(r.right(), r.top() + 2.0)], s);
+        }
+        Icon::Minimize => {
+            p.line_segment([pos2(r.left(), c.y), pos2(r.right(), c.y)], Stroke::new(1.0, color));
+        }
+        Icon::Maximize => {
+            p.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, color), StrokeKind::Inside);
+        }
+        Icon::Restore => {
+            let s1 = Stroke::new(1.0, color);
+            let front = Rect::from_min_max(pos2(r.left(), r.top() + 2.5), pos2(r.right() - 2.5, r.bottom()));
+            p.rect_stroke(front, CornerRadius::ZERO, s1, StrokeKind::Inside);
+            p.line_segment([pos2(r.left() + 2.5, r.top() + 0.5), pos2(r.right() - 0.5, r.top() + 0.5)], s1);
+            p.line_segment([pos2(r.right() - 0.5, r.top() + 0.5), pos2(r.right() - 0.5, r.bottom() - 2.5)], s1);
         }
         Icon::Shield | Icon::ShieldOff => {
             let q = r.expand(1.0);

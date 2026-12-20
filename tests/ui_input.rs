@@ -1,6 +1,6 @@
 //! Feeds egui input into the real browser UI (headless) and checks the CDP commands it sends.
 
-use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+use eframe::egui::{self, Event, ViewportCommand, ViewportId, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use rbrowser::app::BrowserApp;
 use rbrowser::cdp::{Cdp, Incoming};
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ struct Harness {
     ctx: egui::Context,
     out: mpsc::Receiver<String>,
     inject: mpsc::Sender<Incoming>,
+    commands: Vec<ViewportCommand>,
 }
 
 impl Harness {
@@ -18,7 +19,7 @@ impl Harness {
         let (tx, out) = mpsc::channel();
         let (inject, rx) = mpsc::channel();
         let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None, Default::default());
-        let mut h = Self { app, ctx: egui::Context::default(), out, inject };
+        let mut h = Self { app, ctx: egui::Context::default(), out, inject, commands: Vec::new() };
         // Engine answers: createTarget (id 2), then attachToTarget (id 3).
         h.engine(json!({ "id": 2, "result": { "targetId": "t1" } }));
         h.frame(vec![]);
@@ -40,7 +41,9 @@ impl Harness {
             ..Default::default()
         };
         let app = &mut self.app;
-        self.ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear(); // headless: no renderer applies them
+        let mut output = self.ctx.run_ui(input, |ui| app.show(ui));
+        output.textures_delta.clear(); // headless: no renderer applies them
+        self.commands.extend(output.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default());
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -140,4 +143,15 @@ fn ctrl_d_bookmarks_the_page_and_the_toolbar_opens_it() {
 
     h.frame(vec![ctrl_d(true), ctrl_d(false)]);
     assert!(h.app.bookmarks().items.is_empty(), "Ctrl+D again removes it");
+}
+
+#[test]
+fn window_buttons_live_in_the_tab_strip() {
+    let mut h = Harness::new();
+    // 1000 px window, 6 px strip margin, three 46 px buttons: minimize, maximize, close.
+    for (x, expected) in [(879.0, ViewportCommand::Minimized(true)), (925.0, ViewportCommand::Maximized(true)), (971.0, ViewportCommand::Close)] {
+        h.commands.clear();
+        h.click(Pos2::new(x, 22.0));
+        assert!(h.commands.contains(&expected), "{expected:?} not in {:?}", h.commands);
+    }
 }
