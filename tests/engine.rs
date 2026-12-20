@@ -1,0 +1,66 @@
+//! Headless self-check: boot the embedded engine, open a page, get a title and a decoded frame,
+//! and check that input reaches the page.
+
+use rbrowser::cdp::{self, Incoming};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+const PAGE: &str = "data:text/html,<title>Hello rBrowser</title><body style='margin:0;height:3000px'>\
+<button id=b style='position:absolute;left:0;top:0;width:200px;height:100px' \
+onclick=\"document.title='clicked'\">x</button></body>";
+
+fn wait_for(rx: &std::sync::mpsc::Receiver<Incoming>, what: &str, mut f: impl FnMut(&Incoming) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(Incoming::Closed(why)) => panic!("engine closed: {why}"),
+            Ok(m) if f(&m) => return,
+            _ => {}
+        }
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn response(rx: &std::sync::mpsc::Receiver<Incoming>, id: u64) -> Value {
+    let mut out = Value::Null;
+    wait_for(rx, "response", |m| match m {
+        Incoming::Msg(v) if v["id"].as_u64() == Some(id) => {
+            out = v.clone();
+            true
+        }
+        _ => false,
+    });
+    out
+}
+
+#[test]
+fn engine_renders_and_takes_input() {
+    let engine = rbrowser::engine::start(None).expect("engine starts");
+    let (cdp, rx) = cdp::connect(engine.port, &engine.token, || {}).expect("CDP connects");
+
+    let id = cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
+    let target = response(&rx, id)["result"]["targetId"].as_str().unwrap().to_string();
+    let id = cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None);
+    let session = response(&rx, id)["result"]["sessionId"].as_str().unwrap().to_string();
+    let s = Some(session.as_str());
+    cdp.send("Page.enable", json!({}), s);
+    cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 800, "height": 600, "deviceScaleFactor": 1, "mobile": false }), s);
+    cdp.send("Page.navigate", json!({ "url": PAGE }), s);
+    wait_for(&rx, "title", |m| matches!(m, Incoming::Msg(v) if v["method"] == "Target.targetInfoChanged" && v["params"]["targetInfo"]["title"] == "Hello rBrowser"));
+
+    cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 80 }), s);
+    wait_for(&rx, "frame", |m| matches!(m, Incoming::Frame(f) if f.width == 800 && f.height == 600 && f.rgba.len() == 800 * 600 * 4));
+
+    for kind in ["mousePressed", "mouseReleased"] {
+        cdp.send("Input.dispatchMouseEvent", json!({ "type": kind, "x": 50, "y": 50, "button": "left", "clickCount": 1 }), s);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let id = cdp.send("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true }), s);
+    assert_eq!(response(&rx, id)["result"]["result"]["value"], "clicked", "click should reach the button");
+
+    cdp.send("Input.dispatchMouseEvent", json!({ "type": "mouseWheel", "x": 300, "y": 300, "deltaX": 0, "deltaY": 400 }), s);
+    std::thread::sleep(Duration::from_millis(500));
+    let id = cdp.send("Runtime.evaluate", json!({ "expression": "scrollY", "returnByValue": true }), s);
+    let scrolled = response(&rx, id)["result"]["result"]["value"].as_f64().unwrap_or(0.0);
+    assert!(scrolled > 0.0, "wheel should scroll the page, scrollY = {scrolled}");
+}

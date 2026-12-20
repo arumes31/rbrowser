@@ -1,0 +1,24 @@
+[package]
+name = "rbrowser"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "A native Windows browser: egui UI with Obscura's Rust/V8 engine embedded in-process"
+
+[dependencies]
+# Obscura's engine, embedded in-process. Pinned: its internal API is not semver-stable.
+obscura-cdp = { git = "https://github.com/h4ckf0r0day/obscura", rev = "d379fd9ce23bf2dc57e27361a075b3d3b53ffa36", features = ["render"] }
+obscura-js = { git = "https://github.com/h4ckf0r0day/obscura", rev = "d379fd9ce23bf2dc57e27361a075b3d3b53ffa36" }
+obscura-net = { git = "https://github.com/h4ckf0r0day/obscura", rev = "d379fd9ce23bf2dc57e27361a075b3d3b53ffa36" }
+tokio = { version = "1", features = ["rt"] }
+eframe = "0.38"
+tungstenite = "0.30"
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+
+[profile.dev.package."*"]
+opt-level = 2 # the engine (layout, raster, JPEG) is unusably slow unoptimized

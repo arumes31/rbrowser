@@ -1,0 +1,160 @@
+//! Minimal CDP client: one I/O thread owns the WebSocket; the UI sends JSON and receives events.
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use std::io::ErrorKind;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Duration;
+use tungstenite::{Message, client::IntoClientRequest};
+
+pub struct Frame {
+    pub session: String,
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+    /// Page size in CSS pixels, from the frame metadata.
+    pub css_width: f32,
+    pub css_height: f32,
+}
+
+pub enum Incoming {
+    /// A response (`id`) or an event (`method`).
+    Msg(Value),
+    Frame(Frame),
+    Closed(String),
+}
+
+#[derive(Clone)]
+pub struct Cdp {
+    tx: Sender<String>,
+    ids: Arc<AtomicU64>,
+}
+
+impl Cdp {
+    /// A client whose commands go to `tx` (for tests).
+    pub fn from_sender(tx: Sender<String>) -> Self {
+        Self { tx, ids: Arc::new(AtomicU64::new(1)) }
+    }
+
+    /// Sends a command; `session` targets a page, `None` the browser. Returns the message id.
+    pub fn send(&self, method: &str, params: Value, session: Option<&str>) -> u64 {
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(s) = session {
+            msg["sessionId"] = json!(s);
+        }
+        let text = msg.to_string();
+        if trace() && method != "Page.screencastFrameAck" {
+            eprintln!("-> {text}");
+        }
+        let _ = self.tx.send(text);
+        id
+    }
+}
+
+pub fn connect(
+    port: u16,
+    token: &str,
+    wake: impl Fn() + Send + 'static,
+) -> anyhow::Result<(Cdp, Receiver<Incoming>)> {
+    let mut req = format!("ws://127.0.0.1:{port}/devtools/browser").into_client_request()?;
+    req.headers_mut().insert("Authorization", format!("Bearer {token}").parse()?);
+    let stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_nodelay(true)?;
+    let (mut ws, _) = tungstenite::client(req, stream).map_err(|e| anyhow::anyhow!("CDP handshake: {e}"))?;
+    ws.get_mut().set_nonblocking(true)?;
+
+    let (out_tx, out_rx) = mpsc::channel::<String>();
+    let (in_tx, in_rx) = mpsc::channel::<Incoming>();
+    let ids = Arc::new(AtomicU64::new(1));
+    let cdp = Cdp { tx: out_tx, ids: ids.clone() };
+    let acker = cdp.clone();
+
+    std::thread::Builder::new().name("cdp-io".into()).spawn(move || {
+        let close = |why: String| {
+            let _ = in_tx.send(Incoming::Closed(why));
+            wake();
+        };
+        loop {
+            let mut busy = false;
+            loop {
+                match out_rx.try_recv() {
+                    Ok(text) => {
+                        busy = true;
+                        if let Err(e) = ws.write(Message::text(text)) {
+                            if !is_would_block(&e) {
+                                return close(format!("CDP write: {e}"));
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return, // UI is gone
+                }
+            }
+            if let Err(e) = ws.flush() {
+                if !is_would_block(&e) {
+                    return close(format!("CDP write: {e}"));
+                }
+            }
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    busy = true;
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    if trace() && v["method"] != "Page.screencastFrame" {
+                        eprintln!("<- {}", text.chars().take(400).collect::<String>());
+                    }
+                    let msg = if v["method"] == "Page.screencastFrame" {
+                        let session = v["sessionId"].as_str().unwrap_or_default().to_string();
+                        // Ack first: Obscura sends the next frame only after the ack.
+                        acker.send("Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] }), Some(&session));
+                        match decode_frame(&v["params"], session) {
+                            Some(f) => Incoming::Frame(f),
+                            None => continue,
+                        }
+                    } else {
+                        Incoming::Msg(v)
+                    };
+                    if in_tx.send(msg).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+                Ok(Message::Close(_)) => return close("CDP connection closed".into()),
+                Ok(_) => {}
+                Err(e) if is_would_block(&e) => {}
+                Err(e) => return close(format!("CDP read: {e}")),
+            }
+            if !busy {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    })?;
+    Ok((cdp, in_rx))
+}
+
+/// `RBROWSER_TRACE=1` logs CDP traffic to stderr.
+fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RBROWSER_TRACE").is_some())
+}
+
+fn is_would_block(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(io) if io.kind() == ErrorKind::WouldBlock)
+}
+
+fn decode_frame(params: &Value, session: String) -> Option<Frame> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(params["data"].as_str()?).ok()?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+    let meta = &params["metadata"];
+    Some(Frame {
+        session,
+        width: img.width() as usize,
+        height: img.height() as usize,
+        css_width: meta["deviceWidth"].as_f64().unwrap_or(img.width() as f64) as f32,
+        css_height: meta["deviceHeight"].as_f64().unwrap_or(img.height() as f64) as f32,
+        rgba: img.into_raw(),
+    })
+}

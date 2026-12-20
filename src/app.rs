@@ -1,0 +1,794 @@
+//! Browser chrome (tab strip + navigation toolbar) drawn with egui; pages come from the engine.
+
+use crate::cdp::{Cdp, Incoming};
+use eframe::egui::{
+    self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
+    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2,
+};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+// Dark browser palette.
+const STRIP_BG: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x22);
+const TOOLBAR_BG: Color32 = Color32::from_rgb(0x2b, 0x2a, 0x33);
+const TAB_SELECTED: Color32 = Color32::from_rgb(0x42, 0x41, 0x4d);
+const TAB_HOVER: Color32 = Color32::from_rgb(0x32, 0x31, 0x3a);
+const BUTTON_HOVER: Color32 = Color32::from_rgb(0x52, 0x52, 0x5e);
+const FIELD_BG: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x22);
+const ACCENT: Color32 = Color32::from_rgb(0x00, 0xdd, 0xff);
+const TEXT: Color32 = Color32::from_rgb(0xfb, 0xfb, 0xfe);
+const TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x9d);
+
+const NEW_TAB_TITLE: &str = "New Tab";
+
+struct Tab {
+    key: u64,
+    target_id: Option<String>,
+    session: Option<String>,
+    title: String,
+    url: String,
+    /// URL to open once the tab is attached.
+    initial_url: String,
+    texture: Option<TextureHandle>,
+    /// Page size in CSS px of the last frame.
+    frame_css: Vec2,
+    loading: bool,
+    history: Vec<i64>,
+    history_index: usize,
+}
+
+enum Pending {
+    Create(u64),
+    Attach(u64),
+    History(u64),
+}
+
+pub struct BrowserApp {
+    cdp: Cdp,
+    rx: Receiver<Incoming>,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_key: u64,
+    pending: HashMap<u64, Pending>,
+    url_text: String,
+    url_focus_request: bool,
+    /// Page viewport in CSS px as last sent to the engine, and the size waiting to be sent.
+    viewport: (u32, u32),
+    viewport_wanted: (u32, u32),
+    viewport_changed: Instant,
+    scale: f32,
+    page_id: egui::Id,
+    buttons_down: u32,
+    last_press: Option<(Instant, Pos2, PointerButton, u32)>,
+    fatal: Option<String>,
+    window_title: String,
+}
+
+impl BrowserApp {
+    pub fn new(cdp: Cdp, rx: Receiver<Incoming>, start_url: Option<String>) -> Self {
+        let mut app = Self {
+            cdp,
+            rx,
+            tabs: Vec::new(),
+            active: 0,
+            next_key: 1,
+            pending: HashMap::new(),
+            url_text: String::new(),
+            url_focus_request: start_url.is_none(),
+            viewport: (0, 0),
+            viewport_wanted: (1280, 800),
+            viewport_changed: Instant::now(),
+            scale: 1.0,
+            page_id: egui::Id::unique("page"),
+            buttons_down: 0,
+            last_press: None,
+            fatal: None,
+            window_title: String::new(),
+        };
+        app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
+        app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
+        app
+    }
+
+    fn new_tab(&mut self, url: String) {
+        let key = self.next_key;
+        self.next_key += 1;
+        let id = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
+        self.pending.insert(id, Pending::Create(key));
+        self.tabs.push(new_tab_state(key, None, url));
+        self.activate(self.tabs.len() - 1);
+        self.url_focus_request = self.tabs[self.active].initial_url == "about:blank";
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        let tab = self.tabs.remove(index);
+        if let Some(t) = tab.target_id {
+            self.cdp.send("Target.closeTarget", json!({ "targetId": t }), None);
+        }
+        if self.tabs.is_empty() {
+            self.new_tab("about:blank".into());
+            return;
+        }
+        let next = if index < self.active || self.active >= self.tabs.len() {
+            self.active.saturating_sub(1)
+        } else {
+            self.active
+        };
+        self.active = usize::MAX; // force re-activation so the new tab's screencast starts
+        self.activate(next.min(self.tabs.len() - 1));
+    }
+
+    fn activate(&mut self, index: usize) {
+        if index == self.active {
+            return;
+        }
+        if let Some(s) = self.tabs.get(self.active).and_then(|t| t.session.clone()) {
+            self.cdp.send("Page.stopScreencast", json!({}), Some(&s));
+        }
+        self.active = index;
+        let tab = &self.tabs[index];
+        self.url_text = display_url(&tab.url);
+        if let Some(s) = tab.session.clone() {
+            self.start_screencast(&s);
+        }
+    }
+
+    fn start_screencast(&self, session: &str) {
+        self.cdp.send(
+            "Page.startScreencast",
+            json!({ "format": "jpeg", "quality": 85, "maxWidth": 8192, "maxHeight": 8192 }),
+            Some(session),
+        );
+    }
+
+    fn set_metrics(&self, session: &str) {
+        let (w, h) = self.viewport;
+        self.cdp.send(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": w, "height": h, "deviceScaleFactor": self.scale, "mobile": false }),
+            Some(session),
+        );
+    }
+
+    fn active_session(&self) -> Option<String> {
+        self.tabs.get(self.active)?.session.clone()
+    }
+
+    fn send_active(&self, method: &str, params: Value) {
+        if let Some(s) = self.active_session() {
+            self.cdp.send(method, params, Some(&s));
+        }
+    }
+
+    fn navigate(&mut self, input: &str) {
+        let Some(url) = normalize_url(input) else { return };
+        self.url_text = url.clone();
+        self.send_active("Page.navigate", json!({ "url": url }));
+        self.focus_page_later();
+    }
+
+    fn focus_page_later(&mut self) {
+        self.url_focus_request = false;
+    }
+
+    fn go_history(&self, delta: isize) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let target = tab.history_index as isize + delta;
+        if let Some(&entry) = usize::try_from(target).ok().and_then(|i| tab.history.get(i)) {
+            self.send_active("Page.navigateToHistoryEntry", json!({ "entryId": entry }));
+        }
+    }
+
+    fn reload_or_stop(&self) {
+        let loading = self.tabs.get(self.active).is_some_and(|t| t.loading);
+        self.send_active(if loading { "Page.stopLoading" } else { "Page.reload" }, json!({}));
+    }
+
+    fn tab_by_session(&mut self, session: &str) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.session.as_deref() == Some(session))
+    }
+
+    fn tab_by_target(&mut self, target: &str) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.target_id.as_deref() == Some(target))
+    }
+
+    fn attach(&mut self, key: u64, target_id: &str) {
+        let id = self.cdp.send("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None);
+        self.pending.insert(id, Pending::Attach(key));
+    }
+
+    // ---- engine messages ----
+
+    fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Incoming::Closed(why) => self.fatal = Some(why),
+                Incoming::Frame(f) => {
+                    let Some(tab) = self.tab_by_session(&f.session) else { continue };
+                    let img = egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.rgba);
+                    tab.frame_css = vec2(f.css_width, f.css_height);
+                    match &mut tab.texture {
+                        Some(t) => t.set(img, TextureOptions::LINEAR),
+                        None => tab.texture = Some(ctx.load_texture(format!("page-{}", tab.key), img, TextureOptions::LINEAR)),
+                    }
+                }
+                Incoming::Msg(v) if v.get("id").is_some() => self.on_response(v),
+                Incoming::Msg(v) => self.on_event(v),
+            }
+        }
+    }
+
+    fn on_response(&mut self, v: Value) {
+        let Some(pending) = v["id"].as_u64().and_then(|id| self.pending.remove(&id)) else { return };
+        let result = &v["result"];
+        match pending {
+            Pending::Create(key) => {
+                let Some(target) = result["targetId"].as_str().map(str::to_string) else {
+                    self.fatal = Some(format!("Could not open a tab: {}", v["error"]));
+                    return;
+                };
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) else {
+                    // Closed before the engine answered.
+                    self.cdp.send("Target.closeTarget", json!({ "targetId": target }), None);
+                    return;
+                };
+                tab.target_id = Some(target.clone());
+                self.attach(key, &target);
+            }
+            Pending::Attach(key) => {
+                let Some(session) = result["sessionId"].as_str().map(str::to_string) else { return };
+                let Some(index) = self.tabs.iter().position(|t| t.key == key) else { return };
+                self.tabs[index].session = Some(session.clone());
+                for method in ["Page.enable", "Runtime.enable"] {
+                    self.cdp.send(method, json!({}), Some(&session));
+                }
+                if self.viewport != (0, 0) {
+                    self.set_metrics(&session);
+                }
+                let url = std::mem::take(&mut self.tabs[index].initial_url);
+                if url != "about:blank" && !url.is_empty() {
+                    self.cdp.send("Page.navigate", json!({ "url": url }), Some(&session));
+                }
+                if index == self.active {
+                    self.start_screencast(&session);
+                }
+            }
+            Pending::History(key) => {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) else { return };
+                tab.history = result["entries"].as_array().map(|a| a.iter().filter_map(|e| e["id"].as_i64()).collect()).unwrap_or_default();
+                tab.history_index = result["currentIndex"].as_u64().unwrap_or(0) as usize;
+            }
+        }
+    }
+
+    fn on_event(&mut self, v: Value) {
+        let params = &v["params"];
+        let session = v["sessionId"].as_str().unwrap_or_default().to_string();
+        match v["method"].as_str().unwrap_or_default() {
+            "Target.targetInfoChanged" => {
+                let info = &params["targetInfo"];
+                let target = info["targetId"].as_str().unwrap_or_default().to_string();
+                let active_target = self.tabs.get(self.active).and_then(|t| t.target_id.clone());
+                if let Some(tab) = self.tab_by_target(&target) {
+                    tab.title = info["title"].as_str().unwrap_or_default().to_string();
+                    tab.url = info["url"].as_str().unwrap_or_default().to_string();
+                    let url = display_url(&tab.url);
+                    if active_target.as_deref() == Some(target.as_str()) && !self.url_focus_request {
+                        self.url_text = url;
+                    }
+                }
+            }
+            "Target.targetCreated" => {
+                // Pages opened by a page (window.open, target=_blank) become new tabs.
+                let info = &params["targetInfo"];
+                let target = info["targetId"].as_str().unwrap_or_default().to_string();
+                if info["type"] == "page" && info["openerId"].is_string() && self.tab_by_target(&target).is_none() {
+                    let key = self.next_key;
+                    self.next_key += 1;
+                    self.tabs.push(new_tab_state(key, Some(target.clone()), String::new()));
+                    self.attach(key, &target);
+                    self.activate(self.tabs.len() - 1);
+                }
+            }
+            "Target.targetDestroyed" => {
+                let target = params["targetId"].as_str().unwrap_or_default().to_string();
+                if let Some(i) = self.tabs.iter().position(|t| t.target_id.as_deref() == Some(target.as_str())) {
+                    self.tabs[i].target_id = None; // already gone; don't close it again
+                    self.close_tab(i);
+                }
+            }
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading" => {
+                let started = v["method"] == "Page.frameStartedLoading";
+                let frame = params["frameId"].as_str().unwrap_or_default().to_string();
+                if let Some(tab) = self.tab_by_session(&session) {
+                    if tab.target_id.as_deref() == Some(frame.as_str()) {
+                        tab.loading = started;
+                    }
+                }
+            }
+            "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
+                let main = params["frame"]["parentId"].is_null();
+                if let Some(tab) = self.tab_by_session(&session) {
+                    if main {
+                        if let Some(url) = params["frame"]["url"].as_str().or(params["url"].as_str()) {
+                            tab.url = url.to_string();
+                        }
+                    }
+                    let key = tab.key;
+                    let id = self.cdp.send("Page.getNavigationHistory", json!({}), Some(&session));
+                    self.pending.insert(id, Pending::History(key));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- input ----
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let pressed = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if pressed(Modifiers::CTRL, Key::T) {
+            self.new_tab("about:blank".into());
+        }
+        if pressed(Modifiers::CTRL, Key::W) && !self.tabs.is_empty() {
+            self.close_tab(self.active);
+        }
+        if pressed(Modifiers::CTRL, Key::L) || pressed(Modifiers::NONE, Key::F6) {
+            self.url_focus_request = true;
+        }
+        if pressed(Modifiers::NONE, Key::F5) || pressed(Modifiers::CTRL, Key::R) {
+            self.reload_or_stop();
+        }
+        if pressed(Modifiers::ALT, Key::ArrowLeft) {
+            self.go_history(-1);
+        }
+        if pressed(Modifiers::ALT, Key::ArrowRight) {
+            self.go_history(1);
+        }
+        if pressed(Modifiers::CTRL, Key::Tab) && !self.tabs.is_empty() {
+            self.activate((self.active + 1) % self.tabs.len());
+        }
+        if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) && !self.tabs.is_empty() {
+            self.activate((self.active + self.tabs.len() - 1) % self.tabs.len());
+        }
+    }
+
+    fn forward_input(&mut self, ui: &egui::Ui, rect: Rect, focused: bool) {
+        let events = ui.input(|i| i.events.clone());
+        for ev in events {
+            match ev {
+                Event::PointerMoved(pos) if rect.contains(pos) || self.buttons_down != 0 => {
+                    let p = pos - rect.min;
+                    self.send_active("Input.dispatchMouseEvent", json!({
+                        "type": "mouseMoved", "x": p.x, "y": p.y, "buttons": self.buttons_down,
+                    }));
+                }
+                Event::PointerButton { pos, button, pressed, modifiers } => {
+                    let Some((name, bit)) = mouse_button(button) else { continue };
+                    if pressed && !rect.contains(pos) {
+                        continue;
+                    }
+                    if !pressed && self.buttons_down & bit == 0 {
+                        continue;
+                    }
+                    let count = if pressed { self.click_count(pos, button) } else { self.last_press.map_or(1, |l| l.3) };
+                    if pressed {
+                        self.buttons_down |= bit;
+                    } else {
+                        self.buttons_down &= !bit;
+                    }
+                    let p = pos - rect.min;
+                    self.send_active("Input.dispatchMouseEvent", json!({
+                        "type": if pressed { "mousePressed" } else { "mouseReleased" },
+                        "x": p.x, "y": p.y, "button": name, "buttons": self.buttons_down,
+                        "clickCount": count, "modifiers": cdp_modifiers(modifiers),
+                    }));
+                }
+                Event::MouseWheel { unit, delta, modifiers, .. } => {
+                    let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else { continue };
+                    if !rect.contains(pos) {
+                        continue;
+                    }
+                    let step = match unit {
+                        egui::MouseWheelUnit::Point => 1.0,
+                        egui::MouseWheelUnit::Line => 40.0,
+                        egui::MouseWheelUnit::Page => rect.height(),
+                    };
+                    let p = pos - rect.min;
+                    self.send_active("Input.dispatchMouseEvent", json!({
+                        "type": "mouseWheel", "x": p.x, "y": p.y,
+                        "deltaX": -delta.x * step, "deltaY": -delta.y * step,
+                        "modifiers": cdp_modifiers(modifiers),
+                    }));
+                }
+                Event::Text(text) | Event::Paste(text) if focused => {
+                    self.send_active("Input.insertText", json!({ "text": text }));
+                }
+                Event::Key { key, pressed, modifiers, .. } if focused => {
+                    let Some((name, code, vk)) = key_info(key) else { continue };
+                    let mut params = json!({
+                        "type": if pressed { "rawKeyDown" } else { "keyUp" },
+                        "key": name, "code": code, "windowsVirtualKeyCode": vk,
+                        "modifiers": cdp_modifiers(modifiers),
+                    });
+                    if pressed && key == Key::Enter {
+                        params["type"] = json!("keyDown");
+                        params["text"] = json!("\r");
+                    }
+                    self.send_active("Input.dispatchKeyEvent", params);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn click_count(&mut self, pos: Pos2, button: PointerButton) -> u32 {
+        let now = Instant::now();
+        let count = match self.last_press {
+            Some((t, p, b, n)) if b == button && now - t < Duration::from_millis(500) && p.distance(pos) < 5.0 => n + 1,
+            _ => 1,
+        };
+        self.last_press = Some((now, pos, button, count));
+        count
+    }
+
+    // ---- drawing ----
+
+    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+        let mut activate = None;
+        let mut close = None;
+        let mut add = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let reserve = 40.0;
+            let n = self.tabs.len().max(1) as f32;
+            let width = ((ui.available_width() - reserve) / n).clamp(60.0, 240.0);
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+                let selected = i == self.active;
+                let fill = if selected { TAB_SELECTED } else if resp.hovered() { TAB_HOVER } else { STRIP_BG };
+                ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+                let close_rect = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(22.0, 22.0));
+                let close_resp = ui.interact(close_rect, ui.scope_id().with(("close", tab.key)), Sense::click()).on_hover_text("Close tab (Ctrl+W)");
+                if close_resp.hovered() {
+                    ui.painter().rect_filled(close_rect, CornerRadius::same(3), BUTTON_HOVER);
+                }
+                icon(ui.painter(), close_rect.shrink(6.0), Icon::Close, TEXT);
+                let text_left = if tab.loading {
+                    let spin = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), vec2(14.0, 14.0));
+                    egui::Spinner::new().size(14.0).color(ACCENT).paint_at(ui, spin);
+                    rect.left() + 30.0
+                } else {
+                    rect.left() + 12.0
+                };
+                let title = if tab.title.is_empty() { tab_label(&tab.url) } else { tab.title.clone() };
+                let text_clip = Rect::from_min_max(pos2(text_left, rect.top()), pos2(close_rect.left() - 4.0, rect.bottom()));
+                ui.painter_at(text_clip).text(
+                    pos2(text_left, rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    title,
+                    egui::FontId::proportional(13.0),
+                    if selected { TEXT } else { TEXT_DIM.gamma_multiply(1.4) },
+                );
+                if close_resp.clicked() || resp.middle_clicked() {
+                    close = Some(i);
+                } else if resp.clicked() {
+                    activate = Some(i);
+                }
+            }
+            add = icon_button(ui, Icon::Plus, true, "Open a new tab (Ctrl+T)").clicked();
+        });
+        if let Some(i) = close {
+            self.close_tab(i);
+        } else if let Some(i) = activate {
+            self.activate(i);
+        }
+        if add {
+            self.new_tab("about:blank".into());
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let (can_back, can_fwd, loading) = self.tabs.get(self.active).map_or((false, false, false), |t| {
+            (t.history_index > 0, t.history_index + 1 < t.history.len(), t.loading)
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if icon_button(ui, Icon::Back, can_back, "Go back one page (Alt+Left)").clicked() {
+                self.go_history(-1);
+            }
+            if icon_button(ui, Icon::Forward, can_fwd, "Go forward one page (Alt+Right)").clicked() {
+                self.go_history(1);
+            }
+            let (reload_icon, reload_tip) = if loading { (Icon::Close, "Stop loading this page") } else { (Icon::Reload, "Reload current page (F5)") };
+            if icon_button(ui, reload_icon, true, reload_tip).clicked() {
+                self.reload_or_stop();
+            }
+            ui.add_space(4.0);
+
+            let (field, _) = ui.allocate_exact_size(vec2(ui.available_width() - 4.0, 32.0), Sense::hover());
+            let edit_id = egui::Id::unique("urlbar");
+            let focused = ui.memory(|m| m.has_focus(edit_id));
+            ui.painter().rect(field, CornerRadius::same(4), FIELD_BG, Stroke::new(if focused { 2.0 } else { 0.0 }, ACCENT), StrokeKind::Inside);
+            let inner = field.shrink2(vec2(10.0, 7.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+            let out = egui::TextEdit::singleline(&mut self.url_text)
+                .id(edit_id)
+                .frame(egui::Frame::NONE)
+                .hint_text("Search with DuckDuckGo or enter address")
+                .text_color(TEXT)
+                .font(egui::FontId::proportional(14.0))
+                .desired_width(inner.width())
+                .show(&mut child);
+            if self.url_focus_request {
+                self.url_focus_request = false;
+                out.response.request_focus();
+            }
+            if out.response.gained_focus() {
+                select_all(ui.ctx(), &out, self.url_text.chars().count());
+            }
+            if out.response.lost_focus() {
+                if ui.input(|i| i.key_pressed(Key::Enter)) {
+                    let text = self.url_text.clone();
+                    self.navigate(&text);
+                    ui.memory_mut(|m| m.request_focus(self.page_id));
+                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if let Some(t) = self.tabs.get(self.active) {
+                        self.url_text = display_url(&t.url);
+                    }
+                }
+            }
+        });
+    }
+
+    fn page(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let resp = ui.interact(rect, self.page_id, Sense::click_and_drag());
+        if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
+            resp.request_focus();
+        }
+        let focused = resp.has_focus();
+        if focused {
+            // Keep Tab, arrows and Escape for the page instead of egui focus navigation.
+            ui.memory_mut(|m| m.set_focus_lock_filter(self.page_id, EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
+        }
+
+        // Track the viewport; push it to the engine once the size has settled.
+        let scale = ui.ctx().pixels_per_point();
+        let wanted = (rect.width().round().max(1.0) as u32, rect.height().round().max(1.0) as u32);
+        if wanted != self.viewport_wanted || scale != self.scale {
+            self.viewport_wanted = wanted;
+            self.scale = scale;
+            self.viewport_changed = Instant::now();
+        }
+        if self.viewport != self.viewport_wanted {
+            let settle = Duration::from_millis(120);
+            if self.viewport_changed.elapsed() >= settle || self.viewport == (0, 0) {
+                self.viewport = self.viewport_wanted;
+                let sessions: Vec<String> = self.tabs.iter().filter_map(|t| t.session.clone()).collect();
+                for s in sessions {
+                    self.set_metrics(&s);
+                }
+            } else {
+                ui.ctx().request_repaint_after(settle);
+            }
+        }
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::WHITE);
+        if let Some(why) = &self.fatal {
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("The engine stopped: {why}"), egui::FontId::proportional(16.0), Color32::DARK_RED);
+            return;
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            if let Some(tex) = &tab.texture {
+                let size = if tab.frame_css.x > 0.0 { tab.frame_css } else { tex.resolution_vec2() / scale };
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(tex.id(), Rect::from_min_size(rect.min, size), uv, Color32::WHITE);
+            }
+        }
+        self.forward_input(ui, rect, focused);
+    }
+}
+
+impl eframe::App for BrowserApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+}
+
+impl BrowserApp {
+    /// One frame of the whole window.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.pump(&ctx);
+        self.shortcuts(&ctx);
+
+        egui::Panel::top("tabs")
+            .frame(egui::Frame::new().fill(STRIP_BG).inner_margin(egui::Margin { left: 6, right: 6, top: 6, bottom: 2 }))
+            .show_separator_line(false)
+            .show(ui, |ui| self.tab_strip(ui));
+        egui::Panel::top("toolbar")
+            .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin::symmetric(6, 4)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.toolbar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::WHITE))
+            .show(ui, |ui| self.page(ui));
+
+        let title = match self.tabs.get(self.active) {
+            Some(t) if !t.title.is_empty() => format!("{} — rBrowser", t.title),
+            _ => "rBrowser".to_string(),
+        };
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+}
+
+fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Tab {
+    Tab {
+        key,
+        target_id,
+        session: None,
+        title: String::new(),
+        url: String::new(),
+        initial_url,
+        texture: None,
+        frame_css: Vec2::ZERO,
+        loading: false,
+        history: Vec::new(),
+        history_index: 0,
+    }
+}
+
+fn select_all(ctx: &egui::Context, out: &egui::text_edit::TextEditOutput, len: usize) {
+    use egui::text::{CCursor, CCursorRange};
+    let mut state = out.state.clone();
+    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(len))));
+    state.store(ctx, out.response.id);
+}
+
+fn display_url(url: &str) -> String {
+    if url == "about:blank" { String::new() } else { url.to_string() }
+}
+
+fn tab_label(url: &str) -> String {
+    if url.is_empty() || url == "about:blank" { NEW_TAB_TITLE.into() } else { url.into() }
+}
+
+/// Turns address-bar input into a URL: known schemes pass through, host-like text gets a
+/// scheme, anything else becomes a search.
+pub fn normalize_url(input: &str) -> Option<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(u) = url::Url::parse(s) {
+        if matches!(u.scheme(), "http" | "https" | "about" | "data" | "file") {
+            return Some(u.to_string());
+        }
+    }
+    let host = s.split(['/', '?', '#']).next().unwrap_or(s);
+    let is_local = host == "localhost" || host.starts_with("localhost:") || host.parse::<std::net::Ipv4Addr>().is_ok() || host.split(':').next().is_some_and(|h| h.parse::<std::net::Ipv4Addr>().is_ok());
+    if !s.contains(char::is_whitespace) && (is_local || (host.contains('.') && !host.starts_with('.') && !host.ends_with('.'))) {
+        let scheme = if is_local { "http" } else { "https" };
+        if let Ok(u) = url::Url::parse(&format!("{scheme}://{s}")) {
+            return Some(u.to_string());
+        }
+    }
+    let q: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
+    Some(format!("https://html.duckduckgo.com/html/?q={q}"))
+}
+
+fn mouse_button(b: PointerButton) -> Option<(&'static str, u32)> {
+    match b {
+        PointerButton::Primary => Some(("left", 1)),
+        PointerButton::Secondary => Some(("right", 2)),
+        PointerButton::Middle => Some(("middle", 4)),
+        _ => None,
+    }
+}
+
+fn cdp_modifiers(m: Modifiers) -> u32 {
+    (m.alt as u32) | (m.ctrl as u32) << 1 | (m.mac_cmd as u32) << 2 | (m.shift as u32) << 3
+}
+
+/// Non-text keys as CDP needs them: key, code, Windows virtual key code.
+/// shortcut: printable keys arrive as Input.insertText only, so page keydown handlers
+/// for letters (games, editors) don't fire; map them too if that matters.
+fn key_info(key: Key) -> Option<(&'static str, &'static str, u32)> {
+    Some(match key {
+        Key::Enter => ("Enter", "Enter", 13),
+        Key::Backspace => ("Backspace", "Backspace", 8),
+        Key::Tab => ("Tab", "Tab", 9),
+        Key::Escape => ("Escape", "Escape", 27),
+        Key::Delete => ("Delete", "Delete", 46),
+        Key::ArrowLeft => ("ArrowLeft", "ArrowLeft", 37),
+        Key::ArrowUp => ("ArrowUp", "ArrowUp", 38),
+        Key::ArrowRight => ("ArrowRight", "ArrowRight", 39),
+        Key::ArrowDown => ("ArrowDown", "ArrowDown", 40),
+        Key::Home => ("Home", "Home", 36),
+        Key::End => ("End", "End", 35),
+        Key::PageUp => ("PageUp", "PageUp", 33),
+        Key::PageDown => ("PageDown", "PageDown", 34),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Back,
+    Forward,
+    Reload,
+    Close,
+    Plus,
+}
+
+fn icon_button(ui: &mut egui::Ui, kind: Icon, enabled: bool, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), BUTTON_HOVER);
+    }
+    icon(ui.painter(), rect.shrink(9.0), kind, if enabled { TEXT } else { TEXT_DIM.gamma_multiply(0.6) });
+    resp.on_hover_text(tooltip)
+}
+
+fn icon(p: &egui::Painter, r: Rect, kind: Icon, color: Color32) {
+    let s = Stroke::new(1.6, color);
+    let c = r.center();
+    match kind {
+        Icon::Back | Icon::Forward => {
+            let dir = if matches!(kind, Icon::Back) { -1.0 } else { 1.0 };
+            let tip = pos2(c.x + dir * r.width() / 2.0, c.y);
+            p.line_segment([pos2(c.x - dir * r.width() / 2.0, c.y), tip], s);
+            p.line_segment([tip, pos2(tip.x - dir * r.width() * 0.4, c.y - r.height() * 0.4)], s);
+            p.line_segment([tip, pos2(tip.x - dir * r.width() * 0.4, c.y + r.height() * 0.4)], s);
+        }
+        Icon::Reload => {
+            let radius = r.width() / 2.0;
+            let pts: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let a = -0.9 + i as f32 / 24.0 * 5.2;
+                    c + radius * Vec2::angled(a)
+                })
+                .collect();
+            let end = *pts.last().unwrap_or(&c);
+            p.add(egui::Shape::line(pts, s));
+            let a = -0.9 + 5.2;
+            let tangent = Vec2::angled(a + std::f32::consts::FRAC_PI_2);
+            p.line_segment([end, end - tangent * 4.5 + Vec2::angled(a) * 3.0], s);
+            p.line_segment([end, end - tangent * 4.5 - Vec2::angled(a) * 3.0], s);
+        }
+        Icon::Close => {
+            p.line_segment([r.left_top(), r.right_bottom()], s);
+            p.line_segment([r.right_top(), r.left_bottom()], s);
+        }
+        Icon::Plus => {
+            p.line_segment([pos2(c.x, r.top()), pos2(c.x, r.bottom())], s);
+            p.line_segment([pos2(r.left(), c.y), pos2(r.right(), c.y)], s);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_url;
+
+    #[test]
+    fn address_bar_input() {
+        let n = |s: &str| normalize_url(s).unwrap();
+        assert_eq!(n("https://example.com"), "https://example.com/");
+        assert_eq!(n("example.com/a?b=1"), "https://example.com/a?b=1");
+        assert_eq!(n("localhost:3000"), "http://localhost:3000/");
+        assert_eq!(n("127.0.0.1:8080/x"), "http://127.0.0.1:8080/x");
+        assert_eq!(n("about:blank"), "about:blank");
+        assert_eq!(n("rust lang"), "https://html.duckduckgo.com/html/?q=rust+lang");
+        assert_eq!(n("hello"), "https://html.duckduckgo.com/html/?q=hello");
+        assert_eq!(n("a&b"), "https://html.duckduckgo.com/html/?q=a%26b");
+        assert_eq!(normalize_url("   "), None);
+    }
+}

@@ -1,0 +1,121 @@
+//! Feeds egui input into the real browser UI (headless) and checks the CDP commands it sends.
+
+use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+use rbrowser::app::BrowserApp;
+use rbrowser::cdp::{Cdp, Incoming};
+use serde_json::{Value, json};
+use std::sync::mpsc;
+
+struct Harness {
+    app: BrowserApp,
+    ctx: egui::Context,
+    out: mpsc::Receiver<String>,
+    inject: mpsc::Sender<Incoming>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let (tx, out) = mpsc::channel();
+        let (inject, rx) = mpsc::channel();
+        let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()));
+        let mut h = Self { app, ctx: egui::Context::default(), out, inject };
+        // Engine answers: createTarget (id 2), then attachToTarget (id 3).
+        h.engine(json!({ "id": 2, "result": { "targetId": "t1" } }));
+        h.frame(vec![]);
+        h.engine(json!({ "id": 3, "result": { "sessionId": "s1" } }));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.sent();
+        h
+    }
+
+    fn engine(&self, v: Value) {
+        self.inject.send(Incoming::Msg(v)).unwrap();
+    }
+
+    fn frame(&mut self, events: Vec<Event>) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        self.ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear(); // headless: no renderer applies them
+    }
+
+    fn sent(&self) -> Vec<Value> {
+        self.out.try_iter().map(|s| serde_json::from_str(&s).unwrap()).collect()
+    }
+
+    fn click(&mut self, pos: Pos2) {
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(pos), button(true)]);
+        self.frame(vec![button(false)]);
+    }
+}
+
+fn find<'a>(sent: &'a [Value], method: &str, kind: &str) -> &'a Value {
+    sent.iter()
+        .find(|m| m["method"] == method && m["params"]["type"] == kind)
+        .unwrap_or_else(|| panic!("no {method} {kind} in {sent:#?}"))
+}
+
+#[test]
+fn opening_navigates_the_attached_tab() {
+    let (tx, out) = mpsc::channel();
+    let (inject, rx) = mpsc::channel();
+    let mut app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()));
+    let ctx = egui::Context::default();
+    inject.send(Incoming::Msg(json!({ "id": 2, "result": { "targetId": "t1" } }))).unwrap();
+    ctx.run_ui(RawInput::default(), |ui| app.show(ui)).textures_delta.clear();
+    inject.send(Incoming::Msg(json!({ "id": 3, "result": { "sessionId": "s1" } }))).unwrap();
+    ctx.run_ui(RawInput::default(), |ui| app.show(ui)).textures_delta.clear();
+    let sent: Vec<Value> = out.try_iter().map(|s| serde_json::from_str(&s).unwrap()).collect();
+    assert!(sent.iter().any(|m| m["method"] == "Target.attachToTarget" && m["params"]["targetId"] == "t1"));
+    assert!(sent.iter().any(|m| m["method"] == "Page.navigate" && m["params"]["url"] == "https://example.com/" && m["sessionId"] == "s1"));
+    assert!(sent.iter().any(|m| m["method"] == "Page.startScreencast" && m["sessionId"] == "s1"));
+}
+
+#[test]
+fn click_wheel_and_typing_reach_the_page() {
+    let mut h = Harness::new();
+    h.click(Pos2::new(500.0, 400.0));
+    let sent = h.sent();
+    let press = find(&sent, "Input.dispatchMouseEvent", "mousePressed");
+    assert_eq!(press["sessionId"], "s1");
+    assert_eq!(press["params"]["x"], 500.0);
+    let y = press["params"]["y"].as_f64().unwrap();
+    assert!((300.0..400.0).contains(&y), "y should be relative to the page area, got {y}");
+    assert_eq!(press["params"]["button"], "left");
+    assert_eq!(press["params"]["clickCount"], 1);
+    find(&sent, "Input.dispatchMouseEvent", "mouseReleased");
+
+    // A second click right away is a double click.
+    h.click(Pos2::new(500.0, 400.0));
+    assert_eq!(find(&h.sent(), "Input.dispatchMouseEvent", "mousePressed")["params"]["clickCount"], 2);
+
+    h.frame(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -3.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(find(&h.sent(), "Input.dispatchMouseEvent", "mouseWheel")["params"]["deltaY"], 120.0);
+
+    // The click focused the page, so text and keys go to it.
+    h.frame(vec![Event::Text("hé".into())]);
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| m["method"] == "Input.insertText" && m["params"]["text"] == "hé"), "{sent:#?}");
+    h.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    let enter = find(&h.sent(), "Input.dispatchKeyEvent", "keyDown").clone();
+    assert_eq!(enter["params"]["text"], "\r");
+    assert_eq!(enter["params"]["windowsVirtualKeyCode"], 13);
+}
+
+#[test]
+fn clicks_outside_the_page_are_not_forwarded() {
+    let mut h = Harness::new();
+    h.click(Pos2::new(500.0, 10.0)); // tab strip
+    assert!(!h.sent().iter().any(|m| m["params"]["type"] == "mousePressed"));
+}

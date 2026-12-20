@@ -1,0 +1,65 @@
+# rBrowser
+
+A native Windows desktop browser written in Rust. It has a familiar dark browser layout: tabs
+on top, then back / forward / reload and an address bar. Pages are rendered by
+[Obscura](https://github.com/h4ckf0r0day/obscura)'s engine (V8, its own DOM, CSS layout and
+raster), which is **compiled into the same executable**. There is no Chromium, no WebView and
+no separate `obscura.exe`.
+
+```
+┌──────────── rbrowser.exe ─────────────────────────────────────┐
+│ egui UI thread      ── CDP over loopback WebSocket ──▶  Obscura engine thread │
+│ tabs, toolbar,      ◀── JPEG screencast frames ──────   (obscura-cdp, V8)    │
+│ input forwarding                                                           │
+└───────────────────────────────────────────────────────────────┘
+```
+
+## Why this design
+
+- **Not Rattle.** The original idea was to write it in [Rattle](https://github.com/anthropics/rattle).
+  Rattle only targets x86-64 Linux (no Windows, no glibc), has no GUI library and needs a
+  4–6 hour compiler bootstrap, so a Windows-native window was out of reach. Rust it is.
+- **Obscura in-process, still spoken to over CDP.** Obscura's public Rust facade (`obscura`
+  crate) has no pixels, input or history. All of that lives in its CDP layer, so the app runs
+  `obscura_cdp`'s server on an internal thread, bound to `127.0.0.1` on a random port with a
+  random bearer token, and drives it with the same protocol Puppeteer uses.
+- **Pixels.** Obscura sends JPEG screencast frames. The I/O thread acks and decodes them, and
+  the UI shows the latest one as a texture. Mouse, wheel and keyboard input goes back through
+  `Input.dispatch*`.
+
+## Build and run
+
+Requirements: Windows x64, the Rust toolchain from `rust-toolchain.toml` (MSVC, because V8
+ships Windows prebuilts only for MSVC), Visual Studio Build Tools and LLVM (`libclang`).
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+cargo run --release              # opens a blank tab
+cargo run --release -- example.com
+cargo test --release             # unit, headless UI and engine tests (debug builds abort in V8, see Limits)
+```
+
+The first build compiles Obscura and links V8, which takes a while.
+
+## Using it
+
+| Action | How |
+|---|---|
+| New tab / close tab | `+` button, `Ctrl+T` / `×`, middle-click, `Ctrl+W` |
+| Switch tabs | click, `Ctrl+Tab`, `Ctrl+Shift+Tab` |
+| Address bar | `Ctrl+L` or `F6`; text that isn't a URL searches DuckDuckGo |
+| Back / forward | buttons, `Alt+Left` / `Alt+Right` |
+| Reload / stop | button, `F5`, `Ctrl+R` |
+
+Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies are kept
+in `%LOCALAPPDATA%\rBrowser\storage`.
+
+## Limits
+
+- Obscura is a young, independent engine: long-tail CSS, some Web APIs, video and audio, and
+  font rasterisation differ from Chromium, and heavy sites may render incompletely.
+- Printable keys reach the page as text input (`Input.insertText`), so pages that listen for
+  `keydown` on letters (games, some editors) won't see them.
+- Debug builds abort inside V8 at startup (`table->address(index) == table->address(encoded_index)`); use `--release`.
+- Not built yet: favicons, bookmarks, downloads, the menu, find-in-page, zoom, cursor shapes
+  from the page, and text selection copy.
