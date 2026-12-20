@@ -40,18 +40,6 @@ impl Interceptor {
             );
         }
         if self.blocker.should_block(session, params) {
-            if let Some(js) = crate::blocker::surrogate(url) {
-                // Pages that wait for a blocked ad library get a no-op stand-in instead.
-                return (
-                    "Fetch.fulfillRequest",
-                    json!({
-                        "requestId": id,
-                        "responseCode": 200,
-                        "responseHeaders": [{ "name": "Content-Type", "value": "text/javascript" }],
-                        "body": base64::engine::general_purpose::STANDARD.encode(js),
-                    }),
-                );
-            }
             return ("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }));
         }
         ("Fetch.continueRequest", json!({ "requestId": id }))

@@ -230,13 +230,6 @@ impl Blocker {
     }
 }
 
-/// A no-op stand-in for a blocked ad library that pages wait for, like uBlock Origin's redirects.
-pub fn surrogate(url: &str) -> Option<&'static str> {
-    let path = url.split(['?', '#']).next()?;
-    // shortcut: only Google Publisher Tag, the one seen stalling pages; add others when a site needs them.
-    (path.ends_with("/tag/js/gpt.js") || path.ends_with("/gpt/pubads_impl.js")).then_some(include_str!("surrogates/gpt.js"))
-}
-
 fn download(url: &str, path: &Path) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let text = rt.block_on(async {
@@ -279,8 +272,6 @@ mod tests {
         assert!(b.should_block("s1", &req("https://cdn.test/banner/1.png", "Image")));
         assert!(!b.should_block("s1", &req("https://cdn.test/banner/1.js", "Script")), "$image only");
         assert_eq!(b.blocked_count("s1"), 2);
-        assert!(surrogate("https://securepubads.g.doubleclick.net/tag/js/gpt.js?x=1").is_some());
-        assert!(surrogate("https://ads.example/x.js").is_none());
         assert_eq!(b.cosmetic_css("https://example.com/page").as_deref(), Some(".ad-box{display:none!important}"));
 
         b.set_site_allowed("example.com", true);
