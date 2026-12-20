@@ -25,6 +25,8 @@ const FIELD_BG: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x22);
 const ACCENT: Color32 = Color32::from_rgb(0x00, 0xdd, 0xff);
 /// Width of the minimize, maximize and close buttons, as in Windows 11.
 const CAPTION_W: f32 = 46.0;
+/// Title-bar space that tabs never take, so the window can always be dragged.
+const GRAB_W: f32 = 48.0;
 const TEXT: Color32 = Color32::from_rgb(0xfb, 0xfb, 0xfe);
 const TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x9d);
 
@@ -757,10 +759,15 @@ impl BrowserApp {
         let mut activate = None;
         let mut close = None;
         let mut add = false;
-        ui.horizontal(|ui| {
+        ui.horizontal(|outer| {
+            // The window buttons and a grab strip keep their place; tabs get the rest and clip.
+            let tabs_w = (outer.available_width() - CAPTION_W * 3.0 - GRAB_W).max(0.0);
+            let (area, _) = outer.allocate_exact_size(vec2(tabs_w, 32.0), Sense::hover());
+            let mut tabs_ui = outer.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            tabs_ui.set_clip_rect(area.intersect(outer.clip_rect()));
+            let ui = &mut tabs_ui;
             ui.spacing_mut().item_spacing.x = 2.0;
-            // + button, a strip to grab the window by, and the three window buttons.
-            let reserve = 40.0 + 48.0 + CAPTION_W * 3.0;
+            let reserve = 40.0; // the + button
             let n = self.tabs.len().max(1) as f32;
             let width = ((ui.available_width() - reserve) / n).clamp(60.0, 240.0);
             for (i, tab) in self.tabs.iter().enumerate() {
@@ -797,7 +804,9 @@ impl BrowserApp {
                 }
             }
             add = icon_button(ui, Icon::Plus, true, "Open a new tab (Ctrl+T)").clicked();
-            self.window_controls(ui);
+            let rest = ui.available_width();
+            grab_area(ui, rest);
+            self.window_controls(outer);
         });
         if let Some(i) = close {
             self.close_tab(i);
@@ -813,14 +822,8 @@ impl BrowserApp {
     fn window_controls(&self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let drag_w = (ui.available_width() - CAPTION_W * 3.0).max(0.0);
-        let (_, drag) = ui.allocate_exact_size(vec2(drag_w, 32.0), Sense::click_and_drag());
-        if drag.double_clicked() {
-            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-        } else if drag.drag_started_by(egui::PointerButton::Primary) {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-        }
         ui.spacing_mut().item_spacing.x = 0.0;
+        grab_area(ui, (ui.available_width() - CAPTION_W * 3.0).max(0.0));
         let caption = |ui: &mut egui::Ui, kind: Icon, tip: &str, hover: Color32| {
             let (rect, resp) = ui.allocate_exact_size(vec2(CAPTION_W, 32.0), Sense::click());
             if resp.hovered() {
@@ -1284,6 +1287,18 @@ enum Icon {
     Minimize,
     Maximize,
     Restore,
+}
+
+/// Empty title-bar space: drag moves the window, double-click maximizes or restores it.
+fn grab_area(ui: &mut egui::Ui, width: f32) {
+    let (_, drag) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click_and_drag());
+    let ctx = ui.ctx();
+    if drag.double_clicked() {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+    } else if drag.drag_started_by(egui::PointerButton::Primary) {
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+    }
 }
 
 fn icon_button(ui: &mut egui::Ui, kind: Icon, enabled: bool, tooltip: &str) -> egui::Response {

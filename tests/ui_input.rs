@@ -148,6 +148,11 @@ fn ctrl_d_bookmarks_the_page_and_the_toolbar_opens_it() {
 #[test]
 fn window_buttons_live_in_the_tab_strip() {
     let mut h = Harness::new();
+    // Many tabs must not push the window buttons out of the window.
+    for _ in 0..25 {
+        h.frame(vec![Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL }]);
+    }
+    assert_eq!(h.sent().iter().filter(|m| m["method"] == "Target.createTarget").count(), 25);
     // 1000 px window, 6 px strip margin, three 46 px buttons: minimize, maximize, close.
     for (x, expected) in [(879.0, ViewportCommand::Minimized(true)), (925.0, ViewportCommand::Maximized(true)), (971.0, ViewportCommand::Close)] {
         h.commands.clear();

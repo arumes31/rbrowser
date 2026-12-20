@@ -88,3 +88,4 @@ fn blocks_requests_and_the_page_still_loads() {
     assert_eq!(interceptor.blocker.blocked_count(&session), 3, "script, image and fetch");
     assert_eq!(interceptor.blocker.cosmetic_css(&url).as_deref(), Some(".ad-box{display:none!important}"));
 }
+

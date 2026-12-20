@@ -107,11 +107,10 @@ their licences (GPL-3 / CC BY-SA). Every request passes `Fetch` interception on 
 thread, which fails matches with `BlockedByClient`; site-specific hiding rules (`##`) are added
 as CSS after each navigation. Generic hiding rules and scriptlets (`##+js`) are not applied.
 
-Some sites react badly when their ad library is missing. On The Verge, blocking Google's
-`gpt.js` keeps the page's scripts busy for seconds, and because Obscura runs page scripts and
-image loading on one thread, images arrive 10–30 s late (they all load in the end). The same
-happens with Obscura's own `Network.setBlockedURLs`, so it is the engine and the page, not the
-interception. Turn the blocker off for such a site with the shield button.
+Some sites load slower with the blocker on. On The Verge, images arrive 10–30 s late instead of
+within a second (they all load in the end). This narrows down to blocking Google's `gpt.js`;
+the cause inside the page or Obscura is not known yet. Use *Off for this site* on the shield
+button for such sites.
 
 ## Limits
 
