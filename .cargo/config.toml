@@ -1,3 +1,9 @@
+[build]
+# V8's build script needs its output on the same drive as the cargo registry (CARGO_HOME,
+# normally C:); otherwise it falls back to a directory symlink, which Windows refuses
+# without Developer Mode. Override with CARGO_TARGET_DIR if your CARGO_HOME is elsewhere.
+target-dir = "C:/cargo-target/rbrowser"
+
 [env]
 # bindgen (V8 build) needs libclang.
 LIBCLANG_PATH = { value = "C:\\Program Files\\LLVM\\bin", force = false }

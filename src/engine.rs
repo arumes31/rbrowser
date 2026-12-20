@@ -8,6 +8,26 @@ const V8_FLAGS: &str = "--max-old-space-size=4096 --max-semi-space-size=4 --opti
 /// V8 takes its stack guard from the native thread; the CLI reserves 512 MiB too.
 const ENGINE_STACK_BYTES: usize = 512 * 1024 * 1024;
 
+/// Windows fonts that cover scripts Obscura's bundled fonts lack (CJK, emoji, symbols, Indic).
+const SYSTEM_FONTS: &[&str] = &[
+    "msyh.ttc", "YuGothR.ttc", "malgun.ttf", "seguiemj.ttf", "seguisym.ttf", "Nirmala.ttc", "Nirmala.ttf",
+];
+
+/// A folder holding only [`SYSTEM_FONTS`]: Obscura loads whole directories, and all of
+/// `C:\Windows\Fonts` would cost hundreds of MB. Hard links on the same drive, copies otherwise.
+fn font_dir() -> Option<PathBuf> {
+    let windows = PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("rBrowser").join("fonts");
+    std::fs::create_dir_all(&dir).ok()?;
+    for name in SYSTEM_FONTS {
+        let (src, dst) = (windows.join(name), dir.join(name));
+        if src.exists() && !dst.exists() && std::fs::hard_link(&src, &dst).is_err() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+    Some(dir)
+}
+
 pub struct Engine {
     pub port: u16,
     /// Bearer token: any web page can open a WebSocket to a loopback port, so CDP needs one.
@@ -24,6 +44,9 @@ pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
     }
     obscura_js::set_v8_flags(V8_FLAGS);
+    if let Some(dir) = font_dir() {
+        obscura_js::configure_font_directories(vec![dir]);
+    }
 
     let ready = std::env::temp_dir().join(format!("rbrowser-ready-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&ready);

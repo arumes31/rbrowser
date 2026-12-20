@@ -206,6 +206,7 @@ impl BrowserApp {
             match msg {
                 Incoming::Closed(why) => self.fatal = Some(why),
                 Incoming::Frame(f) => {
+                    self.cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
                     let Some(tab) = self.tab_by_session(&f.session) else { continue };
                     let img = egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.rgba);
                     tab.frame_css = vec2(f.css_width, f.css_height);

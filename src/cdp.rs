@@ -12,6 +12,9 @@ use tungstenite::{Message, client::IntoClientRequest};
 
 pub struct Frame {
     pub session: String,
+    /// Send `Page.screencastFrameAck` with this once the frame is shown. Obscura sends the
+    /// next frame only after the ack, so acking late keeps at most one frame queued per tab.
+    pub ack: Value,
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
@@ -108,11 +111,13 @@ pub fn connect(
                     }
                     let msg = if v["method"] == "Page.screencastFrame" {
                         let session = v["sessionId"].as_str().unwrap_or_default().to_string();
-                        // Ack first: Obscura sends the next frame only after the ack.
-                        acker.send("Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] }), Some(&session));
-                        match decode_frame(&v["params"], session) {
+                        match decode_frame(&v["params"], session.clone()) {
                             Some(f) => Incoming::Frame(f),
-                            None => continue,
+                            None => {
+                                // Undecodable: ack anyway, or the engine stops sending frames.
+                                acker.send("Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] }), Some(&session));
+                                continue;
+                            }
                         }
                     } else {
                         Incoming::Msg(v)
@@ -151,6 +156,7 @@ fn decode_frame(params: &Value, session: String) -> Option<Frame> {
     let meta = &params["metadata"];
     Some(Frame {
         session,
+        ack: params["sessionId"].clone(),
         width: img.width() as usize,
         height: img.height() as usize,
         css_width: meta["deviceWidth"].as_f64().unwrap_or(img.width() as f64) as f32,
