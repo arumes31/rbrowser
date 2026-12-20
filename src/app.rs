@@ -3,6 +3,7 @@
 use crate::addons::{Addons, Kind};
 use crate::bookmarks::Bookmarks;
 use crate::intercept::Interceptor;
+use crate::settings::Settings;
 use crate::cdp::{Cdp, Incoming};
 use eframe::egui::{ViewportCommand, 
     self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
@@ -51,6 +52,10 @@ struct Tab {
     loader_id: Option<String>,
     /// `Addons::generation` the registered loader was built from.
     loader_gen: Option<u64>,
+    /// When the tab was last the selected one; drives unloading.
+    last_active: Instant,
+    /// Unloaded: no engine page; selecting the tab opens `initial_url` again.
+    discarded: bool,
 }
 
 enum Pending {
@@ -59,6 +64,8 @@ enum Pending {
     History(u64),
     Loader(u64),
     Title(u64),
+    /// Asked the page whether it plays media before unloading it.
+    MediaCheck(u64),
 }
 
 pub struct BrowserApp {
@@ -90,6 +97,8 @@ pub struct BrowserApp {
     title_polled: Instant,
     import_sources: Option<Vec<crate::import::Source>>,
     import_status: Option<String>,
+    settings: Settings,
+    unload_checked: Instant,
 }
 
 impl BrowserApp {
@@ -123,6 +132,8 @@ impl BrowserApp {
             title_polled: Instant::now(),
             import_sources: None,
             import_status: None,
+            settings: Settings::open(profile.as_deref()),
+            unload_checked: Instant::now(),
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -171,6 +182,9 @@ impl BrowserApp {
 
     fn close_tab(&mut self, index: usize) {
         let tab = self.tabs.remove(index);
+        if let Some(s) = &tab.session {
+            self.interceptor.blocker.forget(s);
+        }
         if let Some(t) = tab.target_id {
             self.cdp.send("Target.closeTarget", json!({ "targetId": t }), None);
         }
@@ -191,10 +205,19 @@ impl BrowserApp {
         if index == self.active {
             return;
         }
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.last_active = Instant::now();
+        }
         if let Some(s) = self.tabs.get(self.active).and_then(|t| t.session.clone()) {
             self.cdp.send("Page.stopScreencast", json!({}), Some(&s));
         }
         self.active = index;
+        self.tabs[index].last_active = Instant::now();
+        if self.tabs[index].discarded {
+            self.tabs[index].discarded = false;
+            let id = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
+            self.pending.insert(id, Pending::Create(self.tabs[index].key));
+        }
         let tab = &self.tabs[index];
         self.url_text = display_url(&tab.url);
         if let Some(s) = tab.session.clone() {
@@ -330,6 +353,15 @@ impl BrowserApp {
                     tab.loader_id = result["identifier"].as_str().map(String::from);
                 }
             }
+            Pending::MediaCheck(key) => {
+                let playing = result["result"]["value"].as_bool().unwrap_or(true); // unsure: keep it
+                let Some(i) = self.tabs.iter().position(|t| t.key == key) else { return };
+                if playing && self.settings.keep_tabs_playing_media {
+                    self.tabs[i].last_active = Instant::now();
+                } else if i != self.active && self.idle_too_long(&self.tabs[i]) {
+                    self.discard(i);
+                }
+            }
             Pending::Title(key) => {
                 if let (Some(tab), Some(title)) = (self.tabs.iter_mut().find(|t| t.key == key), result["result"]["value"].as_str()) {
                     tab.title = title.to_string();
@@ -416,6 +448,71 @@ impl BrowserApp {
             }
             _ => {}
         }
+    }
+
+    fn idle_too_long(&self, tab: &Tab) -> bool {
+        let minutes = self.settings.unload_tabs_after_minutes;
+        minutes > 0 && tab.last_active.elapsed() >= Duration::from_secs(minutes * 60)
+    }
+
+    /// Unloads background tabs that were not used for `unload_tabs_after_minutes`.
+    fn unload_idle_tabs(&mut self) {
+        if self.unload_checked.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.unload_checked = Instant::now();
+        let waiting: Vec<u64> = self.pending.values().filter_map(|p| if let Pending::MediaCheck(k) = p { Some(*k) } else { None }).collect();
+        for i in 0..self.tabs.len() {
+            let tab = &self.tabs[i];
+            if i == self.active || tab.discarded || waiting.contains(&tab.key) || !self.idle_too_long(tab) {
+                continue;
+            }
+            let Some(session) = tab.session.clone() else { continue };
+            // shortcut: Web Audio without a media element is not detected; add an AudioContext hook when the engine has audio.
+            let expression = "[...document.querySelectorAll('video, audio')].some(m => !m.paused && !m.ended)";
+            let id = self.cdp.send("Runtime.evaluate", json!({ "expression": expression, "returnByValue": true }), Some(&session));
+            self.pending.insert(id, Pending::MediaCheck(tab.key));
+        }
+    }
+
+    /// Closes a tab's engine page but keeps the tab, its title, URL and last picture.
+    /// Lost until it is selected again: scroll position, form input and back/forward history.
+    fn discard(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
+        let key = tab.key;
+        if let Some(t) = tab.target_id.take() {
+            self.cdp.send("Target.closeTarget", json!({ "targetId": t }), None);
+        }
+        if let Some(s) = tab.session.take() {
+            self.interceptor.blocker.forget(&s);
+        }
+        if !tab.url.is_empty() {
+            tab.initial_url = tab.url.clone();
+        }
+        tab.discarded = true;
+        tab.loading = false;
+        tab.loader_id = None;
+        tab.loader_gen = None;
+        tab.history.clear();
+        tab.history_index = 0;
+        self.pending.retain(|_, p| !matches!(p, Pending::History(k) | Pending::Title(k) | Pending::Loader(k) | Pending::MediaCheck(k) if *k == key));
+    }
+
+    /// For tests and the settings file: minutes before background tabs unload (0 = never).
+    pub fn set_unload_after_minutes(&mut self, minutes: u64) {
+        self.settings.unload_tabs_after_minutes = minutes;
+        self.unload_checked = Instant::now() - Duration::from_secs(60);
+    }
+
+    /// For tests: pretend every background tab was last used this long ago.
+    pub fn age_background_tabs(&mut self, by: Duration) {
+        let active = self.active;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if i != active {
+                t.last_active -= by;
+            }
+        }
+        self.unload_checked = Instant::now() - Duration::from_secs(60);
     }
 
     /// Obscura reports titles only on load, not when scripts change `document.title`.
@@ -1165,6 +1262,7 @@ impl BrowserApp {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.poll_titles(&ctx);
+        self.unload_idle_tabs();
         self.sync_addons();
         self.shortcuts(&ctx);
         self.resize_edges(&ctx);
@@ -1216,6 +1314,8 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         secret: uuid::Uuid::new_v4().simple().to_string() + &uuid::Uuid::new_v4().simple().to_string(),
         loader_id: None,
         loader_gen: None,
+        last_active: Instant::now(),
+        discarded: false,
     }
 }
 

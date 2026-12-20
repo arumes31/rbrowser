@@ -160,3 +160,58 @@ fn window_buttons_live_in_the_tab_strip() {
         assert!(h.commands.contains(&expected), "{expected:?} not in {:?}", h.commands);
     }
 }
+
+#[test]
+fn idle_background_tabs_unload_unless_playing_and_reload_when_selected() {
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let mut h = Harness::new();
+    h.engine(json!({ "method": "Page.frameNavigated", "sessionId": "s1", "params": { "frame": { "id": "t1", "url": "https://example.com/page" } } }));
+    h.frame(vec![key(egui::Key::T, Modifiers::CTRL)]);
+    let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").expect("new tab");
+    h.engine(json!({ "id": create["id"], "result": { "targetId": "t2" } }));
+    h.frame(vec![]);
+    let attach = h.sent().into_iter().find(|m| m["method"] == "Target.attachToTarget").expect("attach");
+    h.engine(json!({ "id": attach["id"], "result": { "sessionId": "s2" } }));
+    h.frame(vec![]);
+    h.sent();
+
+    // Not idle long enough: nothing is asked.
+    h.app.set_unload_after_minutes(15);
+    h.app.age_background_tabs(std::time::Duration::from_secs(14 * 60));
+    h.frame(vec![]);
+    assert!(!h.sent().iter().any(|m| m["method"] == "Runtime.evaluate" && m["sessionId"] == "s1"));
+
+    // Idle, but playing media: kept.
+    let media_check = |h: &mut Harness| {
+        h.app.age_background_tabs(std::time::Duration::from_secs(16 * 60));
+        h.frame(vec![]);
+        let sent = h.sent();
+        let check = sent.iter().find(|m| m["method"] == "Runtime.evaluate" && m["sessionId"] == "s1" && m["params"]["expression"].as_str().unwrap().contains("video")).cloned();
+        assert!(!sent.iter().any(|m| m["sessionId"] == "s2" && m["method"] == "Runtime.evaluate" && m["params"]["expression"].as_str().unwrap().contains("video")), "the active tab is never unloaded");
+        check.expect("media check for the idle tab")
+    };
+    let check = media_check(&mut h);
+    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "boolean", "value": true } } }));
+    h.frame(vec![]);
+    assert!(!h.sent().iter().any(|m| m["method"] == "Target.closeTarget"), "a playing tab must stay loaded");
+
+    // Idle and silent: its page is closed, the tab stays.
+    let check = media_check(&mut h);
+    h.engine(json!({ "id": check["id"], "result": { "result": { "type": "boolean", "value": false } } }));
+    h.frame(vec![]);
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| m["method"] == "Target.closeTarget" && m["params"]["targetId"] == "t1"), "{sent:#?}");
+    h.engine(json!({ "method": "Target.targetDestroyed", "params": { "targetId": "t1" } }));
+    h.frame(vec![]);
+
+    // Selecting it opens the page again at its last URL.
+    h.frame(vec![key(egui::Key::Tab, Modifiers::CTRL)]);
+    let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").expect("reload on select");
+    h.engine(json!({ "id": create["id"], "result": { "targetId": "t3" } }));
+    h.frame(vec![]);
+    let attach = h.sent().into_iter().find(|m| m["method"] == "Target.attachToTarget" && m["params"]["targetId"] == "t3").expect("attach t3");
+    h.engine(json!({ "id": attach["id"], "result": { "sessionId": "s3" } }));
+    h.frame(vec![]);
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| m["method"] == "Page.navigate" && m["sessionId"] == "s3" && m["params"]["url"] == "https://example.com/page"), "{sent:#?}");
+}

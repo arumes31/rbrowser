@@ -6,4 +6,5 @@ pub mod cdp;
 pub mod engine;
 pub mod import;
 pub mod intercept;
+pub mod settings;
 pub mod store;

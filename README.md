@@ -55,12 +55,15 @@ registry, which only works when both are on the same drive (no symlink privilege
 | Reload / stop | button, `F5`, `Ctrl+R` |
 | Bookmark page | star in the address bar, `Ctrl+D` (again removes it) |
 | Bookmarks | toolbar under the address bar (`Ctrl+Shift+B` hides it), the bookmarks button; middle-click opens in a new tab, right-click to delete |
+| Import bookmarks | bookmarks button → Import bookmarks: Chrome, Edge, Brave, Vivaldi, Chromium, Opera (all profiles found), Firefox, or an exported bookmarks HTML file; each import lands in its own folder, URLs you already have are skipped |
 | Ad blocker | shield button: on/off, off for this site, update lists; the badge counts blocked requests |
 | Add-ons | puzzle button, `Ctrl+Shift+A` |
 | Window | drag the empty part of the tab row, double-click it to maximize, drag the edges to resize |
 
 Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
+
+**Tab unloading.** Background tabs that have not been selected for 15 minutes are unloaded: the page is closed to free memory, the tab keeps its title and last picture, and selecting it loads the page again (scroll position, form input and back/forward history of that tab are lost). The selected tab and tabs with a playing `<video>`/`<audio>` are never unloaded. Set `unload_tabs_after_minutes` (0 = off) and `keep_tabs_playing_media` in `settings.json` in the profile folder; the file is written with the defaults on first start.
 
 ## Add-ons
 

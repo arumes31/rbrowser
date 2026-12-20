@@ -87,6 +87,18 @@ impl Blocker {
         self.save();
     }
 
+    /// Drops what is kept for a closed page.
+    pub fn forget(&self, session: &str) {
+        for map in [&self.documents, &self.main_frames] {
+            if let Ok(mut m) = map.lock() {
+                m.remove(session);
+            }
+        }
+        if let Ok(mut c) = self.counts.lock() {
+            c.remove(session);
+        }
+    }
+
     pub fn blocked_count(&self, session: &str) -> u32 {
         self.counts.lock().ok().and_then(|c| c.get(session).copied()).unwrap_or(0)
     }
