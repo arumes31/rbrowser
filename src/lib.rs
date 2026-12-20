@@ -4,5 +4,6 @@ pub mod blocker;
 pub mod bookmarks;
 pub mod cdp;
 pub mod engine;
+pub mod import;
 pub mod intercept;
 pub mod store;

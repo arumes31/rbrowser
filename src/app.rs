@@ -88,6 +88,8 @@ pub struct BrowserApp {
     addons_open: bool,
     addons_status: Option<String>,
     title_polled: Instant,
+    import_sources: Option<Vec<crate::import::Source>>,
+    import_status: Option<String>,
 }
 
 impl BrowserApp {
@@ -119,6 +121,8 @@ impl BrowserApp {
             addons_open: false,
             addons_status: None,
             title_polled: Instant::now(),
+            import_sources: None,
+            import_status: None,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -981,6 +985,40 @@ impl BrowserApp {
         });
     }
 
+    fn import_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(240.0);
+        let sources = self.import_sources.get_or_insert_with(crate::import::detect).clone();
+        if sources.is_empty() {
+            ui.weak("No other browsers found");
+        }
+        let mut chosen = None;
+        for s in &sources {
+            if ui.button(format!("From {}", s.name)).clicked() {
+                chosen = Some(s.clone());
+            }
+        }
+        ui.separator();
+        if ui.button("From a bookmarks HTML file…").clicked() {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Bookmarks HTML", &["html", "htm"]).pick_file() {
+                chosen = Some(crate::import::Source { name: "HTML file".into(), path, kind: crate::import::Kind::Html });
+            }
+        }
+        if let Some(status) = &self.import_status {
+            ui.weak(status);
+        }
+        if let Some(s) = chosen {
+            let folder = format!("Imported from {}", s.name);
+            self.import_status = Some(match crate::import::read(&s) {
+                Ok(items) => {
+                    let total = items.len();
+                    let added = self.bookmarks.import(&folder, items);
+                    format!("{added} of {total} bookmarks imported into \"{folder}\"")
+                }
+                Err(e) => format!("Import from {} failed: {e}", s.name),
+            });
+        }
+    }
+
     fn bookmarks_menu(&mut self, ui: &mut egui::Ui) {
         ui.set_min_width(260.0);
         let url = self.tabs.get(self.active).map(|t| t.url.clone()).unwrap_or_default();
@@ -997,16 +1035,30 @@ impl BrowserApp {
             ui.weak("No bookmarks yet");
         }
         let mut open = None;
+        let pick = |ui: &mut egui::Ui, i: usize, b: &crate::bookmarks::Bookmark, open: &mut Option<(usize, bool)>| {
+            let r = ui.add(egui::Button::new(truncate(&b.title, 48)).truncate()).on_hover_text(&b.url);
+            if r.clicked() {
+                *open = Some((i, false));
+            } else if r.middle_clicked() {
+                *open = Some((i, true));
+            }
+        };
+        for folder in self.bookmarks.folders() {
+            ui.menu_button(format!("📁 {folder}"), |ui| {
+                egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+                    for (i, b) in self.bookmarks.items.iter().enumerate().filter(|(_, b)| b.folder == folder) {
+                        pick(ui, i, b, &mut open);
+                    }
+                });
+            });
+        }
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            for (i, b) in self.bookmarks.items.iter().enumerate() {
-                let r = ui.add(egui::Button::new(truncate(&b.title, 48)).truncate()).on_hover_text(&b.url);
-                if r.clicked() {
-                    open = Some((i, false));
-                } else if r.middle_clicked() {
-                    open = Some((i, true));
-                }
+            for (i, b) in self.bookmarks.items.iter().enumerate().filter(|(_, b)| b.folder.is_empty()) {
+                pick(ui, i, b, &mut open);
             }
         });
+        ui.separator();
+        ui.menu_button("Import bookmarks", |ui| self.import_menu(ui));
         if let Some((i, new_tab)) = open {
             let url = self.bookmarks.items[i].url.clone();
             self.open(&url, new_tab);
@@ -1020,7 +1072,7 @@ impl BrowserApp {
             ui.spacing_mut().item_spacing.x = 14.0;
             let more_width = 34.0;
             let mut hidden = Vec::new();
-            for (i, b) in self.bookmarks.items.iter().enumerate() {
+            for (i, b) in self.bookmarks.items.iter().enumerate().filter(|(_, b)| b.folder.is_empty()) {
                 let text = truncate(&b.title, 24);
                 let width = ui.fonts_mut(|f| f.layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), TEXT).size().x) + 30.0;
                 if !hidden.is_empty() || width > ui.available_width() - more_width {
@@ -1125,7 +1177,7 @@ impl BrowserApp {
             .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin::symmetric(6, 4)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui));
-        if self.show_bookmarks_bar && !self.bookmarks.items.is_empty() {
+        if self.show_bookmarks_bar && self.bookmarks.items.iter().any(|b| b.folder.is_empty()) {
             egui::Panel::top("bookmarks")
                 .frame(egui::Frame::new().fill(TOOLBAR_BG).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 4 }))
                 .show_separator_line(false)

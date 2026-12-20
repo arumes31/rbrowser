@@ -8,6 +8,9 @@ use std::path::PathBuf;
 pub struct Bookmark {
     pub title: String,
     pub url: String,
+    /// Empty: on the bookmarks toolbar. Otherwise a menu folder, e.g. "Imported from Chrome".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 #[derive(Default)]
@@ -35,7 +38,7 @@ impl Bookmarks {
             false
         } else {
             let title = if title.trim().is_empty() { url } else { title };
-            self.items.push(Bookmark { title: title.to_string(), url: url.to_string() });
+            self.items.push(Bookmark { title: title.to_string(), url: url.to_string(), folder: String::new() });
             true
         };
         self.save();
@@ -54,6 +57,37 @@ impl Bookmarks {
             b.title = title;
             self.save();
         }
+    }
+
+    /// Adds bookmarks into `folder`, skipping URLs that are already bookmarked. Returns how many were added.
+    pub fn import(&mut self, folder: &str, items: Vec<Bookmark>) -> usize {
+        let mut added = 0;
+        for mut b in items {
+            if b.url.is_empty() || self.contains(&b.url) {
+                continue;
+            }
+            if b.title.trim().is_empty() {
+                b.title = b.url.clone();
+            }
+            b.folder = folder.to_string();
+            self.items.push(b);
+            added += 1;
+        }
+        if added > 0 {
+            self.save();
+        }
+        added
+    }
+
+    /// Folder names in first-seen order (toolbar bookmarks excluded).
+    pub fn folders(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for b in &self.items {
+            if !b.folder.is_empty() && !out.contains(&b.folder) {
+                out.push(b.folder.clone());
+            }
+        }
+        out
     }
 
     fn save(&mut self) {
@@ -75,8 +109,17 @@ mod tests {
         assert!(b.toggle("Example", "https://example.com/"));
         assert!(b.toggle("", "https://rust-lang.org/"));
         assert!(!b.toggle("ignored", "https://example.com/"), "second toggle removes");
-        let reloaded = Bookmarks::open(Some(path.clone()));
-        assert_eq!(reloaded.items, vec![Bookmark { title: "https://rust-lang.org/".into(), url: "https://rust-lang.org/".into() }]);
+        let mut reloaded = Bookmarks::open(Some(path.clone()));
+        assert_eq!(reloaded.items, vec![Bookmark { title: "https://rust-lang.org/".into(), url: "https://rust-lang.org/".into(), folder: String::new() }]);
+
+        let added = reloaded.import("Imported from Chrome", vec![
+            Bookmark { title: "".into(), url: "https://docs.rs/".into(), folder: String::new() },
+            Bookmark { title: "dupe".into(), url: "https://rust-lang.org/".into(), folder: String::new() },
+        ]);
+        assert_eq!(added, 1, "already bookmarked URLs are skipped");
+        assert_eq!(reloaded.folders(), ["Imported from Chrome"]);
+        let again = Bookmarks::open(Some(path.clone()));
+        assert_eq!(again.items[1], Bookmark { title: "https://docs.rs/".into(), url: "https://docs.rs/".into(), folder: "Imported from Chrome".into() });
 
         std::fs::write(&path, "not json").unwrap();
         assert!(Bookmarks::open(Some(path.clone())).items.is_empty());
