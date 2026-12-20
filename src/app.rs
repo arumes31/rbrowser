@@ -4,6 +4,7 @@ use crate::addons::{Addons, Kind};
 use crate::bookmarks::Bookmarks;
 use crate::intercept::Interceptor;
 use crate::settings::Settings;
+use crate::theme::{ACCENT, FIELD_BG, TEXT};
 use crate::cdp::{Cdp, Incoming};
 use eframe::egui::{ViewportCommand, 
     self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
@@ -22,13 +23,10 @@ const TOOLBAR_BG: Color32 = Color32::from_rgb(0x2b, 0x2a, 0x33);
 const TAB_SELECTED: Color32 = Color32::from_rgb(0x42, 0x41, 0x4d);
 const TAB_HOVER: Color32 = Color32::from_rgb(0x32, 0x31, 0x3a);
 const BUTTON_HOVER: Color32 = Color32::from_rgb(0x52, 0x52, 0x5e);
-const FIELD_BG: Color32 = Color32::from_rgb(0x1c, 0x1b, 0x22);
-const ACCENT: Color32 = Color32::from_rgb(0x00, 0xdd, 0xff);
 /// Width of the minimize, maximize and close buttons, as in Windows 11.
 const CAPTION_W: f32 = 46.0;
 /// Title-bar space that tabs never take, so the window can always be dragged.
 const GRAB_W: f32 = 48.0;
-const TEXT: Color32 = Color32::from_rgb(0xfb, 0xfb, 0xfe);
 const TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x9d);
 
 const NEW_TAB_TITLE: &str = "New Tab";
@@ -101,6 +99,7 @@ pub struct BrowserApp {
     import_status: Option<String>,
     settings: Settings,
     unload_checked: Option<Instant>,
+    themed: bool,
 }
 
 impl BrowserApp {
@@ -136,6 +135,7 @@ impl BrowserApp {
             import_status: None,
             settings: Settings::open(profile.as_deref()),
             unload_checked: Some(Instant::now()),
+            themed: false,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -1073,7 +1073,7 @@ impl BrowserApp {
                 ui.painter().rect_filled(badge, CornerRadius::same(6), ACCENT);
                 ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(9.5), STRIP_BG);
             }
-            egui::Popup::menu(&shield).show(|ui| {
+            egui::Popup::menu(&shield).style(crate::theme::menu).show(|ui| {
                 ui.set_min_width(260.0);
                 let mut on = blocker.enabled();
                 if ui.checkbox(&mut on, "Block ads and trackers").changed() {
@@ -1097,7 +1097,7 @@ impl BrowserApp {
                 self.addons_open = !self.addons_open;
             }
             let menu = icon_button(ui, Icon::Library, true, "Bookmarks");
-            egui::Popup::menu(&menu).show(|ui| self.bookmarks_menu(ui));
+            egui::Popup::menu(&menu).style(crate::theme::menu).show(|ui| self.bookmarks_menu(ui));
         });
     }
 
@@ -1157,7 +1157,7 @@ impl BrowserApp {
             } else if r.middle_clicked() {
                 *open = Some((i, true));
             }
-            r.context_menu(|ui| {
+            egui::Popup::context_menu(&r).style(crate::theme::menu).show(|ui| {
                 if ui.button("Delete").clicked() {
                     *delete = Some(i);
                 }
@@ -1214,7 +1214,7 @@ impl BrowserApp {
             }
             if !hidden.is_empty() {
                 let more = ui.add(egui::Button::new(egui::RichText::new("»").size(15.0).color(TEXT)).frame(false).min_size(vec2(28.0, 24.0))).on_hover_text("More bookmarks");
-                egui::Popup::menu(&more).show(|ui| {
+                egui::Popup::menu(&more).style(crate::theme::menu).show(|ui| {
                     for i in hidden {
                         let b = &self.bookmarks.items[i];
                         let r = ui.add(egui::Button::new(truncate(&b.title, 48)).truncate()).on_hover_text(&b.url);
@@ -1293,6 +1293,10 @@ impl BrowserApp {
     /// One frame of the whole window.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !self.themed {
+            crate::theme::apply(&ctx);
+            self.themed = true;
+        }
         self.pump(&ctx);
         self.poll_titles(&ctx);
         self.unload_idle_tabs();
@@ -1393,7 +1397,7 @@ fn bookmark_actions(r: &egui::Response, i: usize, action: &mut Option<BookmarkAc
     } else if r.middle_clicked() {
         *action = Some(BookmarkAction::Open(i, true));
     }
-    r.context_menu(|ui| {
+    egui::Popup::context_menu(&r).style(crate::theme::menu).show(|ui| {
         if ui.button("Open").clicked() {
             *action = Some(BookmarkAction::Open(i, false));
         }

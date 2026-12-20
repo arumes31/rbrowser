@@ -8,3 +8,4 @@ pub mod import;
 pub mod intercept;
 pub mod settings;
 pub mod store;
+pub mod theme;
