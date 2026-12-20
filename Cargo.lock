@@ -4492,6 +4492,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rbrowser-media"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "read-fonts"
 version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

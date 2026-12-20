@@ -32,3 +32,6 @@ opt-level = 2 # the engine (layout, raster, JPEG) is unusably slow unoptimized
 
 [dev-dependencies]
 regex = "1"
+
+[workspace]
+members = [".", "media"]
