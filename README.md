@@ -55,7 +55,7 @@ registry, which only works when both are on the same drive (no symlink privilege
 | Reload / stop | button, `F5`, `Ctrl+R` |
 | Bookmark page | star in the address bar, `Ctrl+D` (again removes it) |
 | Bookmarks | toolbar under the address bar (`Ctrl+Shift+B` hides it), the bookmarks button; middle-click opens in a new tab, right-click to delete |
-| Import bookmarks | bookmarks button → Import bookmarks: Chrome, Edge, Brave, Vivaldi, Chromium, Opera (all profiles found), Firefox, or an exported bookmarks HTML file; each import lands in its own folder, URLs you already have are skipped |
+| Import bookmarks | bookmarks button → Import bookmarks: Chrome, Edge, Brave, Vivaldi, Chromium, Opera (all profiles found), Firefox, or an exported bookmarks HTML file; each import lands in its own folder (the source's subfolders are not kept), URLs you already have are skipped; "Delete this folder" undoes an import |
 | Ad blocker | shield button: on/off, off for this site, update lists; the badge counts blocked requests |
 | Add-ons | puzzle button, `Ctrl+Shift+A` |
 | Window | drag the empty part of the tab row, double-click it to maximize, drag the edges to resize |
