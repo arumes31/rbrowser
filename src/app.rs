@@ -100,6 +100,7 @@ pub struct BrowserApp {
     settings: Settings,
     unload_checked: Option<Instant>,
     themed: bool,
+    bookmarks_menu_open: bool,
 }
 
 impl BrowserApp {
@@ -136,6 +137,7 @@ impl BrowserApp {
             settings: Settings::open(profile.as_deref()),
             unload_checked: Some(Instant::now()),
             themed: false,
+            bookmarks_menu_open: false,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -1097,7 +1099,18 @@ impl BrowserApp {
                 self.addons_open = !self.addons_open;
             }
             let menu = icon_button(ui, Icon::Library, true, "Bookmarks");
-            egui::Popup::menu(&menu).style(crate::theme::menu).show(|ui| self.bookmarks_menu(ui));
+            // Our own open flag, not egui's single popup slot: a right-click menu on an entry
+            // takes that slot and would otherwise close this menu.
+            if menu.clicked() {
+                self.bookmarks_menu_open = !self.bookmarks_menu_open;
+            }
+            let mut open = self.bookmarks_menu_open;
+            egui::Popup::menu(&menu)
+                .open_bool(&mut open)
+                .style(crate::theme::menu)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| self.bookmarks_menu(ui));
+            self.bookmarks_menu_open = open;
         });
     }
 
@@ -1120,16 +1133,26 @@ impl BrowserApp {
             }
         }
         if let Some(s) = chosen {
-            let folder = format!("Imported from {}", s.name);
-            self.import_status = Some(match crate::import::read(&s) {
-                Ok(items) => {
-                    let total = items.len();
-                    let added = self.bookmarks.import(&folder, items);
-                    format!("{added} of {total} bookmarks imported into \"{folder}\"")
-                }
-                Err(e) => format!("Import from {} failed: {e}", s.name),
-            });
+            self.import_bookmarks(&s);
+            ui.close();
         }
+    }
+
+    /// Imports a source into its own folder; the result shows as a notice at the bottom.
+    pub fn import_bookmarks(&mut self, s: &crate::import::Source) {
+        let folder = format!("Imported from {}", s.name);
+        self.import_status = Some(match crate::import::read(s) {
+            Ok(items) => {
+                let total = items.len();
+                let added = self.bookmarks.import(&folder, items);
+                format!("{added} of {total} bookmarks imported into \"{folder}\"")
+            }
+            Err(e) => format!("Import from {} failed: {e}", s.name),
+        });
+    }
+
+    pub fn import_status(&self) -> Option<&str> {
+        self.import_status.as_deref()
     }
 
     fn bookmarks_menu(&mut self, ui: &mut egui::Ui) {
@@ -1138,10 +1161,12 @@ impl BrowserApp {
         let label = if self.bookmarks.contains(&url) { "Remove bookmark for this page" } else { "Bookmark this page" };
         if ui.add_enabled(!url.is_empty() && url != "about:blank", egui::Button::new(label).shortcut_text("Ctrl+D")).clicked() {
             self.toggle_bookmark();
+            ui.close();
         }
         let bar = if self.show_bookmarks_bar { "Hide bookmarks toolbar" } else { "Show bookmarks toolbar" };
         if ui.add(egui::Button::new(bar).shortcut_text("Ctrl+Shift+B")).clicked() {
             self.show_bookmarks_bar = !self.show_bookmarks_bar;
+            ui.close();
         }
         ui.separator();
         if self.bookmarks.items.is_empty() {
@@ -1164,16 +1189,18 @@ impl BrowserApp {
             });
         };
         for folder in self.bookmarks.folders() {
-            ui.menu_button(format!("📁 {folder}"), |ui| {
-                if ui.button("Delete this folder").clicked() {
-                    delete_folder = Some(folder.clone());
-                }
-                ui.separator();
+            let row = ui.menu_button(format!("📁 {folder}"), |ui| {
                 egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
                     for (i, b) in self.bookmarks.items.iter().enumerate().filter(|(_, b)| b.folder == folder) {
                         pick(ui, i, b, &mut open, &mut delete);
                     }
                 });
+            });
+            // On right-click only, so one slip can't remove a whole import.
+            egui::Popup::context_menu(&row.response).style(crate::theme::menu).show(|ui| {
+                if ui.button("Delete folder and its bookmarks").clicked() {
+                    delete_folder = Some(folder.clone());
+                }
             });
         }
         egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {

@@ -1,4 +1,4 @@
-//! Shows rBrowser's menus, context menus and dialog widgets with the real theme, opened
+//! Shows rBrowser's menus and dialog widgets with the real theme, opened
 //! without a mouse, for screenshots: `cargo run --release --example style_preview`.
 
 use eframe::egui;
@@ -26,14 +26,7 @@ impl eframe::App for Preview {
                         ui.separator();
                         ui.menu_button("Import bookmarks", |_| {});
                     });
-                    ui.add_space(300.0);
-                    let ctx_anchor = ui.label("right-click target");
-                    egui::Popup::context_menu(&ctx_anchor).style(rbrowser::theme::menu).open(true).show(|ui| {
-                        let _ = ui.button("Open");
-                        let _ = ui.button("Open in new tab");
-                        ui.separator();
-                        let _ = ui.button("Delete");
-                    });
+                });
                 });
                 ui.add_space(330.0);
                 ui.group(|ui| {

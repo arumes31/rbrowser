@@ -41,14 +41,15 @@ the rest gets built. Decisions are marked with the date they were made.
 | Video, audio, MSE, EME, WebGL | not possible on Obscura; new engine (OS decoders for hardware decode) |
 | Background pages, popups, webRequest (WebExtensions tier 4) | todo |
 | Downloads, history, menu, find, zoom, cursors, copy | todo |
-| Bookmark import (Chrome, Edge, Brave, Vivaldi, Opera, Firefox, HTML) | todo |
-| Tab unloading (15 min, never while media plays) | todo |
+| Bookmark import (Chrome, Edge, Brave, Vivaldi, Chromium, Opera, Firefox, HTML) | done |
+| Tab unloading (15 min; never the selected tab, playing media or unsent form input) | done (media check sees only `<video>`/`<audio>` in the top document; best is the engine reporting playback per tab) |
+| Firefox Proton look for menus, context menus, popups, buttons, fields | done (`src/theme.rs`) |
 | HTTP/2/3 lightning and TLS badge with details popup | todo (needs per-connection data) |
 
 ## Order
 
-1. **Engine-independent features, each with a test:** bookmark import, tab unloading, history,
-   zoom, find, downloads, menu.
+1. **Engine-independent features, each with a test:** history, zoom, find, downloads, menu
+   (bookmark import, tab unloading and the theme are done).
 2. **Network crate:**
    - HTTP/1.1, HTTP/2 and HTTP/3 over rustls, reporting the protocol, TLS version, cipher,
      key exchange and certificate for every response;

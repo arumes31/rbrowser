@@ -29,8 +29,10 @@ pub struct Source {
 
 /// Browsers found on this machine. Only checks that the files exist; nothing is read yet.
 pub fn detect() -> Vec<Source> {
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    detect_in(std::env::var_os("LOCALAPPDATA").map(PathBuf::from), std::env::var_os("APPDATA").map(PathBuf::from))
+}
+
+fn detect_in(local: Option<PathBuf>, roaming: Option<PathBuf>) -> Vec<Source> {
     let mut found = Vec::new();
     if let Some(local) = &local {
         for (name, dir) in [
@@ -126,7 +128,10 @@ pub fn firefox_places(path: &Path) -> Result<Vec<Bookmark>, String> {
         let mut stmt = db
             .prepare(
                 "SELECT b.title, p.url FROM moz_bookmarks b JOIN moz_places p ON p.id = b.fk
-                 WHERE b.type = 1 ORDER BY b.parent, b.position",
+                 WHERE b.type = 1
+                   -- a tagged URL has an extra, untitled entry in a folder under the tags root
+                   AND b.parent NOT IN (SELECT id FROM moz_bookmarks WHERE parent = (SELECT id FROM moz_bookmarks WHERE guid = 'tags________'))
+                 ORDER BY b.parent, b.position",
             )
             .map_err(|e| format!("not a Firefox places database: {e}"))?;
         let rows = stmt
@@ -246,6 +251,29 @@ mod tests {
     }
 
     #[test]
+    fn detects_every_profile_of_every_browser() {
+        let root = std::env::temp_dir().join(format!("rbrowser-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (local, roaming) = (root.join("Local"), root.join("Roaming"));
+        for file in [
+            r"Local\Google\Chrome\User Data\Default\Bookmarks",
+            r"Local\Google\Chrome\User Data\Profile 1\Bookmarks",
+            r"Local\Microsoft\Edge\User Data\Default\Bookmarks",
+            r"Roaming\Opera Software\Opera Stable\Default\Bookmarks",
+            r"Roaming\Opera Software\Opera GX Stable\Bookmarks",
+            r"Roaming\Mozilla\Firefox\Profiles\ab12cd.default-release\places.sqlite",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        std::fs::create_dir_all(local.join(r"Google\Chrome\User Data\System Profile")).unwrap(); // no Bookmarks: skipped
+        let names: Vec<String> = detect_in(Some(local), Some(roaming)).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Chrome", "Chrome (Profile 1)", "Edge", "Opera", "Opera GX", "Firefox (default-release)"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn firefox_places_from_a_copy() {
         let dir = std::env::temp_dir().join(format!("rbrowser-places-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -254,9 +282,11 @@ mod tests {
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(
             "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT);
-             CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER, title TEXT);
+             CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, parent INTEGER, position INTEGER, title TEXT, guid TEXT);
              INSERT INTO moz_places VALUES (1, 'https://www.mozilla.org/'), (2, 'place:sort=8'), (3, 'https://untitled.test/');
-             INSERT INTO moz_bookmarks VALUES (10, 2, NULL, 1, 0, 'Folder'), (11, 1, 1, 10, 0, 'Mozilla'), (12, 1, 2, 10, 1, 'Recent'), (13, 1, 3, 10, 2, NULL);",
+             INSERT INTO moz_bookmarks VALUES (4, 2, NULL, 1, 9, 'tags', 'tags________'), (5, 2, NULL, 4, 0, 'browser', 'tagfolder1'),
+               (6, 1, 1, 5, 0, NULL, 'tagentry1'),
+               (10, 2, NULL, 1, 0, 'Folder', 'f'), (11, 1, 1, 10, 0, 'Mozilla', 'a'), (12, 1, 2, 10, 1, 'Recent', 'b'), (13, 1, 3, 10, 2, NULL, 'c');",
         )
         .unwrap();
         drop(db);
@@ -264,7 +294,7 @@ mod tests {
         let live = rusqlite::Connection::open(&path).unwrap();
         live.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
              INSERT INTO moz_places VALUES (4, 'https://only-in-wal.test/');
-             INSERT INTO moz_bookmarks VALUES (14, 1, 4, 10, 3, 'WAL');").unwrap();
+             INSERT INTO moz_bookmarks VALUES (14, 1, 4, 10, 3, 'WAL', 'd');").unwrap();
         assert!(dir.join("places.sqlite-wal").metadata().unwrap().len() > 0);
         let items = read(&Source { name: "Firefox".into(), path: path.clone(), kind: Kind::FirefoxPlaces }).unwrap();
         drop(live);

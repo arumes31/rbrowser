@@ -12,6 +12,8 @@ struct Harness {
     out: mpsc::Receiver<String>,
     inject: mpsc::Sender<Incoming>,
     commands: Vec<ViewportCommand>,
+    /// Widgets of the last frame: (label, rect), from egui's AccessKit output.
+    widgets: Vec<(String, Rect)>,
 }
 
 impl Harness {
@@ -19,7 +21,9 @@ impl Harness {
         let (tx, out) = mpsc::channel();
         let (inject, rx) = mpsc::channel();
         let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None, Default::default());
-        let mut h = Self { app, ctx: egui::Context::default(), out, inject, commands: Vec::new() };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut h = Self { app, ctx, out, inject, commands: Vec::new(), widgets: Vec::new() };
         // Engine answers: createTarget (id 2), then attachToTarget (id 3).
         h.engine(json!({ "id": 2, "result": { "targetId": "t1" } }));
         h.frame(vec![]);
@@ -44,6 +48,23 @@ impl Harness {
         let mut output = self.ctx.run_ui(input, |ui| app.show(ui));
         output.textures_delta.clear(); // headless: no renderer applies them
         self.commands.extend(output.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default());
+        if let Some(update) = output.platform_output.accesskit_update {
+            self.widgets = update.nodes.iter()
+                .filter_map(|(_, n)| Some((n.label()?.to_string(), n.bounds()?)))
+                .map(|(l, b)| (l, Rect::from_min_max(Pos2::new(b.x0 as f32, b.y0 as f32), Pos2::new(b.x1 as f32, b.y1 as f32))))
+                .collect();
+        }
+    }
+
+    /// Clicks the widget with this label, as shown in the last frame.
+    fn click_widget(&mut self, label: &str, button: PointerButton) {
+        let rect = self.widgets.iter().find(|(l, _)| l == label).map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("no widget {label:?} in {:?}", self.widgets.iter().map(|(l, _)| l).collect::<Vec<_>>()));
+        let pos = rect.center();
+        let ev = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+        self.frame(vec![Event::PointerMoved(pos), ev(true)]);
+        self.frame(vec![ev(false)]);
+        self.frame(vec![]);
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -247,4 +268,46 @@ fn a_tab_unloaded_before_its_page_loaded_comes_back_with_the_requested_url() {
     h.engine(json!({ "id": attach["id"], "result": { "sessionId": "s3" } }));
     h.frame(vec![]);
     assert!(h.sent().iter().any(|m| m["method"] == "Page.navigate" && m["sessionId"] == "s3" && m["params"]["url"] == "https://example.com/"));
+}
+
+#[test]
+fn bookmarks_menu_opens_and_imports_and_context_menus_delete() {
+    let mut h = Harness::new();
+    h.engine(json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": {
+        "targetId": "t1", "type": "page", "title": "Example Domain", "url": "https://example.com/" } } }));
+    h.frame(vec![]);
+    let ctrl_d = |pressed| Event::Key { key: egui::Key::D, physical_key: None, pressed, repeat: false, modifiers: Modifiers::CTRL };
+    h.frame(vec![ctrl_d(true), ctrl_d(false)]);
+    h.frame(vec![]);
+
+    // The bookmarks button opens the menu, which offers the import.
+    assert!(!h.widgets.iter().any(|(l, _)| l == "Import bookmarks"));
+    h.click_widget("Bookmarks", PointerButton::Primary);
+    assert!(h.widgets.iter().any(|(l, _)| l == "Import bookmarks"), "{:?}", h.widgets);
+    h.frame(vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    h.frame(vec![]);
+
+    // An import lands in its own folder and reports how many came in.
+    let dir = std::env::temp_dir().join(format!("rbrowser-ui-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bookmarks.html");
+    std::fs::write(&file, r#"<DT><A HREF="https://example.com/">dupe</A><DT><A HREF="https://docs.rs/">Docs</A>"#).unwrap();
+    h.app.import_bookmarks(&rbrowser::import::Source { name: "HTML file".into(), path: file, kind: rbrowser::import::Kind::Html });
+    assert_eq!(h.app.import_status(), Some("1 of 2 bookmarks imported into \"Imported from HTML file\""));
+    assert_eq!(h.app.bookmarks().folders(), ["Imported from HTML file"]);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.widgets.iter().any(|(l, _)| l == "OK"), "the notice is shown: {:?}", h.widgets.iter().map(|(l, _)| l).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Right-click on a toolbar bookmark, then Delete.
+    h.click_widget("Example Domain", PointerButton::Secondary);
+    h.click_widget("Delete", PointerButton::Primary);
+    assert!(!h.app.bookmarks().contains("https://example.com/"), "deleted from the context menu");
+
+    // A folder is removed only from its right-click menu.
+    h.click_widget("Bookmarks", PointerButton::Primary);
+    h.click_widget("📁 Imported from HTML file", PointerButton::Secondary);
+    h.click_widget("Delete folder and its bookmarks", PointerButton::Primary);
+    assert!(h.app.bookmarks().items.is_empty(), "{:?}", h.app.bookmarks().items);
 }
