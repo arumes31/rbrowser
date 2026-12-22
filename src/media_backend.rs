@@ -59,6 +59,9 @@ impl MediaPlayer for Video {
     fn set_volume(&self, volume: f64) {
         self.0.set_volume(volume as f32);
     }
+    fn set_rate(&self, rate: f64) {
+        self.0.set_rate(rate);
+    }
     fn audio_clock(&self) -> Option<f64> {
         self.0.audio_clock_us().map(|t| t as f64 / 1e6)
     }

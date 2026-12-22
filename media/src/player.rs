@@ -147,6 +147,18 @@ impl Player {
         t.wake.notify_all();
     }
 
+    /// `playbackRate`. The queued sound was made for the old rate, so it restarts where it is.
+    pub fn set_rate(&self, rate: f64) {
+        let Some(t) = &self.sound else { return };
+        if let Ok(mut st) = t.st.lock() {
+            if st.speed != rate {
+                st.speed = rate;
+                st.seek_to = Some(st.position_us);
+            }
+        }
+        t.wake.notify_all();
+    }
+
     /// 0.0 to 1.0.
     pub fn set_volume(&self, volume: f32) {
         if let Some(t) = &self.sound {
@@ -264,9 +276,11 @@ fn sound_loop(source: Source, track: Arc<Track>) {
     let mut from_us = 0i64;
     // Sound before this time is dropped (after a seek, or where a reopened run overlaps).
     let mut trim_before = Some(0i64);
+    let mut speed;
     loop {
         {
             let Ok(mut st) = track.st.lock() else { return };
+            speed = st.speed;
             loop {
                 if st.stop {
                     return;
@@ -314,7 +328,7 @@ fn sound_loop(source: Source, track: Arc<Track>) {
                     }
                 }
                 from_us = end;
-                let rs = resampler.get_or_insert_with(|| Resampler::new(c.sample_rate, c.channels, track.rate, track.channels));
+                let rs = resampler.get_or_insert_with(|| Resampler::new(c.sample_rate, c.channels, track.rate, track.channels, speed));
                 let mut out = Vec::new();
                 rs.process(&c.samples[skip * ch..], &mut out);
                 let Ok(mut st) = track.st.lock() else { return };

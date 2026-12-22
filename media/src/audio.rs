@@ -21,6 +21,8 @@ pub(crate) struct TrackState {
     pub samples: VecDeque<f32>,
     pub playing: bool,
     pub volume: f32,
+    /// Playback rate the queued samples were made for; the clock advances by it.
+    pub speed: f64,
     /// Presentation time of the next sample the device plays.
     pub position_us: i64,
     /// The decoder has no more sound (end of file, or of the buffered MediaSource data).
@@ -56,7 +58,7 @@ impl Mixer {
 
     pub fn track(&self) -> Arc<Track> {
         let t = Arc::new(Track {
-            st: Mutex::new(TrackState { volume: 1.0, ..Default::default() }),
+            st: Mutex::new(TrackState { volume: 1.0, speed: 1.0, ..Default::default() }),
             wake: Condvar::new(),
             rate: self.rate,
             channels: self.channels,
@@ -92,7 +94,7 @@ impl Mixer {
             for (o, s) in out.iter_mut().zip(st.samples.drain(..n)) {
                 *o += s * volume;
             }
-            st.position_us += (n / self.channels as usize) as i64 * 1_000_000 / self.rate as i64;
+            st.position_us += ((n / self.channels as usize) as f64 * 1e6 / self.rate as f64 * st.speed) as i64;
             drop(st);
             track.wake.notify_all();
         }
@@ -149,9 +151,13 @@ pub fn output() -> Option<Arc<Mixer>> {
     .clone()
 }
 
-/// Converts decoded sound to the device's rate and channels (linear interpolation).
+/// Converts decoded sound to the device's rate and channels (linear interpolation), and
+/// plays it `speed` times as fast.
+/// shortcut: the pitch moves with the speed (no time stretching); fine for the small catch-up
+/// rates live players use, wrong for 2x podcasts. Upgrade: WSOLA when preservesPitch matters.
 pub(crate) struct Resampler {
     in_rate: u32,
+    speed: f64,
     in_channels: u16,
     out_rate: u32,
     out_channels: u16,
@@ -161,8 +167,8 @@ pub(crate) struct Resampler {
 }
 
 impl Resampler {
-    pub fn new(in_rate: u32, in_channels: u16, out_rate: u32, out_channels: u16) -> Self {
-        Self { in_rate, in_channels, out_rate, out_channels, pos: 0.0, prev: vec![0.0; out_channels as usize] }
+    pub fn new(in_rate: u32, in_channels: u16, out_rate: u32, out_channels: u16, speed: f64) -> Self {
+        Self { in_rate, speed, in_channels, out_rate, out_channels, pos: 0.0, prev: vec![0.0; out_channels as usize] }
     }
 
     fn map(&self, frame: &[f32], out: &mut Vec<f32>) {
@@ -193,12 +199,12 @@ impl Resampler {
         if n == 0 {
             return;
         }
-        if self.in_rate == self.out_rate {
+        if self.in_rate == self.out_rate && self.speed == 1.0 {
             out.extend_from_slice(&frames);
             self.prev.copy_from_slice(&frames[(n - 1) * oc..]);
             return;
         }
-        let step = self.in_rate as f64 / self.out_rate as f64;
+        let step = self.in_rate as f64 * self.speed / self.out_rate as f64;
         // Frame k of the sequence [prev, frames...].
         let at = |k: usize, c: usize| if k == 0 { self.prev[c] } else { frames[(k - 1) * oc + c] };
         while self.pos < n as f64 {
@@ -220,7 +226,7 @@ mod tests {
 
     #[test]
     fn resampler_keeps_duration_and_maps_channels() {
-        let mut r = Resampler::new(44_100, 1, 48_000, 2);
+        let mut r = Resampler::new(44_100, 1, 48_000, 2, 1.0);
         let mut out = Vec::new();
         for _ in 0..10 {
             r.process(&vec![0.5; 4410], &mut out);
@@ -228,7 +234,11 @@ mod tests {
         let frames = out.len() / 2;
         assert!((frames as i64 - 48_000).abs() <= 2, "one second in, one second out: {frames}");
         assert!(out[100..].iter().all(|s| (s - 0.5).abs() < 1e-6), "mono copied to both channels");
-        let mut down = Resampler::new(48_000, 6, 48_000, 2);
+        let mut fast = Resampler::new(48_000, 2, 48_000, 2, 2.0);
+        let mut out = Vec::new();
+        fast.process(&vec![0.5; 9600], &mut out);
+        assert!((out.len() as i64 - 4800).abs() <= 4, "2x: 0.1 s in, 0.05 s out: {}", out.len());
+        let mut down = Resampler::new(48_000, 6, 48_000, 2, 1.0);
         let mut out = Vec::new();
         down.process(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut out);
         assert_eq!(out.len(), 2);
@@ -253,6 +263,10 @@ mod tests {
         mixer.mix(&mut out);
         assert!(out.iter().all(|s| (s - 0.25).abs() < 1e-6), "a paused");
         assert_eq!(a.clock_us(), None);
+        b.st.lock().unwrap().speed = 2.0;
+        let before = b.clock_us().unwrap();
+        mixer.mix(&mut out);
+        assert_eq!(b.clock_us().unwrap() - before, 200_000, "at 2x, 100 samples are 0.2 s of media");
         drop(a);
         mixer.mix(&mut out); // a dropped track is skipped
     }

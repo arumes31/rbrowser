@@ -76,8 +76,8 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
     assert!(samples > 80_000, "{samples}");
 }
 
-/// 854 pixels wide (YouTube 480p): decoders pad such rows, and copying with the wrong pitch shears the
-/// picture (left half red, right half blue).
+/// 854 wide (YouTube 480p): size and colours per row stay right. It does not catch a wrong
+/// row pitch: this decoder stores such rows unpadded here (checked by forcing the pitch).
 #[test]
 fn odd_widths_keep_their_rows_straight() {
     let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/odd-854x480.mp4")).unwrap();

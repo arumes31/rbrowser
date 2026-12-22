@@ -172,6 +172,14 @@ fn video_plays_from_a_file_and_from_mediasource() {
         tab.open(&format!("{base}/loop"));
         tab.wait("looping playback", "log.includes('playing')");
         assert_eq!(mixer.playing(), 1, "the looping video's sound plays");
+        // At 2x the sound runs twice as fast, and with it the clock (the video is 2 s long and loops).
+        tab.eval("v.playbackRate = 2");
+        std::thread::sleep(Duration::from_millis(300));
+        let t0 = tab.eval("v.currentTime").as_f64().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let t1 = tab.eval("v.currentTime").as_f64().unwrap();
+        let media = (t1 - t0 + 2.0) % 2.0;
+        assert!((0.75..1.25).contains(&media), "0.5 s at 2x is 1 s of media: {t0} -> {t1}");
         tab.cdp.send("Page.navigate", json!({ "url": "about:blank" }), Some(&tab.session));
         let deadline = Instant::now() + Duration::from_secs(10);
         while mixer.playing() > 0 {

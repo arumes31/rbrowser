@@ -8099,13 +8099,17 @@ function _mediaTime(s) {
   // The clock runs only between 'playing' and pause, waiting, seeking or the end.
   if (!s.running || s.paused || s.waiting || s.seeking) return s.base;
   // While sound plays its position is the clock; the wall clock carries on from there.
-  // shortcut: sound always plays at 1x, so another playbackRate uses the wall clock only.
-  const clock = s.id && s.info && s.info.hasAudio && s.rate === 1 ? _mediaOp('op_media_audio_clock')(s.id) : -1;
+  const clock = s.id && s.info && s.info.hasAudio ? _mediaOp('op_media_audio_clock')(s.id) : -1;
   let t;
   if (clock >= 0) { t = clock; s.base = clock; s.started = _mediaNow(); }
   else t = s.base + (_mediaNow() - s.started) / 1000 * s.rate;
   if (Number.isFinite(s.duration)) t = Math.min(t, s.duration);
   return Math.max(0, t);
+}
+// A new player takes the element's volume, muting and rate.
+function _mediaPlayerSettings(s) {
+  if (s.muted || s.volume !== 1) _mediaOp('op_media_set_volume')(s.id, s.muted ? 0 : s.volume);
+  if (s.rate !== 1) _mediaOp('op_media_set_rate')(s.id, s.rate);
 }
 function _mediaSettle(s, fn) {
   const plays = s.plays; s.plays = [];
@@ -8280,7 +8284,7 @@ function _mediaLoad(el) {
       s.duration = info.duration == null ? NaN : info.duration;
       s.networkState = 1;
       s.readyState = 1;
-      if (s.muted || s.volume !== 1) _mediaOp('op_media_set_volume')(s.id, s.muted ? 0 : s.volume);
+      _mediaPlayerSettings(s);
       if (s.base) _mediaOp('op_media_seek')(s.id, s.base);
       _mediaFire(el, 'durationchange');
       _mediaFire(el, 'loadedmetadata');
@@ -8423,6 +8427,7 @@ class HTMLMediaElement extends Element {
     const s = _mediaState(this);
     s.base = _mediaTime(s); s.started = _mediaNow();
     s.rate = Number(value) || 1;
+    if (s.id) _mediaOp('op_media_set_rate')(s.id, s.rate);
     _mediaFire(this, 'ratechange');
   }
   get defaultPlaybackRate() { return 1; }
@@ -8722,6 +8727,7 @@ class MediaSource extends Node {
       try {
         const info = JSON.parse(_mediaOp('op_mse_player')(this._id));
         s.id = info.id; s.info = info;
+        _mediaPlayerSettings(s);
         if (s.base) _mediaOp('op_media_seek')(s.id, s.base);
       } catch (_error) { /* no init segment yet */ }
     }

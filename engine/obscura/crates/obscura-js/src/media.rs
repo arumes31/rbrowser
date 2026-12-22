@@ -43,6 +43,8 @@ pub trait MediaPlayer: Send + Sync {
     fn set_playing(&self, _playing: bool, _time: f64) {}
     /// 0.0 to 1.0; 0 when muted.
     fn set_volume(&self, _volume: f64) {}
+    /// `playbackRate` for the sound.
+    fn set_rate(&self, _rate: f64) {}
     /// The sound clock in seconds while sound plays; pictures follow it.
     fn audio_clock(&self) -> Option<f64> {
         None
@@ -185,6 +187,13 @@ pub fn op_media_set_playing(state: &mut OpState, id: u32, playing: bool, time: f
 }
 
 #[op2(fast)]
+pub fn op_media_set_rate(state: &mut OpState, id: u32, rate: f64) {
+    if let Some(player) = MediaTable::of(state).players.get(&id).cloned() {
+        guarded((), || player.set_rate(if rate.is_finite() { rate.clamp(0.25, 4.0) } else { 1.0 }));
+    }
+}
+
+#[op2(fast)]
 pub fn op_media_set_volume(state: &mut OpState, id: u32, volume: f64) {
     if let Some(player) = MediaTable::of(state).players.get(&id).cloned() {
         guarded((), || player.set_volume(volume.clamp(0.0, 1.0)));
@@ -272,6 +281,7 @@ pub fn declarations() -> Vec<deno_core::OpDecl> {
         op_media_seek(),
         op_media_set_playing(),
         op_media_set_volume(),
+        op_media_set_rate(),
         op_media_close(),
         op_mse_create(),
         op_mse_add_buffer(),
