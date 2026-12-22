@@ -192,19 +192,29 @@ impl TrackBuffer {
         if self.fragments[k].key {
             first = k;
         }
-        let mut bytes = init.bytes.clone();
-        let mut end = self.seconds_at(&self.fragments[first], self.offsets[first]).start;
-        let run_start = end;
+        let run_start = self.seconds_at(&self.fragments[first], self.offsets[first]).start;
         if run_start > time + 0.1 {
             return None; // a gap at `time`
         }
+        let mut end = run_start;
+        let mut last = first;
         for (i, f) in self.fragments.iter().enumerate().skip(first) {
             let r = self.seconds_at(f, self.offsets[i]);
             if r.start > end + 0.1 || r.start - run_start > max_seconds || self.offsets[i] != self.offsets[first] {
                 break;
             }
-            bytes.extend_from_slice(&f.bytes);
             end = r.end;
+            last = i;
+        }
+        // End the run where a later part starts with a key frame: the next run starts there,
+        // instead of decoding the unfinished group of pictures again from its key frame.
+        if let Some(k) = (first + 1..=last).rev().find(|&i| self.fragments[i].key) {
+            last = k - 1;
+            end = self.seconds_at(&self.fragments[k], self.offsets[k]).start;
+        }
+        let mut bytes = init.bytes.clone();
+        for f in &self.fragments[first..=last] {
+            bytes.extend_from_slice(&f.bytes);
         }
         let track = self.track(self.fragments[first].track_id)?;
         let shift_us = ((self.offsets[first] - track.edit_offset as f64 / track.timescale.max(1) as f64) * 1e6) as i64;

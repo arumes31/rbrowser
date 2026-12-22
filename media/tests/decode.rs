@@ -52,8 +52,10 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
     let px = &f.bgra[(60 * 160 + 80) * 4..(60 * 160 + 80) * 4 + 4];
     assert!(px[0] > 200 && px[2] < 60, "blue second, got {px:?}");
 
-    // The whole buffer from 0: red first, presentation time starting at 0.
-    let (bytes, shift_us, _) = sb.media_from(0.0, 10.0).unwrap();
+    // From 0: red first, presentation time starting at 0; the run ends where the next
+    // fragment's key frame starts, and the next run decodes from there.
+    let (bytes, shift_us, end) = sb.media_from(0.0, 10.0).unwrap();
+    assert!((end - 1.0).abs() < 0.01, "the run ends at the next key frame: {end}");
     let mut d = Decoder::open(&bytes, "video/mp4").unwrap();
     let f = d.next_video().unwrap().unwrap();
     assert!((f.pts_us + shift_us).abs() < 45_000, "starts at 0, got {}", f.pts_us + shift_us);
@@ -61,7 +63,14 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
     while d.next_video().unwrap().is_some() {
         n += 1;
     }
-    assert_eq!(n, 50, "both fragments decode");
+    assert_eq!(n, 25, "the first fragment decodes whole");
+    let (bytes, _, end) = sb.media_from(1.0, 10.0).unwrap();
+    let mut d = Decoder::open(&bytes, "video/mp4").unwrap();
+    let mut n = 0;
+    while d.next_video().unwrap().is_some() {
+        n += 1;
+    }
+    assert_eq!((n, (end * 10.0).round()), (25, 20.0), "the second run holds the second fragment");
 
     let mut audio = rbrowser_media::mse::TrackBuffer::default();
     for n in ["init-1.m4s", "seg-1-1.m4s", "seg-1-2.m4s", "seg-1-3.m4s"] {
@@ -106,4 +115,9 @@ fn mediasource_runs_start_at_the_part_with_the_key_frame() {
         let key = if time < 2.0 { 0 } else { 2_000_000 };
         assert!((first - key).abs() < 50_000, "from {time} s the run starts at the key frame: {first} us");
     }
+    // A run ends where the next key frame starts, so the following run begins with it.
+    let (_, _, end) = sb.media_from(0.7, 30.0).unwrap();
+    assert!((end - 2.0).abs() < 0.05, "the first run ends at the second key frame: {end}");
+    let (_, _, end) = sb.media_from(2.6, 30.0).unwrap();
+    assert!((end - 4.0).abs() < 0.05, "the last group of pictures runs to the end: {end}");
 }

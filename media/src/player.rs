@@ -356,6 +356,8 @@ fn decode_loop(source: Source, shared: Arc<Shared>) {
     let mut from_us = 0i64;
     // After a seek: pictures before this time are dropped except the last one.
     let mut trim_before: Option<i64> = None;
+    // The newest picture handed to the queue: a reopened run may decode some again.
+    let mut last_pushed: Option<i64> = None;
     loop {
         {
             let Ok(mut st) = shared.state.lock() else { return };
@@ -367,6 +369,7 @@ fn decode_loop(source: Source, shared: Arc<Shared>) {
                     decoder = None;
                     from_us = t;
                     trim_before = Some(t);
+                    last_pushed = None;
                 }
                 // Free room by dropping pictures older than the clock.
                 while st.queue.len() >= AHEAD && st.queue.front().is_some_and(|p| p.pts_us < st.target_us) && st.queue.len() >= 2 {
@@ -411,8 +414,9 @@ fn decode_loop(source: Source, shared: Arc<Shared>) {
                         trim_before = None;
                     }
                 }
-                if st.queue.back().is_none_or(|p| p.pts_us < pts) {
+                if last_pushed.is_none_or(|l| l < pts) && st.queue.back().is_none_or(|p| p.pts_us < pts) {
                     st.queue.push_back(Picture { pts_us: pts, width: f.width, height: f.height, rgba });
+                    last_pushed = Some(pts);
                 }
             }
             Ok(None) | Err(_) => {
