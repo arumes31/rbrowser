@@ -45,7 +45,7 @@ fn sites() {
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Incoming::Frame(f)) => {
-                    cdp.send("Page.screencastFrameAck", f.ack.clone(), Some(&f.session));
+                    cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
                     if f.session == session {
                         frames += 1;
                         frame = Some(f);
@@ -100,7 +100,7 @@ fn sites() {
                         break;
                     }
                     Ok(Incoming::Frame(f)) => {
-                        cdp.send("Page.screencastFrameAck", f.ack.clone(), Some(&f.session));
+                        cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
                         if f.session == session {
                             frame = Some(f);
                         }
@@ -108,6 +108,21 @@ fn sites() {
                     _ => {}
                 }
             }
+        }
+        // Optional: keep taking frames for a while (video playback), counting them.
+        let watch = std::env::var("SWEEP_WATCH_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(0u64);
+        let (mut watched, t) = (0, Instant::now());
+        while t.elapsed() < Duration::from_secs(watch) {
+            if let Ok(Incoming::Frame(f)) = rx.recv_timeout(Duration::from_millis(100)) {
+                cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
+                if f.session == session {
+                    watched += 1;
+                    frame = Some(f);
+                }
+            }
+        }
+        if watch > 0 {
+            println!("  watched {watch}s: {watched} frames ({:.1} fps)", watched as f64 / watch as f64);
         }
         if let Some(f) = &frame {
             if let Some(img) = image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.rgba.clone()) {

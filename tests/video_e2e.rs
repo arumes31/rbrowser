@@ -1,0 +1,156 @@
+//! `<video>` playback against the real engine: a progressive MP4 and a MediaSource stream
+//! (the way YouTube feeds its player) both play, end and seek, and the pictures reach the
+//! screencast (red first second, blue second second).
+//! (Its own test binary: one embedded engine per process.)
+
+use rbrowser::cdp::{self, Incoming};
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+const EVENTS: &str = "const v = document.getElementById('v'); window.log = [];
+for (const e of ['loadstart','durationchange','loadedmetadata','loadeddata','canplay','canplaythrough','play','playing','pause','ended','seeking','seeked','error','waiting'])
+  v.addEventListener(e, () => log.push(e));";
+
+fn page(body: &str) -> String {
+    format!("<!doctype html><title>video</title><body style='margin:0;background:#000'>\
+<video id=v {body} style='width:320px;height:240px;display:block'></video><script>{EVENTS}</script>")
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+fn serve() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let mse = "const ms = new MediaSource(); v.src = URL.createObjectURL(ms);
+ms.addEventListener('sourceopen', async () => {
+  const get = (u) => fetch(u).then((r) => r.arrayBuffer());
+  const append = (sb, data) => new Promise((done) => { sb.addEventListener('updateend', done, { once: true }); sb.appendBuffer(data); });
+  const video = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4D400D\"');
+  const audio = ms.addSourceBuffer('audio/mp4; codecs=\"mp4a.40.2\"');
+  for (const u of ['init-0', 'seg-0-1', 'seg-0-2']) await append(video, await get('/dash/' + u + '.m4s'));
+  for (const u of ['init-1', 'seg-1-1', 'seg-1-2', 'seg-1-3']) await append(audio, await get('/dash/' + u + '.m4s'));
+  window.ranges = [video.buffered.length, video.buffered.end(0), audio.buffered.end(0)];
+  ms.endOfStream();
+  v.play();
+});";
+            let (kind, body): (&str, Vec<u8>) = match path.as_str() {
+                "/file" => ("text/html", page("src=/v.mp4 autoplay muted").into_bytes()),
+                "/mse" => ("text/html", (page("muted") + "<script>" + mse + "</script>").into_bytes()),
+                "/v.mp4" => ("video/mp4", fixture("red-blue-2s.mp4")),
+                p if p.starts_with("/dash/") => ("video/mp4", fixture(&p[1..])),
+                _ => ("text/plain", b"not found".to_vec()),
+            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&body);
+        }
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+struct Tab<'a> {
+    cdp: &'a cdp::Cdp,
+    rx: &'a Receiver<Incoming>,
+    session: String,
+    /// The centre pixel of each screencast frame, in order.
+    centers: Vec<[u8; 3]>,
+}
+
+impl Tab<'_> {
+    fn pump(&mut self, until: impl Fn(&Value) -> bool, id: Option<u64>) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            match self.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(Incoming::Closed(why)) => panic!("engine closed: {why}"),
+                Ok(Incoming::Frame(f)) => {
+                    let i = ((f.height / 2) * f.width + f.width / 2) as usize * 4;
+                    if let Some(p) = f.rgba.get(i..i + 3) {
+                        self.centers.push([p[0], p[1], p[2]]);
+                    }
+                    self.cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
+                }
+                Ok(Incoming::Msg(v)) if id.is_some_and(|id| v["id"].as_u64() == Some(id)) || until(&v) => return v,
+                _ => {}
+            }
+        }
+        panic!("timed out");
+    }
+    fn eval(&mut self, expr: &str) -> Value {
+        let id = self.cdp.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }), Some(&self.session));
+        self.pump(|_| false, Some(id))["result"]["result"]["value"].clone()
+    }
+    /// Polls `expr` until it is true, collecting frames meanwhile.
+    fn wait(&mut self, what: &str, expr: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.eval(expr) != json!(true) {
+            let state = self.eval("JSON.stringify({log, t: v.currentTime, rs: v.readyState, ns: v.networkState, err: v.error && v.error.message})");
+            assert!(Instant::now() < deadline, "timed out waiting for {what}: {state}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn open(&mut self, url: &str) {
+        self.centers.clear();
+        self.cdp.send("Page.navigate", json!({ "url": url }), Some(&self.session));
+        self.wait("page", "typeof log === 'object'");
+    }
+    /// Red frames came before blue frames.
+    fn saw_red_then_blue(&self) -> bool {
+        let red = |p: &[u8; 3]| p[0] > 180 && p[1] < 80 && p[2] < 80;
+        let blue = |p: &[u8; 3]| p[2] > 180 && p[0] < 80 && p[1] < 80;
+        self.centers.iter().position(red).is_some_and(|r| self.centers[r..].iter().any(blue))
+    }
+}
+
+#[test]
+fn video_plays_from_a_file_and_from_mediasource() {
+    let base = serve();
+    let engine = rbrowser::engine::start(None).expect("engine starts");
+    let (cdp, rx) = cdp::connect(engine.port, &engine.token, Default::default(), || {}).expect("CDP connects");
+    let id = cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
+    let mut tab = Tab { cdp: &cdp, rx: &rx, session: String::new(), centers: Vec::new() };
+    let target = tab.pump(|_| false, Some(id))["result"]["targetId"].as_str().unwrap().to_string();
+    let id = cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None);
+    tab.session = tab.pump(|_| false, Some(id))["result"]["sessionId"].as_str().unwrap().to_string();
+    let s = Some(tab.session.clone());
+    cdp.send("Page.enable", json!({}), s.as_deref());
+    cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 320, "height": 240, "deviceScaleFactor": 1, "mobile": false }), s.as_deref());
+    cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 90 }), s.as_deref());
+
+    assert_eq!(tab.eval("document.createElement('video').canPlayType('video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"')"), json!("probably"));
+    assert_eq!(tab.eval("MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')"), json!(false));
+
+    // A progressive file with autoplay: plays to the end by itself.
+    tab.open(&format!("{base}/file"));
+    tab.wait("the file to end", "v.ended");
+    let facts = tab.eval("JSON.stringify([v.videoWidth, v.videoHeight, Math.round(v.duration * 10), Math.round(v.currentTime * 10), v.paused])");
+    assert_eq!(facts, json!("[160,120,20,20,true]"), "size, duration and end position");
+    let log = tab.eval("log.filter((e, i) => log.indexOf(e) === i).join()");
+    assert_eq!(log, json!("loadstart,durationchange,loadedmetadata,loadeddata,canplay,canplaythrough,play,playing,pause,ended"));
+    assert!(tab.saw_red_then_blue(), "the screencast shows the picture change: {:?}", tab.centers);
+    // Seeking back while paused shows the red picture again.
+    tab.centers.clear();
+    tab.eval("v.currentTime = 0.5");
+    tab.wait("seeked", "log.includes('seeked') && !v.seeking");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !tab.centers.last().is_some_and(|p| p[0] > 180 && p[2] < 80) {
+        assert!(Instant::now() < deadline, "red after seeking back: {:?}", tab.centers.last());
+        tab.eval("1");
+    }
+
+    // MediaSource: appended fragments play, endOfStream ends playback.
+    tab.open(&format!("{base}/mse"));
+    tab.wait("the stream to end", "v.ended");
+    let ranges = tab.eval("JSON.stringify(window.ranges.map((x) => Math.round(x * 10)))");
+    assert_eq!(ranges, json!("[10,20,20]"), "one buffered range per track, 2 s long");
+    assert!(tab.eval("log.includes('playing') && log.includes('ended') && !log.includes('error')") == json!(true), "{}", tab.eval("log.join()"));
+    assert!(tab.saw_red_then_blue(), "MediaSource pictures reach the screencast: {:?}", tab.centers);
+}

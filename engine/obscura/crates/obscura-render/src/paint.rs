@@ -5563,7 +5563,9 @@ fn paint_laid_dom_scrolled(
             }
         }
 
-        if box_on_surface && name.local.as_ref() == "canvas" {
+        // rbrowser: a playing <video> paints its current picture like a canvas bitmap.
+        let video_surface = name.local.as_ref() == "video" && canvas_surfaces.surface(nid).is_some();
+        if box_on_surface && (name.local.as_ref() == "canvas" || video_surface) {
             if let Some(surface) = canvas_surfaces.surface(nid) {
                 // A canvas bitmap is replaced content: CSS sizing and
                 // object-fit operate on the content box, never the padding or
@@ -5586,7 +5588,8 @@ fn paint_laid_dom_scrolled(
                     surface,
                     &content_rect,
                     &content_visible,
-                    style.object_fit,
+                    // shortcut: no UA stylesheet, so video's default 'contain' replaces fill; an authored fill letterboxes too.
+                    if video_surface && style.object_fit == crate::ObjectFit::Fill { crate::ObjectFit::Contain } else { style.object_fit },
                     style.object_position,
                     &mut pixmap,
                     radius.inset(content_insets),
@@ -5600,7 +5603,7 @@ fn paint_laid_dom_scrolled(
         }
         paint_css_outline(&mut pixmap, &rect, style, element_clip_mask, raster_scale);
 
-        if box_on_surface && matches!(name.local.as_ref(), "img" | "video") {
+        if box_on_surface && !video_surface && matches!(name.local.as_ref(), "img" | "video") {
             if let Some(source) = selected_images.get(&nid) {
                 // `visible_rect` is the border box already intersected with the
                 // ancestor overflow clip: the raster must not paint past it (a

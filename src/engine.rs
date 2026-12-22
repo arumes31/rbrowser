@@ -44,6 +44,8 @@ pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
     }
     obscura_js::set_v8_flags(V8_FLAGS);
+    #[cfg(windows)]
+    crate::media_backend::install();
     if let Some(dir) = font_dir() {
         obscura_js::configure_font_directories(vec![dir]);
     }

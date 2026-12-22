@@ -4842,9 +4842,11 @@ async fn fetch_url_inner(
         "Stylesheet" => (ResourceType::Stylesheet, "Stylesheet"),
         "Document" => (ResourceType::Document, "Document"),
         "XHR" => (ResourceType::Xhr, "XHR"),
+        // rbrowser: <video src> bytes go to the decoder, never to script, so no-cors may read them.
+        "Media" => (ResourceType::Other, "Media"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
-    let internal_load = matches!(resource_type,
+    let internal_load = destination == "Media" || matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
     let body = body.to_vec();
     tracing::debug!(
@@ -9366,7 +9368,8 @@ fn op_canvas_register_surface(
         .and_then(|dom| dom.get_node(node))
         .is_some_and(|node| {
             node.as_element()
-                .is_some_and(|name| name.local.as_ref() == "canvas")
+                // rbrowser: <video> pictures use the same surface path.
+                .is_some_and(|name| matches!(name.local.as_ref(), "canvas" | "video"))
         });
     if !is_canvas {
         return false;
@@ -9628,6 +9631,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_selected_font_faces());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
+        ops.extend(crate::media::declarations());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());
         ops.push(op_layout_geometry());
