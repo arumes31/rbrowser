@@ -51,6 +51,7 @@ ms.addEventListener('sourceopen', async () => {
 <div style='position:relative;z-index:0;background:#000;width:320px;height:240px;overflow:hidden'>\
 <div style='position:relative;z-index:10'><video id=v src=/v.mp4 autoplay muted style='position:absolute;left:0;top:0;width:320px;height:240px'></video></div>\
 <div style='position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none'></div></div><script>{EVENTS}</script>").into_bytes()),
+                "/loop" => ("text/html", page("src=/v.mp4 autoplay loop").into_bytes()),
                 "/v.mp4" => ("video/mp4", fixture("red-blue-2s.mp4")),
                 p if p.starts_with("/dash/") => ("video/mp4", fixture(&p[1..])),
                 _ => ("text/plain", b"not found".to_vec()),
@@ -163,4 +164,17 @@ fn video_plays_from_a_file_and_from_mediasource() {
     assert_eq!(ranges, json!("[10,20,20]"), "one buffered range per track, 2 s long");
     assert!(tab.eval("log.includes('playing') && log.includes('ended') && !log.includes('error')") == json!(true), "{}", tab.eval("log.join()"));
     assert!(tab.saw_red_then_blue(), "MediaSource pictures reach the screencast: {:?}", tab.centers);
+
+    // Sound stops when the page goes away (navigation; closing and unloading drop the page too).
+    if let Some(mixer) = rbrowser_media::audio::output() {
+        tab.open(&format!("{base}/loop"));
+        tab.wait("looping playback", "log.includes('playing')");
+        assert_eq!(mixer.playing(), 1, "the looping video's sound plays");
+        tab.cdp.send("Page.navigate", json!({ "url": "about:blank" }), Some(&tab.session));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while mixer.playing() > 0 {
+            assert!(Instant::now() < deadline, "sound must stop when the page is left");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }

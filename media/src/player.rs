@@ -1,6 +1,9 @@
 //! Playback of one media element: a decoder thread keeps a few pictures ahead of the
-//! playback position; the page asks for the picture to show at its clock time.
+//! playback position; the page asks for the picture to show at its clock time. Sound has a
+//! decoder thread of its own feeding the device mixer (`audio.rs`); while it plays, its
+//! position is the element's clock.
 
+use crate::audio::{self, Resampler, Track};
 use crate::mse::TrackBuffer;
 use crate::{Decoder, Info};
 use std::collections::VecDeque;
@@ -33,6 +36,7 @@ pub enum FrameResult {
 }
 
 /// Where the decoder gets its bytes.
+#[derive(Clone)]
 enum Source {
     File { bytes: Arc<Vec<u8>>, mime: String },
     Mse { buffer: Arc<Mutex<TrackBuffer>>, mime: String },
@@ -40,10 +44,11 @@ enum Source {
 
 impl Source {
     /// A decoder positioned at `us`, the shift to presentation time, and where its data ends.
-    fn open(&self, us: i64) -> Option<(Decoder, i64, Option<i64>)> {
+    fn open(&self, us: i64, video: bool) -> Option<(Decoder, i64, Option<i64>)> {
         match self {
             Source::File { bytes, mime } => {
                 let mut d = Decoder::open(bytes, mime).ok()?;
+                d.select_only(video);
                 if us > 0 {
                     d.seek(us).ok()?;
                 }
@@ -78,9 +83,12 @@ struct Shared {
     wake: Condvar,
 }
 
-/// Video playback. Audio output is separate (see `audio.rs`).
+/// Playback of one element: pictures on request, sound to the device.
 pub struct Player {
-    shared: Arc<Shared>,
+    /// None without pictures (sound only).
+    video: Option<Arc<Shared>>,
+    /// None without sound, or without an output device.
+    sound: Option<Arc<Track>>,
     pub info: Info,
     mse: bool,
 }
@@ -89,35 +97,81 @@ impl Player {
     /// A whole file in memory.
     pub fn from_file(bytes: Vec<u8>, mime: &str) -> Result<Self, String> {
         let info = Decoder::open(&bytes, mime).map_err(|e| e.to_string())?.info.clone();
-        Ok(Self::start(Source::File { bytes: Arc::new(bytes), mime: mime.into() }, info, false))
+        let source = Source::File { bytes: Arc::new(bytes), mime: mime.into() };
+        let (video, sound) = (info.has_video.then(|| source.clone()), info.has_audio.then_some(source));
+        Ok(Self::start(video, sound, info, false))
     }
 
-    /// A MediaSource video buffer; it may still be empty.
-    pub fn from_mse(buffer: Arc<Mutex<TrackBuffer>>, mime: &str) -> Self {
-        let info = buffer.lock().ok().and_then(|b| {
-            let t = b.init.as_ref()?.tracks.iter().find(|t| t.video)?.clone();
-            Some(Info { width: t.width, height: t.height, has_video: true, ..Default::default() })
+    /// MediaSource buffers of pictures and of sound; they may still be empty.
+    pub fn from_mse(video: Option<Arc<Mutex<TrackBuffer>>>, sound: Option<Arc<Mutex<TrackBuffer>>>, mime: &str) -> Self {
+        let mut info = video.as_ref().and_then(|b| {
+            let t = b.lock().ok()?.init.as_ref()?.tracks.iter().find(|t| t.video)?.clone();
+            Some(Info { width: t.width, height: t.height, ..Default::default() })
         }).unwrap_or_default();
-        Self::start(Source::Mse { buffer, mime: mime.into() }, info, true)
+        info.has_video = video.is_some();
+        info.has_audio = sound.is_some();
+        let source = |buffer| Source::Mse { buffer, mime: mime.into() };
+        Self::start(video.map(source), sound.map(|b| Source::Mse { buffer: b, mime: mime.replace("video/", "audio/") }), info, true)
     }
 
-    fn start(source: Source, info: Info, mse: bool) -> Self {
-        let shared = Arc::new(Shared { state: Mutex::new(State::default()), wake: Condvar::new() });
-        let s = shared.clone();
-        std::thread::Builder::new().name("rbrowser-video".into()).spawn(move || decode_loop(source, s)).ok();
-        Self { shared, info, mse }
+    fn start(video: Option<Source>, sound: Option<Source>, info: Info, mse: bool) -> Self {
+        Self::start_with(video, sound, info, mse, audio::output())
+    }
+
+    fn start_with(video: Option<Source>, sound: Option<Source>, info: Info, mse: bool, mixer: Option<Arc<audio::Mixer>>) -> Self {
+        let video = video.map(|source| {
+            let shared = Arc::new(Shared { state: Mutex::new(State::default()), wake: Condvar::new() });
+            let s = shared.clone();
+            std::thread::Builder::new().name("rbrowser-video".into()).spawn(move || decode_loop(source, s)).ok();
+            shared
+        });
+        let sound = sound.and_then(|source| {
+            let track = mixer?.track();
+            track.st.lock().ok()?.end_of_stream = !mse;
+            let t = track.clone();
+            std::thread::Builder::new().name("rbrowser-sound".into()).spawn(move || sound_loop(source, t)).ok()?;
+            Some(track)
+        });
+        Self { video, sound, info, mse }
+    }
+
+    /// Starts or pauses the sound at `time_us` (the page's clock).
+    pub fn set_playing(&self, playing: bool, time_us: i64) {
+        let Some(t) = &self.sound else { return };
+        if let Ok(mut st) = t.st.lock() {
+            if playing && (time_us - st.position_us).abs() > 200_000 {
+                st.seek_to = Some(time_us);
+            }
+            st.playing = playing;
+        }
+        t.wake.notify_all();
+    }
+
+    /// 0.0 to 1.0.
+    pub fn set_volume(&self, volume: f32) {
+        if let Some(t) = &self.sound {
+            if let Ok(mut st) = t.st.lock() {
+                st.volume = volume;
+            }
+        }
+    }
+
+    /// The time of the sound playing now: the element's clock while there is sound.
+    pub fn audio_clock_us(&self) -> Option<i64> {
+        self.sound.as_ref()?.clock_us()
     }
 
     /// Copies the picture for `time_us` into `rgba` when it is not shown yet.
     /// `rgba` must be `width * height * 4` of the picture's size.
     pub fn frame_into(&self, time_us: i64, rgba: &mut [u8]) -> FrameResult {
-        let Ok(mut st) = self.shared.state.lock() else { return FrameResult::Waiting };
+        let Some(video) = &self.video else { return FrameResult::Ended };
+        let Ok(mut st) = video.state.lock() else { return FrameResult::Waiting };
         st.target_us = time_us;
         // Drop pictures whose time has passed, keeping the latest one that is due.
         while st.queue.len() >= 2 && st.queue[1].pts_us <= time_us {
             st.queue.pop_front();
         }
-        self.shared.wake.notify_all();
+        video.wake.notify_all();
         let done = if !self.mse || st.end_of_stream { FrameResult::Ended } else { FrameResult::Waiting };
         let Some(p) = st.queue.front() else {
             return if st.exhausted { done } else { FrameResult::Waiting };
@@ -145,32 +199,141 @@ impl Player {
 
     /// Restarts decoding at `time_us` (`currentTime = ...`).
     pub fn seek(&self, time_us: i64) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.seek_to = Some(time_us);
-            st.target_us = time_us;
-            st.queue.clear();
-            st.shown_pts = None;
-            st.exhausted = false;
+        if let Some(video) = &self.video {
+            if let Ok(mut st) = video.state.lock() {
+                st.seek_to = Some(time_us);
+                st.target_us = time_us;
+                st.queue.clear();
+                st.shown_pts = None;
+                st.exhausted = false;
+            }
+            video.wake.notify_all();
         }
-        self.shared.wake.notify_all();
+        if let Some(t) = &self.sound {
+            if let Ok(mut st) = t.st.lock() {
+                st.seek_to = Some(time_us);
+                st.samples.clear();
+                st.position_us = time_us;
+                st.exhausted = false;
+            }
+            t.wake.notify_all();
+        }
     }
 
     /// MediaSource: new data arrived (retry if waiting) or `endOfStream()` was called.
     pub fn data_changed(&self, end_of_stream: bool) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.end_of_stream = end_of_stream;
-            st.exhausted = false;
+        if let Some(video) = &self.video {
+            if let Ok(mut st) = video.state.lock() {
+                st.end_of_stream = end_of_stream;
+                st.exhausted = false;
+            }
+            video.wake.notify_all();
         }
-        self.shared.wake.notify_all();
+        if let Some(t) = &self.sound {
+            if let Ok(mut st) = t.st.lock() {
+                st.end_of_stream = end_of_stream;
+                st.exhausted = false;
+            }
+            t.wake.notify_all();
+        }
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.shared.state.lock() {
-            st.stop = true;
+        if let Some(video) = &self.video {
+            if let Ok(mut st) = video.state.lock() {
+                st.stop = true;
+            }
+            video.wake.notify_all();
         }
-        self.shared.wake.notify_all();
+        if let Some(t) = &self.sound {
+            if let Ok(mut st) = t.st.lock() {
+                st.stop = true;
+                st.playing = false;
+            }
+            t.wake.notify_all();
+        }
+    }
+}
+
+/// Keeps the sound track about half a second ahead of what the device plays.
+fn sound_loop(source: Source, track: Arc<Track>) {
+    let mut decoder: Option<(Decoder, i64, Option<i64>)> = None;
+    let mut resampler: Option<Resampler> = None;
+    let mut from_us = 0i64;
+    // Sound before this time is dropped (after a seek, or where a reopened run overlaps).
+    let mut trim_before = Some(0i64);
+    loop {
+        {
+            let Ok(mut st) = track.st.lock() else { return };
+            loop {
+                if st.stop {
+                    return;
+                }
+                if let Some(t) = st.seek_to.take() {
+                    decoder = None;
+                    resampler = None;
+                    from_us = t;
+                    trim_before = Some(t);
+                    st.samples.clear();
+                    st.position_us = t;
+                    st.exhausted = false;
+                }
+                if st.samples.len() < track.capacity() && !st.exhausted {
+                    break;
+                }
+                st = match track.wake.wait_timeout(st, Duration::from_millis(200)) {
+                    Ok((g, _)) => g,
+                    Err(_) => return,
+                };
+            }
+        }
+        if decoder.is_none() {
+            decoder = source.open(from_us, false);
+            trim_before = Some(trim_before.unwrap_or(from_us).max(from_us));
+            if decoder.is_none() {
+                if let Ok(mut st) = track.st.lock() {
+                    st.exhausted = true;
+                }
+                continue;
+            }
+        }
+        let (d, shift, run_end) = decoder.as_mut().unwrap();
+        match d.next_audio() {
+            Ok(Some(c)) if c.channels > 0 && c.sample_rate > 0 => {
+                let pts = c.pts_us + *shift;
+                let ch = c.channels as usize;
+                let frames = c.samples.len() / ch;
+                let end = pts + frames as i64 * 1_000_000 / c.sample_rate as i64;
+                let mut skip = 0;
+                if let Some(t) = trim_before {
+                    skip = (((t - pts).max(0) as i128 * c.sample_rate as i128 / 1_000_000) as usize).min(frames);
+                    if end > t {
+                        trim_before = None;
+                    }
+                }
+                from_us = end;
+                let rs = resampler.get_or_insert_with(|| Resampler::new(c.sample_rate, c.channels, track.rate, track.channels));
+                let mut out = Vec::new();
+                rs.process(&c.samples[skip * ch..], &mut out);
+                let Ok(mut st) = track.st.lock() else { return };
+                if st.seek_to.is_none() {
+                    st.samples.extend(out);
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => match run_end.take() {
+                // A MediaSource run is used up: continue from where its sound ended.
+                Some(_) => decoder = None,
+                None => {
+                    decoder = None;
+                    if let Ok(mut st) = track.st.lock() {
+                        st.exhausted = true;
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -205,7 +368,7 @@ fn decode_loop(source: Source, shared: Arc<Shared>) {
             }
         }
         if decoder.is_none() {
-            decoder = source.open(from_us);
+            decoder = source.open(from_us, true);
             if decoder.is_none() {
                 // MSE: nothing buffered there yet. File: unreadable. Wait for news.
                 if let Ok(mut st) = shared.state.lock() {
@@ -290,6 +453,42 @@ mod tests {
         r
     }
 
+    #[test]
+    fn sound_plays_through_the_mixer_and_its_position_is_the_clock() {
+        let mixer = audio::Mixer::new(48_000, 2);
+        let bytes = fixture("red-blue-2s.mp4");
+        let info = Decoder::open(&bytes, "video/mp4").unwrap().info.clone();
+        let source = Source::File { bytes: Arc::new(bytes), mime: "video/mp4".into() };
+        let p = Player::start_with(None, Some(source), info, false, Some(mixer.clone()));
+        assert_eq!(p.audio_clock_us(), None, "paused: no clock");
+        p.set_playing(true, 0);
+        let mut out = vec![0f32; 960]; // 10 ms
+        let mut peak = 0f32;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while p.audio_clock_us().unwrap_or(0) < 500_000 {
+            assert!(std::time::Instant::now() < deadline, "sound reaches 0.5 s");
+            mixer.mix(&mut out);
+            peak = out.iter().fold(peak, |m, s| m.max(s.abs()));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(peak > 0.1, "the 440 Hz tone is heard: {peak}");
+        p.set_volume(0.0);
+        mixer.mix(&mut out);
+        assert!(out.iter().all(|s| *s == 0.0), "muted");
+        p.seek(1_500_000);
+        p.set_playing(true, 1_500_000);
+        assert_eq!(p.audio_clock_us(), Some(1_500_000), "the clock jumps with the seek");
+        for _ in 0..1000 {
+            mixer.mix(&mut out);
+            std::thread::sleep(Duration::from_millis(1));
+            if p.audio_clock_us().is_none() {
+                break;
+            }
+        }
+        assert_eq!(p.audio_clock_us(), None, "after the last sound the clock is the page's again");
+        p.set_playing(false, 0);
+    }
+
     fn center(buf: &[u8]) -> [u8; 4] {
         let i = (60 * 160 + 80) * 4;
         buf[i..i + 4].try_into().unwrap()
@@ -319,7 +518,7 @@ mod tests {
     fn mediasource_playback_waits_for_data_and_continues_across_appends() {
         let buffer = Arc::new(Mutex::new(TrackBuffer::default()));
         buffer.lock().unwrap().append(&[fixture("dash/init-0.m4s"), fixture("dash/seg-0-1.m4s")].concat()).unwrap();
-        let p = Player::from_mse(buffer.clone(), "video/mp4");
+        let p = Player::from_mse(Some(buffer.clone()), None, "video/mp4");
         assert_eq!((p.info.width, p.info.height), (160, 120));
         let mut buf = Vec::new();
         assert_eq!(show(&p, 0, &mut buf), FrameResult::NewFrame);

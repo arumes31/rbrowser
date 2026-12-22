@@ -75,3 +75,19 @@ fn decodes_mediasource_fragments_at_their_presentation_time() {
     }
     assert!(samples > 80_000, "{samples}");
 }
+
+/// 854 pixels wide (YouTube 480p): decoders pad such rows, and copying with the wrong pitch shears the
+/// picture (left half red, right half blue).
+#[test]
+fn odd_widths_keep_their_rows_straight() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/odd-854x480.mp4")).unwrap();
+    let mut d = rbrowser_media::Decoder::open(&bytes, "video/mp4").unwrap();
+    let f = d.next_video().unwrap().unwrap();
+    assert_eq!((f.width, f.height), (854, 480));
+    for y in 0..480 {
+        let px = |x: usize| &f.bgra[(y * 854 + x) * 4..(y * 854 + x) * 4 + 3];
+        let (left, right) = (px(20), px(830));
+        assert!(left[2] > 200 && left[0] < 60, "row {y} starts red (BGRA): {left:?}");
+        assert!(right[0] > 200 && right[2] < 60, "row {y} ends blue (BGRA): {right:?}");
+    }
+}

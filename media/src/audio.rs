@@ -1,0 +1,259 @@
+//! Sound output: one device stream mixes the sound of every playing media element.
+//! The mixer does not need a device, so it can be tested; [`output`] connects one.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+
+/// About half a second of sound is decoded ahead.
+const AHEAD_SECONDS: f64 = 0.5;
+
+/// One element's sound, in the device's format.
+pub struct Track {
+    pub(crate) st: Mutex<TrackState>,
+    /// Woken when the mixer took samples (room for more) or playback state changed.
+    pub(crate) wake: Condvar,
+    pub rate: u32,
+    pub channels: u16,
+}
+
+#[derive(Default)]
+pub(crate) struct TrackState {
+    pub samples: VecDeque<f32>,
+    pub playing: bool,
+    pub volume: f32,
+    /// Presentation time of the next sample the device plays.
+    pub position_us: i64,
+    /// The decoder has no more sound (end of file, or of the buffered MediaSource data).
+    pub exhausted: bool,
+    /// No more data will come (always for files; after \`endOfStream()\` for MediaSource).
+    pub end_of_stream: bool,
+    pub seek_to: Option<i64>,
+    pub stop: bool,
+}
+
+impl Track {
+    pub(crate) fn capacity(&self) -> usize {
+        (self.rate as f64 * AHEAD_SECONDS) as usize * self.channels as usize
+    }
+    /// The time of the sound the device plays now, while it plays.
+    pub fn clock_us(&self) -> Option<i64> {
+        let st = self.st.lock().ok()?;
+        (st.playing && !(st.exhausted && st.end_of_stream && st.samples.is_empty())).then_some(st.position_us)
+    }
+}
+
+/// Mixes tracks into device buffers.
+pub struct Mixer {
+    pub rate: u32,
+    pub channels: u16,
+    tracks: Mutex<Vec<Weak<Track>>>,
+}
+
+impl Mixer {
+    pub fn new(rate: u32, channels: u16) -> Arc<Self> {
+        Arc::new(Self { rate, channels, tracks: Mutex::new(Vec::new()) })
+    }
+
+    pub fn track(&self) -> Arc<Track> {
+        let t = Arc::new(Track {
+            st: Mutex::new(TrackState { volume: 1.0, ..Default::default() }),
+            wake: Condvar::new(),
+            rate: self.rate,
+            channels: self.channels,
+        });
+        if let Ok(mut tracks) = self.tracks.lock() {
+            tracks.retain(|t| t.strong_count() > 0);
+            tracks.push(Arc::downgrade(&t));
+        }
+        t
+    }
+
+    /// How many tracks are playing now.
+    pub fn playing(&self) -> usize {
+        self.tracks.lock().map(|t| t.iter().filter_map(Weak::upgrade).filter(|t| t.st.lock().is_ok_and(|s| s.playing)).count()).unwrap_or(0)
+    }
+
+    /// Fills `out` (interleaved, the mixer's format) with the sum of the playing tracks.
+    pub fn mix(&self, out: &mut [f32]) {
+        out.fill(0.0);
+        let tracks: Vec<Arc<Track>> = match self.tracks.lock() {
+            Ok(t) => t.iter().filter_map(Weak::upgrade).collect(),
+            Err(_) => return,
+        };
+        for track in tracks {
+            let Ok(mut st) = track.st.lock() else { continue };
+            if !st.playing {
+                continue;
+            }
+            // Short of samples (decoding behind, or MediaSource data missing): play what there
+            // is; the clock only advances by what was played.
+            let n = out.len().min(st.samples.len());
+            let volume = st.volume;
+            for (o, s) in out.iter_mut().zip(st.samples.drain(..n)) {
+                *o += s * volume;
+            }
+            st.position_us += (n / self.channels as usize) as i64 * 1_000_000 / self.rate as i64;
+            drop(st);
+            track.wake.notify_all();
+        }
+        for o in out.iter_mut() {
+            *o = o.clamp(-1.0, 1.0);
+        }
+    }
+}
+
+/// The process's sound output, opened on first use; `None` without an output device.
+pub fn output() -> Option<Arc<Mixer>> {
+    static OUT: OnceLock<Option<Arc<Mixer>>> = OnceLock::new();
+    OUT.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The stream lives on its own thread for the life of the process.
+        std::thread::Builder::new()
+            .name("rbrowser-audio".into())
+            .spawn(move || {
+                use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+                let opened = (|| {
+                    let device = cpal::default_host().default_output_device()?;
+                    let config = device.default_output_config().ok()?;
+                    let mut config: cpal::StreamConfig = config.into();
+                    config.channels = config.channels.clamp(1, 2);
+                    let mixer = Mixer::new(config.sample_rate, config.channels);
+                    let m = mixer.clone();
+                    let stream = device
+                        .build_output_stream(
+                            config,
+                            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| m.mix(data),
+                            |e| eprintln!("audio output: {e}"),
+                            None,
+                        )
+                        .ok()?;
+                    stream.play().ok()?;
+                    Some((stream, mixer))
+                })();
+                match opened {
+                    Some((stream, mixer)) => {
+                        let _ = tx.send(Some(mixer));
+                        let _keep = stream;
+                        loop {
+                            std::thread::park();
+                        }
+                    }
+                    None => {
+                        let _ = tx.send(None);
+                    }
+                }
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
+    })
+    .clone()
+}
+
+/// Converts decoded sound to the device's rate and channels (linear interpolation).
+pub(crate) struct Resampler {
+    in_rate: u32,
+    in_channels: u16,
+    out_rate: u32,
+    out_channels: u16,
+    /// Position of the next output frame, in input frames after `prev`.
+    pos: f64,
+    prev: Vec<f32>,
+}
+
+impl Resampler {
+    pub fn new(in_rate: u32, in_channels: u16, out_rate: u32, out_channels: u16) -> Self {
+        Self { in_rate, in_channels, out_rate, out_channels, pos: 0.0, prev: vec![0.0; out_channels as usize] }
+    }
+
+    fn map(&self, frame: &[f32], out: &mut Vec<f32>) {
+        let (i, o) = (self.in_channels as usize, self.out_channels as usize);
+        match (i, o) {
+            (a, b) if a == b => out.extend_from_slice(frame),
+            (1, _) => out.extend(std::iter::repeat_n(frame[0], o)),
+            (_, 1) => out.push(frame.iter().sum::<f32>() / i as f32),
+            // 5.1 (L R C LFE Ls Rs) to stereo.
+            (6, 2) => {
+                let c = frame[2] * 0.707;
+                out.push((frame[0] + c + frame[4] * 0.707) * 0.6);
+                out.push((frame[1] + c + frame[5] * 0.707) * 0.6);
+            }
+            _ => out.extend((0..o).map(|c| frame.get(c).copied().unwrap_or(0.0))),
+        }
+    }
+
+    /// Converts interleaved input in the input format; appends to `out`.
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let ic = self.in_channels.max(1) as usize;
+        let oc = self.out_channels as usize;
+        let mut frames = Vec::with_capacity(input.len() / ic * oc);
+        for f in input.chunks_exact(ic) {
+            self.map(f, &mut frames);
+        }
+        let n = frames.len() / oc;
+        if n == 0 {
+            return;
+        }
+        if self.in_rate == self.out_rate {
+            out.extend_from_slice(&frames);
+            self.prev.copy_from_slice(&frames[(n - 1) * oc..]);
+            return;
+        }
+        let step = self.in_rate as f64 / self.out_rate as f64;
+        // Frame k of the sequence [prev, frames...].
+        let at = |k: usize, c: usize| if k == 0 { self.prev[c] } else { frames[(k - 1) * oc + c] };
+        while self.pos < n as f64 {
+            let k = self.pos as usize;
+            let frac = (self.pos - k as f64) as f32;
+            for c in 0..oc {
+                out.push(at(k, c) * (1.0 - frac) + at(k + 1, c) * frac);
+            }
+            self.pos += step;
+        }
+        self.pos -= n as f64;
+        self.prev.copy_from_slice(&frames[(n - 1) * oc..]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_keeps_duration_and_maps_channels() {
+        let mut r = Resampler::new(44_100, 1, 48_000, 2);
+        let mut out = Vec::new();
+        for _ in 0..10 {
+            r.process(&vec![0.5; 4410], &mut out);
+        }
+        let frames = out.len() / 2;
+        assert!((frames as i64 - 48_000).abs() <= 2, "one second in, one second out: {frames}");
+        assert!(out[100..].iter().all(|s| (s - 0.5).abs() < 1e-6), "mono copied to both channels");
+        let mut down = Resampler::new(48_000, 6, 48_000, 2);
+        let mut out = Vec::new();
+        down.process(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0] > 0.5 && out[1] == 0.0, "front left stays left: {out:?}");
+    }
+
+    #[test]
+    fn mixer_sums_playing_tracks_and_advances_their_clocks() {
+        let mixer = Mixer::new(1000, 1);
+        let (a, b) = (mixer.track(), mixer.track());
+        for (t, v) in [(&a, 0.25), (&b, 0.5)] {
+            let mut st = t.st.lock().unwrap();
+            st.samples.extend(std::iter::repeat_n(v, 500));
+            st.playing = true;
+        }
+        b.st.lock().unwrap().volume = 0.5;
+        let mut out = vec![0.0; 100];
+        mixer.mix(&mut out);
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6), "0.25 + 0.5 * 0.5");
+        assert_eq!(a.clock_us(), Some(100_000), "100 samples at 1 kHz");
+        a.st.lock().unwrap().playing = false;
+        mixer.mix(&mut out);
+        assert!(out.iter().all(|s| (s - 0.25).abs() < 1e-6), "a paused");
+        assert_eq!(a.clock_us(), None);
+        drop(a);
+        mixer.mix(&mut out); // a dropped track is skipped
+    }
+}

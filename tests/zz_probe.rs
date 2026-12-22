@@ -53,6 +53,7 @@ fn probe() {
     cdp.send("Page.navigate", json!({ "url": url }), s);
     wait(0, &mut last, &mut frames, Instant::now() + Duration::from_secs(secs));
     println!("screencast frames: {frames}");
+    println!("sound tracks playing: {:?}", rbrowser_media::audio::output().map(|m| m.playing()));
     let id = cdp.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }), s);
     println!("expr: {}", wait(id, &mut last, &mut frames, soon())["result"]["result"]["value"]);
     if let Some(f) = &last {

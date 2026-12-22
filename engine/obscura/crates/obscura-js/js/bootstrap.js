@@ -8097,8 +8097,12 @@ function _mediaNow() { return (globalThis.performance && performance.now()) || D
 function _mediaTime(s) {
   // The clock runs only between 'playing' and pause, waiting, seeking or the end.
   if (!s.running || s.paused || s.waiting || s.seeking) return s.base;
-  const clock = s.id && s.info && s.info.hasAudio && !s.source ? _mediaOp('op_media_audio_clock')(s.id) : -1;
-  let t = clock >= 0 ? clock : s.base + (_mediaNow() - s.started) / 1000 * s.rate;
+  // While sound plays its position is the clock; the wall clock carries on from there.
+  // shortcut: sound always plays at 1x, so another playbackRate uses the wall clock only.
+  const clock = s.id && s.info && s.info.hasAudio && s.rate === 1 ? _mediaOp('op_media_audio_clock')(s.id) : -1;
+  let t;
+  if (clock >= 0) { t = clock; s.base = clock; s.started = _mediaNow(); }
+  else t = s.base + (_mediaNow() - s.started) / 1000 * s.rate;
   if (Number.isFinite(s.duration)) t = Math.min(t, s.duration);
   return Math.max(0, t);
 }
@@ -8713,7 +8717,7 @@ class MediaSource extends Node {
   _progress() {
     const el = this._el, s = this._state;
     if (!el || !this._buffers.length || !this._buffers.every((b) => b._appended)) return;
-    if (!s.id && this._buffers.some((b) => /^video\//i.test(b._type))) {
+    if (!s.id) {
       try {
         const info = JSON.parse(_mediaOp('op_mse_player')(this._id));
         s.id = info.id; s.info = info;

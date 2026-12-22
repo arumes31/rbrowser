@@ -53,6 +53,15 @@ impl MediaPlayer for Video {
     fn seek(&self, time: f64) {
         self.0.seek(us(time));
     }
+    fn set_playing(&self, playing: bool, time: f64) {
+        self.0.set_playing(playing, us(time));
+    }
+    fn set_volume(&self, volume: f64) {
+        self.0.set_volume(volume as f32);
+    }
+    fn audio_clock(&self) -> Option<f64> {
+        self.0.audio_clock_us().map(|t| t as f64 / 1e6)
+    }
 }
 
 #[derive(Default)]
@@ -109,11 +118,15 @@ impl MediaSourceBuffers for Source {
         if let Some(p) = slot.as_ref() {
             return Ok(p.clone());
         }
-        let video = self.buffers.lock().map_err(|e| e.to_string())?.iter()
-            .find(|(mime, b)| mime.starts_with("video/") && b.lock().is_ok_and(|b| b.init.is_some()))
-            .map(|(_, b)| b.clone())
-            .ok_or("no video init segment yet")?;
-        let p = Arc::new(Video(Player::from_mse(video, "video/mp4")));
+        let buffers = self.buffers.lock().map_err(|e| e.to_string())?;
+        let with_init = |kind: &str| buffers.iter()
+            .find(|(mime, b)| mime.starts_with(kind) && b.lock().is_ok_and(|b| b.init.is_some()))
+            .map(|(_, b)| b.clone());
+        let (video, sound) = (with_init("video/"), with_init("audio/"));
+        if video.is_none() && sound.is_none() {
+            return Err("no init segment yet".into());
+        }
+        let p = Arc::new(Video(Player::from_mse(video, sound, "video/mp4")));
         *slot = Some(p.clone());
         Ok(p)
     }
