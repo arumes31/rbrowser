@@ -63,6 +63,8 @@ registry, which only works when both are on the same drive (no symlink privilege
 Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
+**Video and audio.** `<video>` and `<audio>` play MP4 (H.264, AAC; HEVC where Windows has a decoder) from files and through MediaSource, the way YouTube and Twitch stream, with Windows Media Foundation decoding. Sound plays through the default device and follows volume, mute and playback speed (pitch is not kept). The window draws video pictures straight from the player under the page, so video runs at its frame rate (YouTube 480p at 30, Twitch 720p60 at about 55 pictures/s measured) without repainting the page. Not supported: WebM/VP9/AV1, encrypted media (DRM), and picture-in-picture. Videos inside iframes or under CSS opacity/transforms are painted with the page, at a lower rate.
+
 **Tab unloading.** Background tabs that have not been selected for 15 minutes are unloaded: the page is closed to free memory, the tab keeps its title and last picture, and selecting it loads the page again (scroll position, form input and back/forward history of that tab are lost). The selected tab and tabs with a playing `<video>`/`<audio>` are never unloaded. Set `unload_tabs_after_minutes` (0 = off) and `keep_tabs_playing_media` in `settings.json` in the profile folder; the file is written with the defaults on first start.
 
 ## Add-ons
@@ -117,7 +119,7 @@ button for such sites.
 
 ## Limits
 
-- Obscura is a young, independent engine: long-tail CSS, some Web APIs, video and audio, and
+- Obscura is a young, independent engine: long-tail CSS, some Web APIs, and
   font rasterisation differ from Chromium, and heavy sites may render incompletely.
 - Printable keys reach the page as text input (`Input.insertText`), so pages that listen for
   `keydown` on letters (games, some editors) won't see them.
