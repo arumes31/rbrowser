@@ -34,3 +34,7 @@ Every change is marked with an `rbrowser:` comment.
   (`rbrowserLayers`). Frames stay in memory as RGBA (`take_raw_screencast_frame`, no JPEG).
   New pictures of such a video cause no raster; the window draws them from the player. Videos
   in iframes or inside opacity/transform layers keep painting into the page.
+- **fetch bodies** (`bootstrap.js` `_fetch`, `ops.rs` `op_fetch_url`): a `ReadableStream` request
+  body is read whole and sent (YouTube gzips its API requests that way; it went out as
+  `[object Object]`). A POST/PUT without a body carries `Content-Length: 0` (googlevideo
+  answered 411). CORS credential errors name the status and headers received.

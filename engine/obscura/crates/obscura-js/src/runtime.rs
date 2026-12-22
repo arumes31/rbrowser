@@ -26156,6 +26156,10 @@ mod tests {
                             method: "POST",
                             body: new URLSearchParams({ a: "b" }),
                         }), { headers: new Headers() });
+                        // rbrowser: stream bodies are read whole (YouTube's gzipped API requests).
+                        const stream = () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array(sentinel.slice(0, 2))); c.enqueue(new Uint8Array(sentinel.slice(2))); c.close(); } });
+                        await fetch(new Request("/request-stream", { method: "POST", body: stream(), duplex: "half" }));
+                        await fetch("/stream", { method: "POST", body: stream(), duplex: "half" });
 
                         return calls;
                     } finally {
@@ -26180,6 +26184,8 @@ mod tests {
                 { "path": "/request", "method": "POST", "headers": { "x-init-override": "yes" }, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
                 { "path": "/request-params-object", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [97, 61, 98] },
                 { "path": "/request-params-headers", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [97, 61, 98] },
+                { "path": "/request-stream", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
+                { "path": "/stream", "method": "POST", "headers": {}, "isUint8Array": true, "bytes": [0, 128, 255, 16] },
             ])
         );
     }

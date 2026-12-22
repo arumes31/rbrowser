@@ -5365,6 +5365,10 @@ async fn fetch_url_inner(
 
         if !current_body.is_empty() {
             req = req.body(current_body.clone());
+        } else if current_method == reqwest::Method::POST || current_method == reqwest::Method::PUT {
+            // rbrowser: Fetch spec: a bodiless POST/PUT carries Content-Length: 0 (googlevideo
+            // answers 411 without it).
+            req = req.header(reqwest::header::CONTENT_LENGTH, "0");
         }
 
         let resp = {
@@ -5513,8 +5517,8 @@ async fn fetch_url_inner(
                 "corsBlocked": true,
                 "corsError": if credentials == FetchCredentials::Include {
                     format!(
-                        "CORS error: credentialed request requires Access-Control-Allow-Origin '{}' and Access-Control-Allow-Credentials 'true'",
-                        page_origin
+                        "CORS error: credentialed request requires Access-Control-Allow-Origin '{}' and Access-Control-Allow-Credentials 'true' (got status {}, '{}', '{}')",
+                        page_origin, status, allowed, allow_credentials
                     )
                 } else {
                     format!("CORS error: Origin '{}' not in Access-Control-Allow-Origin '{}'", page_origin, allowed)
@@ -5767,8 +5771,8 @@ async fn stealth_fetch_all(
                 "corsBlocked": true,
                 "corsError": if credentials == FetchCredentials::Include {
                     format!(
-                        "CORS error: credentialed request requires Access-Control-Allow-Origin '{}' and Access-Control-Allow-Credentials 'true'",
-                        page_origin
+                        "CORS error: credentialed request requires Access-Control-Allow-Origin '{}' and Access-Control-Allow-Credentials 'true' (got status {}, '{}', '{}')",
+                        page_origin, status, allowed, allow_credentials
                     )
                 } else {
                     format!(

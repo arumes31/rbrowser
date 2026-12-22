@@ -9824,9 +9824,12 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   const headers = init.headers !== undefined ? init.headers : (request ? request.headers : undefined);
   const _h = _filterRequestHeaders(headers);
   const inheritsRequestBody = init.body === undefined && request !== null;
-  const initBody = init.body !== undefined
+  let initBody = init.body !== undefined
     ? init.body
     : (request ? request.body : undefined);
+  // rbrowser: a stream body (YouTube gzips its API requests through CompressionStream) is
+  // read whole and sent at once.
+  if (typeof ReadableStream === 'function' && initBody instanceof ReadableStream) initBody = await _readResponseStream(initBody);
   const body = _serializeBody(initBody, _h, !(inheritsRequestBody && init.headers !== undefined));
   const hdrs = JSON.stringify(_h);
   const fetchMode = init.mode || (request ? request.mode : "cors");

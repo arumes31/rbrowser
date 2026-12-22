@@ -26,7 +26,7 @@ fn probe() {
     {
         let (layer, shown, per_second) = (layer.clone(), shown.clone(), per_second.clone());
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_micros(16_667));
+            std::thread::sleep(Duration::from_micros(std::env::var("PROBE_LAYER_US").ok().and_then(|s| s.parse().ok()).unwrap_or(16_667)));
             let Some(p) = rbrowser::media_backend::layer_picture(layer.load(std::sync::atomic::Ordering::Relaxed)) else { continue };
             let mut s = shown.lock().unwrap();
             if p.pts_us != s.1 {
