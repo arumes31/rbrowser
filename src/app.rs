@@ -42,6 +42,10 @@ struct Tab {
     texture: Option<TextureHandle>,
     /// Page size in CSS px of the last frame.
     frame_css: Vec2,
+    /// Videos the window draws under the page frame (left transparent there), and their
+    /// textures with the time of the picture they hold.
+    layers: Vec<crate::cdp::Layer>,
+    video_textures: HashMap<u64, (i64, TextureHandle)>,
     loading: bool,
     history: Vec<i64>,
     history_index: usize,
@@ -232,7 +236,9 @@ impl BrowserApp {
     fn start_screencast(&self, session: &str) {
         self.cdp.send(
             "Page.startScreencast",
-            json!({ "format": "jpeg", "quality": 85, "maxWidth": 8192, "maxHeight": 8192 }),
+            // Composited: video pictures go straight from the player to the window, not
+            // through a page raster each.
+            json!({ "format": "jpeg", "quality": 85, "maxWidth": 8192, "maxHeight": 8192, "rbrowserComposite": true }),
             Some(session),
         );
     }
@@ -305,8 +311,14 @@ impl BrowserApp {
                 Incoming::Frame(f) => {
                     self.cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
                     let Some(tab) = self.tab_by_session(&f.session) else { continue };
-                    let img = egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.rgba);
+                    let img = if f.premultiplied {
+                        egui::ColorImage::from_rgba_premultiplied([f.width, f.height], &f.rgba)
+                    } else {
+                        egui::ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.rgba)
+                    };
                     tab.frame_css = vec2(f.css_width, f.css_height);
+                    tab.video_textures.retain(|k, _| f.layers.iter().any(|l| l.key == *k));
+                    tab.layers = f.layers;
                     match &mut tab.texture {
                         Some(t) => t.set(img, TextureOptions::LINEAR),
                         None => tab.texture = Some(ctx.load_texture(format!("page-{}", tab.key), img, TextureOptions::LINEAR)),
@@ -1299,11 +1311,42 @@ impl BrowserApp {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("The engine stopped: {why}"), egui::FontId::proportional(16.0), Color32::DARK_RED);
             return;
         }
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
             if let Some(tex) = &tab.texture {
                 let size = if tab.frame_css.x > 0.0 { tab.frame_css } else { tex.resolution_vec2() / scale };
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                // Frame pixels to screen points.
+                let k = size / tex.resolution_vec2();
+                let to_screen = |r: [f32; 4]| Rect::from_min_size(rect.min + vec2(r[0] * k.x, r[1] * k.y), vec2(r[2] * k.x, r[3] * k.y));
+                for layer in &tab.layers {
+                    let clip = to_screen(layer.clip).intersect(rect);
+                    painter.rect_filled(clip, CornerRadius::ZERO, Color32::BLACK);
+                    if let Some(pic) = crate::media_backend::layer_picture(layer.key) {
+                        let fresh = tab.video_textures.get(&layer.key).is_some_and(|(pts, _)| *pts == pic.pts_us);
+                        if !fresh {
+                            let img = egui::ColorImage::from_rgba_unmultiplied([pic.width as usize, pic.height as usize], &pic.rgba);
+                            match tab.video_textures.get_mut(&layer.key) {
+                                Some((pts, t)) => {
+                                    t.set(img, TextureOptions::LINEAR);
+                                    *pts = pic.pts_us;
+                                }
+                                None => {
+                                    let t = ui.ctx().load_texture(format!("video-{}", layer.key), img, TextureOptions::LINEAR);
+                                    tab.video_textures.insert(layer.key, (pic.pts_us, t));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, t)) = tab.video_textures.get(&layer.key) {
+                        painter.with_clip_rect(clip).image(t.id(), to_screen(layer.rect), uv, Color32::WHITE);
+                    }
+                }
                 painter.image(tex.id(), Rect::from_min_size(rect.min, size), uv, Color32::WHITE);
+                if !tab.layers.is_empty() {
+                    // shortcut: repaints every display frame while a video is on the page, also
+                    // when it is paused. Upgrade: ask the player when its next picture is due.
+                    ui.ctx().request_repaint();
+                }
             }
         }
         self.forward_input(ui, rect, focused);
@@ -1400,6 +1443,8 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         initial_url,
         texture: None,
         frame_css: Vec2::ZERO,
+        layers: Vec::new(),
+        video_textures: HashMap::new(),
         loading: false,
         history: Vec::new(),
         history_index: 0,

@@ -8124,6 +8124,9 @@ function _mediaResize(el, s, w, h) {
   const register = _mediaOp('op_canvas_register_surface');
   s.buf = new Uint8Array(w * h * 4);
   if (!register || !register(el._nid, w, h, s.buf, _realmFrameId)) { s.buf = null; return false; }
+  // A window that composites can draw this player's pictures itself.
+  const layer = _mediaOp('op_media_layer');
+  if (layer) layer(el._nid, s.id, _realmFrameId);
   const first = !s.w;
   s.w = w; s.h = h;
   if (!first) _mediaFire(el, 'resize');
@@ -8197,11 +8200,14 @@ function _mediaTick(el, s) {
   }
   if (!s.paused && s.readyState >= 3) {
     const stalled = r === 2 || (s.source && !s.source._canPlayAt(t));
+    // Sound waits with the picture.
     if (stalled && !s.waiting && s.shown) {
       s.base = t; s.waiting = true;
+      if (s.id) _mediaOp('op_media_set_playing')(s.id, false, t);
       _mediaFire(el, 'waiting');
     } else if (!stalled && s.waiting) {
       s.waiting = false; s.started = _mediaNow();
+      if (s.id) _mediaOp('op_media_set_playing')(s.id, true, s.base);
       _mediaFire(el, 'playing');
     }
     const atEnd = r === 3 || (Number.isFinite(s.duration) && t >= s.duration
@@ -8243,6 +8249,8 @@ function _mediaReset(el, s) {
   s.gen++;
   if (s.timer) { clearTimeout(s.timer); s.timer = 0; }
   if (s.id) { _mediaOp('op_media_close')(s.id); }
+  // The surface keeps the last picture, painted by the page again.
+  if (s.w && _mediaOp('op_media_layer')) _mediaOp('op_media_layer')(el._nid, 0, _realmFrameId);
   if (s.source) s.source._detach();
   const hadMedia = s.networkState !== 0 || s.readyState !== 0;
   Object.assign(s, {

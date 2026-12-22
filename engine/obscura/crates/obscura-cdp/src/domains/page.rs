@@ -623,7 +623,37 @@ fn parse_screencast_state(params: &Value, session_id: i64) -> Result<ScreencastS
         last_frame_view: ((0.0, 0.0), (0.0, 0.0)),
         last_generation: 0,
         last_surface_count: 0,
+        composite: params.get("rbrowserComposite").and_then(Value::as_bool).unwrap_or(false),
+        last_layers: Vec::new(),
     })
+}
+
+/// rbrowser: composited frames waiting for the window, by id (`rbrowserFrame`).
+#[cfg(feature = "render")]
+static RAW_FRAMES: std::sync::Mutex<std::collections::VecDeque<(u64, std::sync::Arc<image::RgbaImage>)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// rbrowser: takes a composited screencast frame: premultiplied RGBA, transparent where
+/// the frame's `rbrowserLayers` go.
+#[cfg(feature = "render")]
+pub fn take_raw_screencast_frame(id: u64) -> Option<std::sync::Arc<image::RgbaImage>> {
+    let mut frames = RAW_FRAMES.lock().ok()?;
+    let at = frames.iter().position(|(i, _)| *i == id)?;
+    frames.remove(at).map(|(_, f)| f)
+}
+
+#[cfg(feature = "render")]
+fn put_raw_screencast_frame(frame: std::sync::Arc<image::RgbaImage>) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut frames) = RAW_FRAMES.lock() {
+        // Frames nobody took (a closed window, a client that does not composite) do not pile up.
+        while frames.len() >= 16 {
+            frames.pop_front();
+        }
+        frames.push_back((id, frame));
+    }
+    id
 }
 
 #[cfg(feature = "render")]
@@ -740,7 +770,7 @@ pub(crate) fn queue_screencast_frame(
     };
     let attached_session = Some(cdp_session_id.to_string());
     let started = std::time::Instant::now();
-    let (viewport, scroll, raster, activity_generation, surface_count) = {
+    let (viewport, scroll, raster, activity_generation, surface_count, layers) = {
         // An automatic capture must not activate a deferred document's realm.
         let page = ctx
             .get_session_page(&attached_session)
@@ -769,17 +799,26 @@ pub(crate) fn queue_screencast_frame(
                 let x1 = (r[2].min(viewport.0).ceil().max(0.0) as u32).min(output.0);
                 let y1 = (r[3].min(viewport.1).ceil().max(0.0) as u32).min(output.1);
                 let mut frame = (**last).clone();
+                let mut layers = state.last_layers.clone();
                 if x1 > x0 && y1 > y0 {
                     let (w, h) = (x1 - x0, y1 - y0);
-                    let part = page.screenshot_region_raster_with_animation_sample(
+                    let (part, part_layers) = composited(state.composite, || page.screenshot_region_raster_with_animation_sample(
                         obscura_browser::CaptureRegion::new(scroll.0 + x0 as f32, scroll.1 + y0 as f32, w as f32, h as f32, 1.0),
                         animation_sample,
-                    ).ok().filter(|p| p.dimensions() == (w, h))?;
+                    ));
+                    let part = part.ok().filter(|p| p.dimensions() == (w, h))?;
                     image::imageops::replace(&mut frame, &part, i64::from(x0), i64::from(y0));
+                    // Layers inside the re-rastered rect are replaced by what it found.
+                    let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+                    layers.retain(|l| l.clip[0] + l.clip[2] <= fx0 || l.clip[0] >= fx1 || l.clip[1] + l.clip[3] <= fy0 || l.clip[1] >= fy1);
+                    layers.extend(part_layers.into_iter().map(|mut l| {
+                        (l.rect[0], l.rect[1], l.clip[0], l.clip[1]) = (l.rect[0] + fx0, l.rect[1] + fy0, l.clip[0] + fx0, l.clip[1] + fy0);
+                        l
+                    }));
                 }
-                Some(frame)
+                Some((frame, layers))
             });
-        let raster = if let Some(frame) = partial {
+        let (raster, layers) = if let Some(frame) = partial {
             frame
         } else if page.js.is_none() {
             // Recovered HTML can be painted without activating its scripts.
@@ -787,26 +826,39 @@ pub(crate) fn queue_screencast_frame(
             obscura_browser::validate_capture_region(obscura_browser::CaptureRegion::new(
                 0.0, 0.0, viewport.0, viewport.1, 1.0,
             )).map_err(capture_error_message)?;
-            page.screenshot_raster_with_animation_sample(viewport, animation_sample)
-                .ok_or("Could not paint recovered document")?
+            (page.screenshot_raster_with_animation_sample(viewport, animation_sample)
+                .ok_or("Could not paint recovered document")?, Vec::new())
         } else {
-            page.screenshot_region_raster_with_animation_sample(region, animation_sample)
-                .map_err(capture_error_message)?
+            let (raster, layers) = composited(state.composite, || page.screenshot_region_raster_with_animation_sample(region, animation_sample));
+            (raster.map_err(capture_error_message)?, layers)
         };
-        let raster = if raster.dimensions() == output {
-            raster
+        let (raster, layers) = if raster.dimensions() == output {
+            (raster, layers)
         } else {
-            resize_screencast_frame(&raster, output)?
+            let (sx, sy) = (output.0 as f32 / raster.width().max(1) as f32, output.1 as f32 / raster.height().max(1) as f32);
+            let scale = |r: [f32; 4]| [r[0] * sx, r[1] * sy, r[2] * sx, r[3] * sy];
+            let layers = layers.into_iter().map(|mut l| { (l.rect, l.clip) = (scale(l.rect), scale(l.clip)); l }).collect();
+            (resize_screencast_frame(&raster, output)?, layers)
         };
-        (viewport, scroll, raster, generation, surface_count)
+        if state.composite {
+            if let Some(js) = page.js.as_ref() {
+                js.set_composited_surfaces(&layers.iter().map(|l| l.node).collect::<Vec<_>>());
+            }
+        }
+        (viewport, scroll, raster, generation, surface_count, layers)
     };
     let rastered = started.elapsed();
-    let encoded = encode_screencast_frame(&raster, &state)?;
+    let raster = std::sync::Arc::new(raster);
+    // rbrowser: a composited frame stays in memory for the in-process window: no encoding.
+    let (data, raw_id) = if state.composite {
+        (String::new(), Some(put_raw_screencast_frame(raster.clone())))
+    } else {
+        use base64::Engine as _;
+        (base64::engine::general_purpose::STANDARD.encode(encode_screencast_frame(&raster, &state)?), None)
+    };
     if std::env::var_os("RB_CAST_DEBUG").is_some() {
         eprintln!("cast frame: raster {:?} encode {:?}", rastered, started.elapsed() - rastered);
     }
-    use base64::Engine as _;
-    let data = base64::engine::general_purpose::STANDARD.encode(encoded);
     let Some(live) = ctx.screencasts.get_mut(cdp_session_id) else {
         return Ok(false);
     };
@@ -815,7 +867,8 @@ pub(crate) fn queue_screencast_frame(
     }
     live.frames_in_flight = live.frames_in_flight.saturating_add(1);
     live.not_before = Some(std::time::Instant::now() + started.elapsed());
-    live.last_frame = Some(std::sync::Arc::new(raster.clone()));
+    live.last_frame = Some(raster);
+    live.last_layers = layers.clone();
     live.last_frame_view = (viewport, scroll);
     live.last_generation = activity_generation;
     live.last_surface_count = surface_count;
@@ -832,10 +885,18 @@ pub(crate) fn queue_screencast_frame(
                 "timestamp": timestamp(),
             },
             "sessionId": state.session_id,
+            "rbrowserFrame": raw_id,
+            "rbrowserLayers": layers.iter().map(|l| json!({ "key": l.key, "rect": l.rect, "clip": l.clip })).collect::<Vec<_>>(),
         }),
         session_id: Some(cdp_session_id.to_string()),
     });
     Ok(true)
+}
+
+/// rbrowser: runs a capture, leaving composited videos transparent when `composite` is on.
+#[cfg(feature = "render")]
+fn composited<R>(composite: bool, capture: impl FnOnce() -> R) -> (R, Vec<obscura_render::VideoLayer>) {
+    if composite { obscura_render::capture_with_video_layers(capture) } else { (capture(), Vec::new()) }
 }
 
 /// Advance active page task queues for one bounded compositor slice and emit

@@ -1230,6 +1230,59 @@ impl<'a> CanvasSurface<'a> {
 /// VM backing store, but the returned slice cannot escape the capture call.
 pub trait CanvasSurfaceSource {
     fn surface(&self, node: obscura_dom::tree::NodeId) -> Option<CanvasSurface<'_>>;
+    /// rbrowser: the compositor layer of a video surface, if a window draws its pictures.
+    fn video_layer(&self, _node: obscura_dom::tree::NodeId) -> Option<u64> {
+        None
+    }
+}
+
+/// rbrowser: a video whose place a composited capture left transparent; the window draws
+/// the player's picture there, under the page. Rects are in capture pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoLayer {
+    pub key: u64,
+    pub node: u32,
+    /// Where the picture goes (object-fit applied); may extend past `clip`.
+    pub rect: [f32; 4],
+    /// The part of the page it shows through (x, y, width, height).
+    pub clip: [f32; 4],
+}
+
+struct CompositeCapture {
+    /// The capture's own pixmap: videos inside opacity or transform layers keep painting.
+    root: usize,
+    layers: Vec<VideoLayer>,
+}
+
+thread_local! {
+    static COMPOSITE: RefCell<Option<CompositeCapture>> = const { RefCell::new(None) };
+}
+
+/// rbrowser: runs a capture that leaves composited videos' places transparent instead of
+/// painting their pictures, and returns where they are.
+pub fn capture_with_video_layers<R>(capture: impl FnOnce() -> R) -> (R, Vec<VideoLayer>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMPOSITE.with(|c| c.borrow_mut().take());
+        }
+    }
+    COMPOSITE.with(|c| *c.borrow_mut() = Some(CompositeCapture { root: 0, layers: Vec::new() }));
+    let reset = Reset;
+    let out = capture();
+    let layers = COMPOSITE.with(|c| c.borrow_mut().as_mut().map(|c| std::mem::take(&mut c.layers))).unwrap_or_default();
+    drop(reset);
+    (out, layers)
+}
+
+fn mark_composite_root(pixmap: &Pixmap) {
+    COMPOSITE.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            if c.root == 0 {
+                c.root = pixmap.data().as_ptr() as usize;
+            }
+        }
+    });
 }
 
 struct EmptyCanvasSurfaceSource;
@@ -3901,6 +3954,7 @@ fn paint_prepared_with_surface_color(
     .ok()?;
     let (w, h) = (prepared.viewport.0 as u32, prepared.viewport.1 as u32);
     let mut pixmap = Pixmap::new(w, h)?;
+    mark_composite_root(&pixmap);
     pixmap.fill(Color::from_rgba8(
         surface_color[0],
         surface_color[1],
@@ -3990,6 +4044,7 @@ pub fn paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
     .ok()?;
     let (w, h) = (prepared.viewport.0 as u32, prepared.viewport.1 as u32);
     let mut pixmap = Pixmap::new(w, h)?;
+    mark_composite_root(&pixmap);
     pixmap.fill(Color::from_rgba8(
         surface_color[0],
         surface_color[1],
@@ -4137,6 +4192,7 @@ fn paint_prepared_region_with_scroll_policy(
     };
     let mut pixmap =
         Pixmap::new(paint_width, paint_height).ok_or(CaptureError::AllocationLimitExceeded)?;
+    mark_composite_root(&pixmap);
     pixmap.fill(Color::from_rgba8(
         surface_color[0],
         surface_color[1],
@@ -5584,7 +5640,9 @@ fn paint_laid_dom_scrolled(
                     height: (rect.height - content_insets.top - content_insets.bottom).max(0.0),
                 };
                 let content_visible = content_rect.intersect(&visible_rect).unwrap_or_default();
+                let layer = if video_surface { canvas_surfaces.video_layer(nid).map(|k| (k, nid.index() as u32)) } else { None };
                 paint_canvas_surface(
+                    layer,
                     surface,
                     &content_rect,
                     &content_visible,
@@ -10911,6 +10969,7 @@ fn length_to_px(len: &str, viewport_width: f32) -> Option<f32> {
 }
 
 fn paint_canvas_surface(
+    layer: Option<(u64, u32)>,
     surface: CanvasSurface<'_>,
     rect: &crate::Rect,
     visible_rect: &crate::Rect,
@@ -11006,6 +11065,25 @@ fn paint_canvas_surface(
         }
     }
 
+    // rbrowser: a composited video leaves its place transparent for the window's picture.
+    let composite = layer.filter(|_| COMPOSITE.with(|c| c.borrow().as_ref().is_some_and(|c| c.root == pixmap.data().as_ptr() as usize)));
+    if let Some((key, node)) = composite {
+        if let Some(r) = Rect::from_xywh(dest.x, dest.y, dest.width, dest.height) {
+            let paint = Paint { blend_mode: tiny_skia::BlendMode::Clear, ..Paint::default() };
+            pixmap.fill_rect(r, &paint, Transform::identity(), clip.as_ref());
+        }
+        COMPOSITE.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut() {
+                c.layers.push(VideoLayer {
+                    key,
+                    node,
+                    rect: [dest.x, dest.y, dest.width, dest.height],
+                    clip: [visible_rect.x, visible_rect.y, visible_rect.width, visible_rect.height],
+                });
+            }
+        });
+        return true;
+    }
     let transform = Transform::from_row(
         dest.width / surface.width as f32,
         0.0,
@@ -12920,7 +12998,7 @@ mod tests {
             let mut output = Pixmap::new(1, 1).unwrap();
             output.fill(Color::from_rgba8(0, 0, 255, 255));
             let rect = crate::Rect { x: 0., y: 0., width: 1., height: 1. };
-            assert!(paint_canvas_surface(surface, &rect, &rect, crate::ObjectFit::Fill,
+            assert!(paint_canvas_surface(None, surface, &rect, &rect, crate::ObjectFit::Fill,
                 crate::ObjectPosition::default(), &mut output,
                 crate::ResolvedBorderRadii::default(), None));
             assert_eq!(output.data(), expected, "premultiplied={premultiplied}, rgba={rgba:?}");

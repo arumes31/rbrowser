@@ -14,12 +14,14 @@ default = []
 stealth = ["obscura-browser/stealth"]
 # Enable Page.captureScreenshot via obscura-render. Propagates render to
 # obscura-browser so Page::screenshot is available.
-render = ["obscura-browser/render", "dep:image", "dep:jpeg-encoder", "dep:png", "dep:fast_image_resize"]
+render = ["obscura-browser/render", "dep:obscura-render", "dep:image", "dep:jpeg-encoder", "dep:png", "dep:fast_image_resize"]
 
 [dependencies]
 obscura-dom = { workspace = true }
 obscura-browser = { workspace = true }
 obscura-js = { workspace = true }
+# rbrowser: composited screencast frames (video layers).
+obscura-render = { workspace = true, optional = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 serde = { workspace = true }

@@ -131,6 +131,7 @@ pub use paint::{
     screenshot_prepared_with_scroll_and_surface_color,
     screenshot_prepared_with_scroll_and_surface_color_and_canvas_surfaces,
     validate_capture_region, CaptureError, CaptureRegion, DynamicFontFace, ElementScrollMetrics, ExplicitFontSource,
+    capture_with_video_layers, VideoLayer,
     CanvasSurface, CanvasSurfaceSource, ImageRequestProfile, PreparedRender, RenderResourceCache, RenderResourceLoader,
     ResolvedScrollState, SelectedImage,
     MAX_CAPTURE_DIMENSION, MAX_CAPTURE_PIXELS,

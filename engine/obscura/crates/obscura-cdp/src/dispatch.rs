@@ -47,6 +47,11 @@ pub(crate) struct ScreencastState {
     pub last_frame_view: ((f32, f32), (f32, f32)),
     pub last_generation: u64,
     pub last_surface_count: u64,
+    /// rbrowser: `rbrowserComposite`: frames go to an in-process window as raw RGBA with
+    /// videos left transparent, and list where the window draws them.
+    pub composite: bool,
+    #[cfg(feature = "render")]
+    pub last_layers: Vec<obscura_render::VideoLayer>,
 }
 
 #[derive(Clone, Debug)]

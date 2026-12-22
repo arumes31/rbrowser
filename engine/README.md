@@ -28,3 +28,9 @@ Every change is marked with an `rbrowser:` comment.
   worker starts with `importScripts`.
 - **Media `src` after the attribute cache** (`Element.setAttribute`): the load ran before the
   cache of a created element was updated, so the first `src` on a new `<video>` did nothing.
+- **Composited video** (`obscura-render` paint, `obscura-cdp` screencast, `media.rs`): with
+  `Page.startScreencast {rbrowserComposite: true}` a video tied to a player layer
+  (`op_media_layer`) is left transparent in the frame, and the frame lists where
+  (`rbrowserLayers`). Frames stay in memory as RGBA (`take_raw_screencast_frame`, no JPEG).
+  New pictures of such a video cause no raster; the window draws them from the player. Videos
+  in iframes or inside opacity/transform layers keep painting into the page.

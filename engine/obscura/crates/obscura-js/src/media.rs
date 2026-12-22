@@ -45,6 +45,11 @@ pub trait MediaPlayer: Send + Sync {
     fn set_volume(&self, _volume: f64) {}
     /// `playbackRate` for the sound.
     fn set_rate(&self, _rate: f64) {}
+    /// A process-wide key under which a compositor outside the page can show this player's
+    /// pictures; 0 when there is none.
+    fn layer(&self) -> u64 {
+        0
+    }
     /// The sound clock in seconds while sound plays; pictures follow it.
     fn audio_clock(&self) -> Option<f64> {
         None
@@ -186,6 +191,25 @@ pub fn op_media_set_playing(state: &mut OpState, id: u32, playing: bool, time: f
     }
 }
 
+/// rbrowser: ties a <video>'s surface to its player's compositor layer (id 0 unties it).
+/// The page's own videos only: frames' videos keep painting into the page.
+#[op2(fast)]
+pub fn op_media_layer(state: &mut OpState, nid: u32, id: u32, frame_id: u32) {
+    if frame_id != 0 {
+        return;
+    }
+    let key = MediaTable::of(state).players.get(&id).cloned().map_or(0, |p| guarded(0, || p.layer()));
+    let shared = crate::ops::frame_state(state, 0);
+    let mut st = shared.borrow_mut();
+    let node = obscura_dom::tree::NodeId::new(nid);
+    let Some(surface) = st.canvas_surfaces.get_mut(&node) else { return };
+    if surface.layer != key {
+        surface.layer = key;
+        st.composited_surfaces.remove(&node);
+        st.activity_generation = st.activity_generation.wrapping_add(1);
+    }
+}
+
 #[op2(fast)]
 pub fn op_media_set_rate(state: &mut OpState, id: u32, rate: f64) {
     if let Some(player) = MediaTable::of(state).players.get(&id).cloned() {
@@ -282,6 +306,7 @@ pub fn declarations() -> Vec<deno_core::OpDecl> {
         op_media_set_playing(),
         op_media_set_volume(),
         op_media_set_rate(),
+        op_media_layer(),
         op_media_close(),
         op_mse_create(),
         op_mse_add_buffer(),

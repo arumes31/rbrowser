@@ -36,6 +36,9 @@ struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBack
 
 #[cfg(feature = "render")]
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
+    fn video_layer(&self, node: NodeId) -> Option<u64> {
+        self.0.get(&node).map(|s| s.layer).filter(|k| *k != 0)
+    }
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
         let surface = self.0.get(&node)?;
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
@@ -4105,6 +4108,11 @@ impl ObscuraJsRuntime {
     pub fn take_surface_damage(&self) -> (u64, Option<[f32; 4]>) {
         let mut st = self.state.borrow_mut();
         (st.surface_damage_count, st.surface_damage_rect.take())
+    }
+
+    /// rbrowser: the video surfaces the screencast just left open for the window to draw.
+    pub fn set_composited_surfaces(&self, nodes: &[u32]) {
+        self.state.borrow_mut().composited_surfaces = nodes.iter().map(|n| NodeId::new(*n)).collect();
     }
 
     fn has_pending_network_requests(&self) -> bool {

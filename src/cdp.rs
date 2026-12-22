@@ -18,9 +18,23 @@ pub struct Frame {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
+    /// Composited frames (`rbrowserComposite`) are premultiplied and transparent where
+    /// `layers` go; JPEG frames are opaque.
+    pub premultiplied: bool,
+    pub layers: Vec<Layer>,
     /// Page size in CSS pixels, from the frame metadata.
     pub css_width: f32,
     pub css_height: f32,
+}
+
+/// A video the window draws under a composited frame, in frame pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layer {
+    /// `media_backend::layer_picture` key.
+    pub key: u64,
+    /// Where the picture goes (x, y, width, height); it shows only inside `clip`.
+    pub rect: [f32; 4],
+    pub clip: [f32; 4],
 }
 
 pub enum Incoming {
@@ -168,8 +182,21 @@ fn is_would_block(e: &tungstenite::Error) -> bool {
 }
 
 fn decode_frame(params: &Value, session: String) -> Option<Frame> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(params["data"].as_str()?).ok()?;
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).ok()?.to_rgba8();
+    // A composited frame stays in the engine's memory (same process): no image decoding.
+    let (img, premultiplied) = match params["rbrowserFrame"].as_u64() {
+        Some(id) => (obscura_cdp::take_raw_screencast_frame(id)?.as_ref().clone(), true),
+        None => {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(params["data"].as_str()?).ok()?;
+            (image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).ok()?.to_rgba8(), false)
+        }
+    };
+    let rect = |v: &Value| -> Option<[f32; 4]> {
+        let a = v.as_array()?;
+        Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32, a.get(2)?.as_f64()? as f32, a.get(3)?.as_f64()? as f32])
+    };
+    let layers = params["rbrowserLayers"].as_array().into_iter().flatten()
+        .filter_map(|l| Some(Layer { key: l["key"].as_u64()?, rect: rect(&l["rect"])?, clip: rect(&l["clip"])? }))
+        .collect();
     let meta = &params["metadata"];
     Some(Frame {
         session,
@@ -179,5 +206,7 @@ fn decode_frame(params: &Value, session: String) -> Option<Frame> {
         css_width: meta["deviceWidth"].as_f64().unwrap_or(img.width() as f64) as f32,
         css_height: meta["deviceHeight"].as_f64().unwrap_or(img.height() as f64) as f32,
         rgba: img.into_raw(),
+        premultiplied,
+        layers,
     })
 }

@@ -2,8 +2,10 @@
 
 use obscura_js::media::{FrameStatus, MediaBackend, MediaInfo, MediaPlayer, MediaSourceBuffers};
 use rbrowser_media::mse::TrackBuffer;
-use rbrowser_media::player::{FrameResult, Player};
-use std::sync::{Arc, Mutex};
+use rbrowser_media::player::{FrameResult, Picture, Player};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Installs the decoder for every page of this process.
 pub fn install() {
@@ -17,14 +19,38 @@ impl MediaBackend for Backend {
         rbrowser_media::can_play_type(mime)
     }
     fn open(&self, bytes: Vec<u8>, mime: &str) -> Result<Arc<dyn MediaPlayer>, String> {
-        Ok(Arc::new(Video(Player::from_file(bytes, mime)?)))
+        Ok(Video::new(Player::from_file(bytes, mime)?))
     }
     fn media_source(&self) -> Arc<dyn MediaSourceBuffers> {
         Arc::new(Source::default())
     }
 }
 
-struct Video(Player);
+/// A player, known to the compositor by its layer key.
+struct Video(Player, u64);
+
+/// Players by layer key: the screencast names the key where it left a video's place open,
+/// and the window draws the player's picture there.
+static LAYERS: Mutex<Option<HashMap<u64, Weak<Video>>>> = Mutex::new(None);
+
+impl Video {
+    fn new(player: Player) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let v = Arc::new(Video(player, NEXT.fetch_add(1, Ordering::Relaxed)));
+        if let Ok(mut layers) = LAYERS.lock() {
+            let layers = layers.get_or_insert_with(HashMap::new);
+            layers.retain(|_, v| v.strong_count() > 0);
+            layers.insert(v.1, Arc::downgrade(&v));
+        }
+        v
+    }
+}
+
+/// The picture to show now for a video layer, or None when it has none (yet) or is gone.
+pub fn layer_picture(key: u64) -> Option<Arc<Picture>> {
+    let video = LAYERS.lock().ok()?.as_ref()?.get(&key)?.upgrade()?;
+    video.0.current_picture()
+}
 
 fn us(seconds: f64) -> i64 {
     (seconds * 1e6) as i64
@@ -61,6 +87,9 @@ impl MediaPlayer for Video {
     }
     fn set_rate(&self, rate: f64) {
         self.0.set_rate(rate);
+    }
+    fn layer(&self) -> u64 {
+        self.1
     }
     fn audio_clock(&self) -> Option<f64> {
         self.0.audio_clock_us().map(|t| t as f64 / 1e6)
@@ -136,7 +165,7 @@ impl MediaSourceBuffers for Source {
         if video.is_none() && sound.is_none() {
             return Err("no tracks yet".into());
         }
-        let p = Arc::new(Video(Player::from_mse(video, sound, "video/mp4")));
+        let p = Video::new(Player::from_mse(video, sound, "video/mp4"));
         *slot = Some(p.clone());
         Ok(p)
     }

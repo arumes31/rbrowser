@@ -140,6 +140,7 @@ fn create_native_canvas(
                 composited: std::cell::Cell::new(false),
                 dirty: false,
             },
+            layer: 0,
         },
     );
     if webgl_attributes.is_some() {

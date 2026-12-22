@@ -8,16 +8,30 @@ use crate::mse::TrackBuffer;
 use crate::{Decoder, Info};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const AHEAD: usize = 6;
 
 /// One picture ready to show: RGBA, alpha 255.
-struct Picture {
-    pts_us: i64,
-    width: u32,
-    height: u32,
-    rgba: Vec<u8>,
+pub struct Picture {
+    pub pts_us: i64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// The element's clock as the page last set it, for callers off the page thread.
+struct Clock {
+    playing: bool,
+    base_us: i64,
+    at: Instant,
+    rate: f64,
+}
+
+impl Clock {
+    fn now_us(&self) -> i64 {
+        if self.playing { self.base_us + (self.at.elapsed().as_secs_f64() * 1e6 * self.rate) as i64 } else { self.base_us }
+    }
 }
 
 /// What [`Player::frame_into`] did.
@@ -68,7 +82,7 @@ impl Source {
 struct State {
     /// The clock time the page last asked for.
     target_us: i64,
-    queue: VecDeque<Picture>,
+    queue: VecDeque<Arc<Picture>>,
     shown_pts: Option<i64>,
     seek_to: Option<i64>,
     /// The decoder ran out and there is nothing more (files), or nothing more buffered yet (MSE).
@@ -89,6 +103,7 @@ pub struct Player {
     video: Option<Arc<Shared>>,
     /// None without sound, or without an output device.
     sound: Option<Arc<Track>>,
+    clock: Mutex<Clock>,
     pub info: Info,
     mse: bool,
 }
@@ -132,11 +147,15 @@ impl Player {
             std::thread::Builder::new().name("rbrowser-sound".into()).spawn(move || sound_loop(source, t)).ok()?;
             Some(track)
         });
-        Self { video, sound, info, mse }
+        let clock = Mutex::new(Clock { playing: false, base_us: 0, at: Instant::now(), rate: 1.0 });
+        Self { video, sound, clock, info, mse }
     }
 
     /// Starts or pauses the sound at `time_us` (the page's clock).
     pub fn set_playing(&self, playing: bool, time_us: i64) {
+        if let Ok(mut c) = self.clock.lock() {
+            (c.playing, c.base_us, c.at) = (playing, time_us, Instant::now());
+        }
         let Some(t) = &self.sound else { return };
         if let Ok(mut st) = t.st.lock() {
             if playing && (time_us - st.position_us).abs() > 200_000 {
@@ -149,6 +168,9 @@ impl Player {
 
     /// `playbackRate`. The queued sound was made for the old rate, so it restarts where it is.
     pub fn set_rate(&self, rate: f64) {
+        if let Ok(mut c) = self.clock.lock() {
+            (c.base_us, c.at, c.rate) = (c.now_us(), Instant::now(), rate);
+        }
         let Some(t) = &self.sound else { return };
         if let Ok(mut st) = t.st.lock() {
             if st.speed != rate {
@@ -173,16 +195,39 @@ impl Player {
         self.sound.as_ref()?.clock_us()
     }
 
+    /// The element's time now: the sound's position while it plays, else the page's clock
+    /// carried on. Pictures shown off the page thread follow it.
+    pub fn clock_us(&self) -> i64 {
+        let Ok(c) = self.clock.lock() else { return 0 };
+        if !c.playing {
+            return c.base_us;
+        }
+        self.audio_clock_us().unwrap_or_else(|| c.now_us())
+    }
+
+    /// The picture for the clock now, for a compositor that shows it outside the page; also
+    /// moves playback on, so it keeps up while the page thread is busy.
+    pub fn current_picture(&self) -> Option<Arc<Picture>> {
+        let time_us = self.clock_us();
+        let video = self.video.as_ref()?;
+        let mut st = video.state.lock().ok()?;
+        advance(&mut st, time_us);
+        video.wake.notify_all();
+        let p = st.queue.front()?.clone();
+        // Up to one frame early is fine (see frame_into).
+        if p.pts_us > time_us + 20_000 {
+            return None;
+        }
+        st.shown_pts = Some(p.pts_us);
+        Some(p)
+    }
+
     /// Copies the picture for `time_us` into `rgba` when it is not shown yet.
     /// `rgba` must be `width * height * 4` of the picture's size.
     pub fn frame_into(&self, time_us: i64, rgba: &mut [u8]) -> FrameResult {
         let Some(video) = &self.video else { return FrameResult::Ended };
         let Ok(mut st) = video.state.lock() else { return FrameResult::Waiting };
-        st.target_us = time_us;
-        // Drop pictures whose time has passed, keeping the latest one that is due.
-        while st.queue.len() >= 2 && st.queue[1].pts_us <= time_us {
-            st.queue.pop_front();
-        }
+        advance(&mut st, time_us);
         video.wake.notify_all();
         let done = if !self.mse || st.end_of_stream { FrameResult::Ended } else { FrameResult::Waiting };
         let Some(p) = st.queue.front() else {
@@ -211,6 +256,9 @@ impl Player {
 
     /// Restarts decoding at `time_us` (`currentTime = ...`).
     pub fn seek(&self, time_us: i64) {
+        if let Ok(mut c) = self.clock.lock() {
+            (c.base_us, c.at) = (time_us, Instant::now());
+        }
         if let Some(video) = &self.video {
             if let Ok(mut st) = video.state.lock() {
                 st.seek_to = Some(time_us);
@@ -266,6 +314,14 @@ impl Drop for Player {
             }
             t.wake.notify_all();
         }
+    }
+}
+
+/// Drops pictures whose time has passed, keeping the latest one that is due.
+fn advance(st: &mut State, time_us: i64) {
+    st.target_us = time_us;
+    while st.queue.len() >= 2 && st.queue[1].pts_us <= time_us {
+        st.queue.pop_front();
     }
 }
 
@@ -415,7 +471,7 @@ fn decode_loop(source: Source, shared: Arc<Shared>) {
                     }
                 }
                 if last_pushed.is_none_or(|l| l < pts) && st.queue.back().is_none_or(|p| p.pts_us < pts) {
-                    st.queue.push_back(Picture { pts_us: pts, width: f.width, height: f.height, rgba });
+                    st.queue.push_back(Arc::new(Picture { pts_us: pts, width: f.width, height: f.height, rgba }));
                     last_pushed = Some(pts);
                 }
             }
@@ -510,6 +566,36 @@ mod tests {
     fn center(buf: &[u8]) -> [u8; 4] {
         let i = (60 * 160 + 80) * 4;
         buf[i..i + 4].try_into().unwrap()
+    }
+
+    /// Without the page asking: the compositor gets the picture for the player's own clock.
+    #[test]
+    fn current_picture_follows_the_players_clock() {
+        let p = Player::start_with(
+            Some(Source::File { bytes: Arc::new(fixture("red-blue-2s.mp4")), mime: "video/mp4".into() }),
+            None, Decoder::open(&fixture("red-blue-2s.mp4"), "video/mp4").unwrap().info.clone(), false, None);
+        let wait = |want: &dyn Fn(&Picture) -> bool| {
+            for _ in 0..300 {
+                if let Some(pic) = p.current_picture() {
+                    if want(&pic) {
+                        return pic;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no such picture at {} us", p.clock_us());
+        };
+        let first = wait(&|_| true);
+        assert!(center(&first.rgba)[0] > 200, "paused at 0: red");
+        assert_eq!(p.clock_us(), 0, "paused: the clock stands");
+        p.set_playing(true, 0);
+        let blue = wait(&|pic| center(&pic.rgba)[2] > 200);
+        assert!(blue.pts_us >= 960_000 && p.clock_us() >= 960_000, "blue once the clock reached 1 s (a frame early is allowed): {} {}", blue.pts_us, p.clock_us());
+        p.set_playing(false, 1_200_000);
+        assert_eq!(p.clock_us(), 1_200_000);
+        p.seek(300_000);
+        let red = wait(&|pic| center(&pic.rgba)[0] > 200);
+        assert!(red.pts_us <= 320_000, "after a seek back: red again at {} us (clock {})", red.pts_us, p.clock_us());
     }
 
     #[test]

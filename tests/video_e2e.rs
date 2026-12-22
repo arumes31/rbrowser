@@ -50,7 +50,8 @@ ms.addEventListener('sourceopen', async () => {
                 "/nested" => ("text/html", format!("<!doctype html><title>video</title><body style='margin:0'>\
 <div style='position:relative;z-index:0;background:#000;width:320px;height:240px;overflow:hidden'>\
 <div style='position:relative;z-index:10'><video id=v src=/v.mp4 autoplay muted style='position:absolute;left:0;top:0;width:320px;height:240px'></video></div>\
-<div style='position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none'></div></div><script>{EVENTS}</script>").into_bytes()),
+<div style='position:absolute;z-index:20;left:0;top:0;right:0;bottom:0;pointer-events:none'>\
+<div style='position:absolute;left:10px;top:10px;width:20px;height:20px;background:#fff'></div></div></div><script>{EVENTS}</script>").into_bytes()),
                 "/loop" => ("text/html", page("src=/v.mp4 autoplay loop").into_bytes()),
                 "/v.mp4" => ("video/mp4", fixture("red-blue-2s.mp4")),
                 p if p.starts_with("/dash/") => ("video/mp4", fixture(&p[1..])),
@@ -69,6 +70,7 @@ struct Tab<'a> {
     session: String,
     /// The centre pixel of each screencast frame, in order.
     centers: Vec<[u8; 3]>,
+    last: Option<cdp::Frame>,
 }
 
 impl Tab<'_> {
@@ -83,6 +85,7 @@ impl Tab<'_> {
                         self.centers.push([p[0], p[1], p[2]]);
                     }
                     self.cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
+                    self.last = Some(f);
                 }
                 Ok(Incoming::Msg(v)) if id.is_some_and(|id| v["id"].as_u64() == Some(id)) || until(&v) => return v,
                 _ => {}
@@ -122,7 +125,7 @@ fn video_plays_from_a_file_and_from_mediasource() {
     let engine = rbrowser::engine::start(None).expect("engine starts");
     let (cdp, rx) = cdp::connect(engine.port, &engine.token, Default::default(), || {}).expect("CDP connects");
     let id = cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
-    let mut tab = Tab { cdp: &cdp, rx: &rx, session: String::new(), centers: Vec::new() };
+    let mut tab = Tab { cdp: &cdp, rx: &rx, session: String::new(), centers: Vec::new(), last: None };
     let target = tab.pump(|_| false, Some(id))["result"]["targetId"].as_str().unwrap().to_string();
     let id = cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None);
     tab.session = tab.pump(|_| false, Some(id))["result"]["sessionId"].as_str().unwrap().to_string();
@@ -166,6 +169,44 @@ fn video_plays_from_a_file_and_from_mediasource() {
     assert_eq!(ranges, json!("[10,20,20]"), "one buffered range per track, 2 s long");
     assert!(tab.eval("log.includes('playing') && log.includes('ended') && !log.includes('error')") == json!(true), "{}", tab.eval("log.join()"));
     assert!(tab.saw_red_then_blue(), "MediaSource pictures reach the screencast: {:?}", tab.centers);
+
+    // Composited (the window's mode): the frame leaves the video's place transparent and
+    // names the player; the window draws its pictures there. What the page paints above the
+    // video stays in the frame, and new pictures need no raster.
+    cdp.send("Page.stopScreencast", json!({}), s.as_deref());
+    cdp.send("Page.startScreencast", json!({ "format": "jpeg", "rbrowserComposite": true }), s.as_deref());
+    tab.open(&format!("{base}/nested"));
+    tab.wait("playing", "log.includes('playing')");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !tab.last.as_ref().is_some_and(|f| !f.layers.is_empty()) {
+        assert!(Instant::now() < deadline, "a composited frame with the video layer: {:?}", tab.last.as_ref().map(|f| f.layers.clone()));
+        tab.eval("1");
+    }
+    let frame = tab.last.take().unwrap();
+    assert!(frame.premultiplied);
+    assert_eq!(frame.layers.len(), 1, "{:?}", frame.layers);
+    let layer = frame.layers[0];
+    assert_eq!(layer.rect.map(f32::round), [0.0, 0.0, 320.0, 240.0], "the picture fills the element (160x120 contained in 320x240)");
+    let alpha = |x: usize, y: usize| frame.rgba[(y * frame.width + x) * 4 + 3];
+    assert_eq!(alpha(160, 120), 0, "the video's place is open");
+    assert_eq!((alpha(20, 20), frame.rgba[(20 * frame.width + 20) * 4]), (255, 255), "the box above the video stays in the frame");
+    let frames_before = tab.centers.len();
+    let (mut red, mut blue) = (false, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !blue {
+        assert!(Instant::now() < deadline, "the player's pictures for the window: red then blue");
+        if let Some(p) = rbrowser::media_backend::layer_picture(layer.key) {
+            let i = ((p.height / 2 * p.width + p.width / 2) * 4) as usize;
+            red |= p.rgba[i] > 180 && p.rgba[i + 2] < 80;
+            blue |= red && p.rgba[i + 2] > 180 && p.rgba[i] < 80;
+        }
+        tab.eval("1");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let rastered = tab.centers.len() - frames_before;
+    assert!(rastered <= 4, "new pictures do not raster the page: {rastered} frames");
+    cdp.send("Page.stopScreencast", json!({}), s.as_deref());
+    cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 90 }), s.as_deref());
 
     // Sound stops when the page goes away (navigation; closing and unloading drop the page too).
     if let Some(mixer) = rbrowser_media::audio::output() {

@@ -175,6 +175,8 @@ pub(crate) struct CanvasBackingSurface {
     pub width: u32,
     pub height: u32,
     pub pixels: CanvasPixels,
+    /// rbrowser: a video's compositor layer key (0: painted like a canvas).
+    pub layer: u64,
 }
 
 #[cfg(all(feature = "render", not(all(feature = "native-webgl", target_os = "linux"))))]
@@ -626,6 +628,9 @@ pub struct ObscuraState {
     /// that rect when nothing else changed.
     pub surface_damage_count: u64,
     pub surface_damage_rect: Option<[f32; 4]>,
+    /// rbrowser: surfaces the last screencast frame left open for the window to draw: a new
+    /// picture there needs no raster.
+    pub composited_surfaces: HashSet<NodeId>,
     /// Monotonic identity of the currently installed document. Async resource
     /// completions use this to discard bytes and lifecycle results belonging
     /// to a navigation that has already been replaced.
@@ -931,6 +936,7 @@ impl ObscuraState {
             activity_generation: 0,
             surface_damage_count: 0,
             surface_damage_rect: None,
+            composited_surfaces: HashSet::new(),
             document_generation: 0,
             base_url_cache: RefCell::new(None),
             #[cfg(feature = "render")]
@@ -9428,12 +9434,16 @@ fn op_canvas_register_surface(
     }
     #[cfg(all(feature = "native-webgl", target_os = "linux"))]
     let pixels = CanvasPixels::JavaScript(pixels);
+    // A new size may move the picture's place: the next frame must raster it.
+    let layer = state.canvas_surfaces.get(&node).map_or(0, |s| s.layer);
+    state.composited_surfaces.remove(&node);
     state.canvas_surfaces.insert(
         node,
         CanvasBackingSurface {
             width,
             height,
             pixels,
+            layer,
         },
     );
     true
@@ -9458,6 +9468,10 @@ fn op_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
 #[op2(fast)]
 fn op_surface_damage(state: &OpState, nid: u32, frame_id: u32, x: f64, y: f64, w: f64, h: f64) -> bool {
     let shared = frame_state(state, frame_id);
+    // rbrowser: the window draws this picture itself.
+    if shared.borrow().composited_surfaces.contains(&NodeId::new(nid)) {
+        return false;
+    }
     let damaged = canvas_paint_damage(&mut shared.borrow_mut(), NodeId::new(nid));
     if !damaged {
         return false;

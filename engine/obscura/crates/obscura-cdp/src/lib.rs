@@ -18,3 +18,7 @@ pub use server::{
     start_with_serve_options_limit_and_ready_file,
     DEFAULT_MAX_CONNECTIONS,
 };
+#[cfg(feature = "render")]
+pub use domains::page::take_raw_screencast_frame;
+#[cfg(feature = "render")]
+pub use obscura_render::VideoLayer;
