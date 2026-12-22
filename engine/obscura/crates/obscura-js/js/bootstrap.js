@@ -16569,7 +16569,47 @@ for (const _proto of [Document.prototype, DocumentFragment.prototype]) {
   _proto.prepend = Element.prototype.prepend;
   _proto.replaceChildren = Element.prototype.replaceChildren;
 }
-globalThis.EventTarget = Node;
+// rbrowser: EventTarget is its own interface above Node, window and XMLHttpRequest, as in
+// browsers, and holds the listener methods: libraries that patch or keep EventTarget.prototype's
+// methods (ShadyDOM on YouTube, zone.js) reach every target. The methods pick the target's own
+// implementation from the originals kept here, so a page's patches cannot recurse into them.
+{
+  const methods = ['addEventListener', 'removeEventListener', 'dispatchEvent'];
+  const impls = new Map();
+  for (const proto of [Element.prototype, Document.prototype, XMLHttpRequestEventTarget.prototype]) {
+    impls.set(proto, methods.map((m) => proto[m]));
+  }
+  const generic = [
+    function (type, callback, options) { _eventTargetAdd(this, type, callback, options); },
+    function (type, callback, options) { _eventTargetRemove(this, type, callback, options); },
+    function (event) { return _eventTargetDispatch(this, event, true); },
+  ];
+  const implFor = (target, i) => {
+    for (let p = Object.getPrototypeOf(target); p; p = Object.getPrototypeOf(p)) {
+      const impl = impls.get(p);
+      if (impl) return impl[i];
+    }
+    return generic[i];
+  };
+  globalThis.EventTarget = class EventTarget {
+    addEventListener(type, callback, options) { const t = this ?? globalThis; return implFor(t, 0).call(t, type, callback, options); }
+    removeEventListener(type, callback, options) { const t = this ?? globalThis; return implFor(t, 1).call(t, type, callback, options); }
+    dispatchEvent(event) { const t = this ?? globalThis; return implFor(t, 2).call(t, event); }
+  };
+  for (const m of methods) _markNative(EventTarget.prototype[m]);
+  Object.setPrototypeOf(Node, EventTarget);
+  for (const proto of [Node.prototype, XMLHttpRequestEventTarget.prototype]) Object.setPrototypeOf(proto, EventTarget.prototype);
+  for (const proto of [Node.prototype, Element.prototype, Document.prototype, XMLHttpRequestEventTarget.prototype]) {
+    for (const m of methods) delete proto[m];
+  }
+  // window: EventTarget.prototype goes at the end of its prototype chain.
+  let last = globalThis;
+  while (Object.getPrototypeOf(last) && Object.getPrototypeOf(last) !== Object.prototype) last = Object.getPrototypeOf(last);
+  try {
+    if (last !== globalThis) Object.setPrototypeOf(last, EventTarget.prototype);
+    if (EventTarget.prototype.isPrototypeOf(globalThis)) for (const m of methods) delete globalThis[m];
+  } catch (e) {}
+}
 globalThis.HTMLCollection = class HTMLCollection extends Array {
   item(i) {
     i = i >>> 0;

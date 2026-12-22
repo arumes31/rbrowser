@@ -38,3 +38,8 @@ Every change is marked with an `rbrowser:` comment.
   body is read whole and sent (YouTube gzips its API requests that way; it went out as
   `[object Object]`). A POST/PUT without a body carries `Content-Length: 0` (googlevideo
   answered 411). CORS credential errors name the status and headers received.
+- **EventTarget** (`bootstrap.js`): its own interface (it was an alias of `Node`), above
+  `Node`, `XMLHttpRequestEventTarget` and the end of `window`'s prototype chain, and the only
+  holder of `addEventListener`/`removeEventListener`/`dispatchEvent`, which pick each target's
+  original implementation. Pages that keep or wrap these methods (YouTube's ShadyDOM threw
+  `this.node.__shady_dispatchEvent is not a function` on window) reach every target.

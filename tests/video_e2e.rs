@@ -46,6 +46,8 @@ ms.addEventListener('sourceopen', async () => {
             let (kind, body): (&str, Vec<u8>) = match path.as_str() {
                 "/file" => ("text/html", page("src=/v.mp4 autoplay muted").into_bytes()),
                 "/mse" => ("text/html", (page("muted") + "<script>" + mse + "</script>").into_bytes()),
+                // Video buffered to 1 s, sound to 2 s, more to come: playback waits at 1 s.
+                "/short" => ("text/html", (page("muted") + "<script>" + &mse.replace("'seg-0-1', 'seg-0-2'", "'seg-0-1'").replace("ms.endOfStream();", "") + "</script>").into_bytes()),
                 // YouTube's player structure: the video sits in a zero-height stacking context.
                 "/nested" => ("text/html", format!("<!doctype html><title>video</title><body style='margin:0'>\
 <div style='position:relative;z-index:0;background:#000;width:320px;height:240px;overflow:hidden'>\
@@ -169,6 +171,13 @@ fn video_plays_from_a_file_and_from_mediasource() {
     assert_eq!(ranges, json!("[10,20,20]"), "one buffered range per track, 2 s long");
     assert!(tab.eval("log.includes('playing') && log.includes('ended') && !log.includes('error')") == json!(true), "{}", tab.eval("log.join()"));
     assert!(tab.saw_red_then_blue(), "MediaSource pictures reach the screencast: {:?}", tab.centers);
+
+    // Playback waits where the video data ends, even with sound buffered further.
+    tab.open(&format!("{base}/short"));
+    tab.wait("waiting at the end of the video data", "log.includes('waiting')");
+    std::thread::sleep(Duration::from_millis(1000));
+    let t = tab.eval("v.currentTime").as_f64().unwrap();
+    assert!((0.8..1.3).contains(&t), "the clock stops at the video data's end: {t}");
 
     // Composited (the window's mode): the frame leaves the video's place transparent and
     // names the player; the window draws its pictures there. What the page paints above the

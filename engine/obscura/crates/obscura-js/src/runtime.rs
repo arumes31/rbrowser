@@ -5406,6 +5406,36 @@ mod tests {
         ]));
     }
 
+    /// rbrowser: EventTarget sits above nodes, window and XHR and holds the listener methods, so
+    /// a page that keeps or wraps them (ShadyDOM, zone.js) still reaches every target.
+    #[test]
+    fn event_target_is_the_shared_interface_of_nodes_window_and_xhr() {
+        let mut rt = setup_runtime("<div id='d'><span id='s'></span></div>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const d = document.getElementById('d'), s = document.getElementById('s');
+            const shape = [Object.getPrototypeOf(Node.prototype) === EventTarget.prototype,
+                window instanceof EventTarget, document instanceof EventTarget, new XMLHttpRequest() instanceof EventTarget,
+                EventTarget !== Node, Object.prototype.hasOwnProperty.call(Element.prototype, 'addEventListener'),
+                Object.prototype.hasOwnProperty.call(window, 'addEventListener')].join();
+            const seen = [];
+            const native = EventTarget.prototype.addEventListener, nativeDispatch = EventTarget.prototype.dispatchEvent;
+            EventTarget.prototype.addEventListener = function (type, cb, o) { seen.push('wrapped ' + type); return native.call(this, type, cb, o); };
+            d.addEventListener('ping', (e) => seen.push('div got ' + e.target.id));
+            s.dispatchEvent(new Event('ping', { bubbles: true }));
+            addEventListener('wping', () => seen.push('window got it'));
+            nativeDispatch.call(window, new Event('wping'));
+            const x = new XMLHttpRequest();
+            native.call(x, 'xping', () => seen.push('xhr got it'));
+            x.dispatchEvent(new Event('xping'));
+            class Bus extends EventTarget {}
+            const bus = new Bus();
+            bus.addEventListener('b', () => seen.push('bus got it'));
+            bus.dispatchEvent(new Event('b'));
+            EventTarget.prototype.addEventListener = native;
+            return shape + ' | ' + seen.join(';');
+        })()"#).unwrap(), serde_json::json!("true,true,true,true,true,false,false | wrapped ping;div got s;wrapped wping;window got it;xhr got it;wrapped b;bus got it"));
+    }
+
     #[test]
     fn form_ownership_tracks_explicit_ids_and_tree_order() {
         let mut rt = setup_runtime("<form id='f'><input id='a'><input id='b' form='g'><input id='empty' form=''></form><form id='g'></form><input id='c' form='f'><div id='block'></div>");
