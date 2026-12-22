@@ -19,6 +19,8 @@ pub struct Track {
     pub edit_offset: i64,
     /// From `trex`: used when fragments give no per-sample durations.
     pub default_sample_duration: u32,
+    /// From `trex`: used when fragments give no sample flags.
+    pub default_sample_flags: u32,
     /// Display size from `tkhd` (0 for audio).
     pub width: u32,
     pub height: u32,
@@ -41,6 +43,9 @@ pub struct Fragment {
     /// Earliest and latest presentation time (decode time + composition offset, end of the
     /// last sample), in the track's timescale, before the edit list.
     pub presentation: Range<i64>,
+    /// Starts with a sync sample (a key frame), so decoding can begin here. Low-latency
+    /// streams cut a segment into parts and only its first part starts with one.
+    pub key: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -79,8 +84,8 @@ impl Splitter {
                 b"moof" => self.moof = Some(b.to_vec()),
                 b"mdat" => {
                     let moof = self.moof.take().ok_or("mdat without moof")?;
-                    let (track_id, decode_start, duration, presentation) = fragment_times(&moof, &self.tracks)?;
-                    items.push(Item::Fragment(Fragment { track_id, decode_start, duration, presentation, bytes: [moof.as_slice(), b].concat() }));
+                    let (track_id, decode_start, duration, presentation, key) = fragment_times(&moof, &self.tracks)?;
+                    items.push(Item::Fragment(Fragment { track_id, decode_start, duration, presentation, key, bytes: [moof.as_slice(), b].concat() }));
                 }
                 _ => {} // styp, sidx, emsg, prft, free: not needed for playback
             }
@@ -173,7 +178,20 @@ impl TrackBuffer {
     /// returned run ends (seconds): continue from there when the decoder runs out.
     pub fn media_from(&self, time: f64, max_seconds: f64) -> Option<(Vec<u8>, i64, f64)> {
         let init = self.init.as_ref()?;
-        let first = self.fragments.iter().enumerate().position(|(i, f)| self.seconds_at(f, self.offsets[i]).end > time + 0.0005)?;
+        let mut first = self.fragments.iter().enumerate().position(|(i, f)| self.seconds_at(f, self.offsets[i]).end > time + 0.0005)?;
+        // Decoding starts at a key frame: go back to the part that begins with one, without
+        // crossing a gap (the run would end before `time` and be chosen again).
+        let mut k = first;
+        while !self.fragments[k].key && k > 0 {
+            let (prev, cur) = (self.seconds_at(&self.fragments[k - 1], self.offsets[k - 1]), self.seconds_at(&self.fragments[k], self.offsets[k]));
+            if self.offsets[k - 1] != self.offsets[k] || prev.end + 0.1 < cur.start {
+                break;
+            }
+            k -= 1;
+        }
+        if self.fragments[k].key {
+            first = k;
+        }
         let mut bytes = init.bytes.clone();
         let mut end = self.seconds_at(&self.fragments[first], self.offsets[first]).start;
         let run_start = end;
@@ -265,7 +283,7 @@ pub fn parse_init(data: &[u8]) -> Result<Init, String> {
                 (t >= 0).then_some(t)
             })
         }).unwrap_or(0);
-        tracks.push(Track { id, timescale, video: handler == b"vide", edit_offset, default_sample_duration: 0, width, height });
+        tracks.push(Track { id, timescale, video: handler == b"vide", edit_offset, default_sample_duration: 0, default_sample_flags: 0, width, height });
     }
     if let Some(mvex) = find(moov, b"mvex") {
         for (kind, trex) in children(mvex) {
@@ -273,6 +291,7 @@ pub fn parse_init(data: &[u8]) -> Result<Init, String> {
                 if let (Some(id), Some(d)) = (u32_at(trex, 4), u32_at(trex, 12)) {
                     if let Some(t) = tracks.iter_mut().find(|t| t.id == id) {
                         t.default_sample_duration = d;
+                        t.default_sample_flags = u32_at(trex, 20).unwrap_or(0);
                     }
                 }
             }
@@ -309,8 +328,9 @@ fn without(data: &[u8], kind: &[u8; 4]) -> Vec<u8> {
     out
 }
 
-/// Track, decode start, total duration and presentation range of a `moof`.
-fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range<i64>), String> {
+/// Track, decode start, total duration, presentation range of a `moof`, and whether its
+/// first sample is a sync sample.
+fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range<i64>, bool), String> {
     let bad = || "broken moof".to_string();
     let traf = find(&moof[8..], b"traf").ok_or_else(bad)?;
     let tfhd = find(traf, b"tfhd").ok_or_else(bad)?;
@@ -321,13 +341,19 @@ fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range
     let default_duration = if flags & 0x08 != 0 {
         let d = u32_at(tfhd, at).ok_or_else(bad)?;
         at += 4;
-        let _ = at;
         Some(d)
     } else {
         None
     }
     .or_else(|| tracks.iter().find(|t| t.id == track_id).map(|t| t.default_sample_duration))
     .unwrap_or(0);
+    if flags & 0x10 != 0 {
+        at += 4; // default sample size
+    }
+    let default_flags = if flags & 0x20 != 0 { u32_at(tfhd, at) } else { None }
+        .or_else(|| tracks.iter().find(|t| t.id == track_id).map(|t| t.default_sample_flags))
+        .unwrap_or(0);
+    let mut first_flags = None;
     let decode_start = find(traf, b"tfdt").and_then(|t| if t[0] == 1 { u64_at(t, 4) } else { u32_at(t, 4).map(u64::from) }).unwrap_or(0);
     let mut duration = 0u64;
     let (mut first, mut last) = (i64::MAX, i64::MIN);
@@ -337,7 +363,13 @@ fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range
         }
         let flags = u32_at(trun, 0).ok_or_else(bad)? & 0xff_ffff;
         let count = u32_at(trun, 4).ok_or_else(bad)? as usize;
-        let mut at = 8 + if flags & 0x01 != 0 { 4 } else { 0 } + if flags & 0x04 != 0 { 4 } else { 0 };
+        let mut at = 8 + if flags & 0x01 != 0 { 4 } else { 0 };
+        if flags & 0x04 != 0 {
+            first_flags.get_or_insert(u32_at(trun, at).ok_or_else(bad)?);
+            at += 4;
+        }
+        // Where the sample flags sit inside each sample's fields.
+        let flags_at = [0x100, 0x200].iter().filter(|f| flags & **f != 0).count() * 4;
         let per_sample = [0x100, 0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
         // Where the composition offset sits inside each sample's fields.
         let cto_at = [0x100, 0x200, 0x400].iter().filter(|f| flags & **f != 0).count() * 4;
@@ -345,6 +377,9 @@ fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range
             let d = if flags & 0x100 != 0 { u32_at(trun, at).ok_or_else(bad)? } else { default_duration } as u64;
             // Version 1 offsets are signed; version 0 ones are unsigned but never that large in practice.
             let cto = if flags & 0x800 != 0 { u32_at(trun, at + cto_at).ok_or_else(bad)? as i32 as i64 } else { 0 };
+            if flags & 0x400 != 0 && first_flags.is_none() {
+                first_flags = Some(u32_at(trun, at + flags_at).ok_or_else(bad)?);
+            }
             let t = (decode_start + duration) as i64 + cto;
             first = first.min(t);
             last = last.max(t + d as i64);
@@ -355,7 +390,9 @@ fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range
     if first > last {
         (first, last) = (decode_start as i64, decode_start as i64);
     }
-    Ok((track_id, decode_start, duration, first..last))
+    // sample_is_non_sync_sample
+    let key = first_flags.unwrap_or(default_flags) & 0x1_0000 == 0;
+    Ok((track_id, decode_start, duration, first..last, key))
 }
 
 #[cfg(test)]

@@ -23,3 +23,8 @@ Every change is marked with an `rbrowser:` comment.
   frame waits as long as the last one took), and when only video pictures changed, just their
   rect is rasterized into the previous frame (`op_surface_damage`).
 
+- **`importScripts` in workers** (`js/bootstrap.js`): workers run on the page thread, so imports
+  are fetched first (string literals before the run, other URLs by restarting it). Twitch's player
+  worker starts with `importScripts`.
+- **Media `src` after the attribute cache** (`Element.setAttribute`): the load ran before the
+  cache of a created element was updated, so the first `src` on a new `<video>` did nothing.

@@ -42,6 +42,17 @@ pub struct Info {
 }
 
 /// Answer for `canPlayType`: "probably", "maybe" or "" (the HTML spec's strings).
+/// HEVC needs an installed decoder (an optional Windows extension); asked once.
+fn hevc() -> bool {
+    #[cfg(windows)]
+    {
+        static HEVC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HEVC.get_or_init(|| mf::has_video_decoder(windows::Win32::Media::MediaFoundation::MFVideoFormat_HEVC))
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 pub fn can_play_type(mime: &str) -> &'static str {
     let lower = mime.to_ascii_lowercase();
     let (container, codecs) = match lower.split_once(';') {
@@ -55,7 +66,7 @@ pub fn can_play_type(mime: &str) -> &'static str {
     let list = list.trim_matches(|c| c == '"' || c == '\'');
     let supported = list.split(',').map(str::trim).all(|c| {
         // H.264, HEVC (when the system has the decoder), AAC, MP3.
-        c.starts_with("avc1") || c.starts_with("avc3") || c.starts_with("mp4a") || c == "mp3" || c.starts_with("hvc1") || c.starts_with("hev1")
+        c.starts_with("avc1") || c.starts_with("avc3") || c.starts_with("mp4a") || c == "mp3" || ((c.starts_with("hvc1") || c.starts_with("hev1")) && hevc())
     });
     if supported { "probably" } else { "" }
 }
@@ -69,6 +80,8 @@ mod tests {
         assert_eq!(can_play_type("video/mp4"), "maybe");
         assert_eq!(can_play_type(r#"video/mp4; codecs="avc1.42E01E, mp4a.40.2""#), "probably");
         assert_eq!(can_play_type(r#"video/webm; codecs="vp9""#), "");
+        // HEVC only with an installed decoder: claiming it otherwise makes sites pick streams we cannot show.
+        assert_eq!(can_play_type(r#"video/mp4; codecs="hvc1.1.6.L93.B0""#) == "probably", hevc());
         assert_eq!(can_play_type(r#"video/mp4; codecs="vp09.00.10.08""#), "");
         assert_eq!(can_play_type("application/vnd.apple.mpegurl"), "");
     }

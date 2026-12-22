@@ -119,12 +119,19 @@ impl MediaSourceBuffers for Source {
             return Ok(p.clone());
         }
         let buffers = self.buffers.lock().map_err(|e| e.to_string())?;
-        let with_init = |kind: &str| buffers.iter()
-            .find(|(mime, b)| mime.starts_with(kind) && b.lock().is_ok_and(|b| b.init.is_some()))
-            .map(|(_, b)| b.clone());
-        let (video, sound) = (with_init("video/"), with_init("audio/"));
+        // The tracks in each buffer's init segment say what it holds: sites declare sound
+        // buffers as `video/mp4; codecs=mp4a...` too. Wait until every buffer has one, so a
+        // player does not start without the picture or the sound.
+        let mut kinds = Vec::new();
+        for (_, b) in buffers.iter() {
+            let guard = b.lock().map_err(|e| e.to_string())?;
+            let Some(init) = guard.init.as_ref() else { return Err("no init segment yet".into()) };
+            kinds.push((b.clone(), init.tracks.iter().any(|t| t.video), init.tracks.iter().any(|t| !t.video)));
+        }
+        let video = kinds.iter().find(|k| k.1).map(|k| k.0.clone());
+        let sound = kinds.iter().find(|k| k.2).map(|k| k.0.clone());
         if video.is_none() && sound.is_none() {
-            return Err("no init segment yet".into());
+            return Err("no tracks yet".into());
         }
         let p = Arc::new(Video(Player::from_mse(video, sound, "video/mp4")));
         *slot = Some(p.clone());

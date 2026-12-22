@@ -91,3 +91,19 @@ fn odd_widths_keep_their_rows_straight() {
         assert!(right[0] > 200 && right[2] < 60, "row {y} ends blue (BGRA): {right:?}");
     }
 }
+
+/// Low-latency streams cut each segment into parts; only the first part of a segment starts
+/// with a key frame. Playback from inside a later part must decode from that key frame.
+#[test]
+fn mediasource_runs_start_at_the_part_with_the_key_frame() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/parts-4s.mp4")).unwrap();
+    let mut sb = rbrowser_media::mse::TrackBuffer::default();
+    sb.append(&bytes).unwrap();
+    for time in [0.7, 2.6, 3.4] {
+        let (media, shift, _) = sb.media_from(time, 30.0).unwrap();
+        let mut d = rbrowser_media::Decoder::open(&media, "video/mp4").unwrap();
+        let first = d.next_video().unwrap().expect("a picture").pts_us + shift;
+        let key = if time < 2.0 { 0 } else { 2_000_000 };
+        assert!((first - key).abs() < 50_000, "from {time} s the run starts at the key frame: {first} us");
+    }
+}

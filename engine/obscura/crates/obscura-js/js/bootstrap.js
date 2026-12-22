@@ -4706,10 +4706,11 @@ class Element extends Node {
       if (value && value !== "about:blank") this._loadIframeSrc(value);
       else this._resetIframeFrame();
     }
-    if (n === "src" && (this.localName === "video" || this.localName === "audio")) _mediaLoad(this);
     if (this._nullNamespaceAttrs instanceof Map) {
       this._nullNamespaceAttrs.set(n, value);
     }
+    // rbrowser: after the attribute cache above, which the load reads through hasAttribute.
+    if (n === "src" && (this.localName === "video" || this.localName === "audio")) _mediaLoad(this);
     if (n === 'srcdoc' && this.localName === 'iframe') this._loadIframeSrcdoc(true);
     if (n === "id" || (n === "name" && _windowNameEligibleElement(this))) {
       if (this.getRootNode() === globalThis.document) {
@@ -8685,7 +8686,7 @@ class MediaSource extends Node {
     this._id = create ? create() : 0;
     if (!this._id) { queueMicrotask(() => _mediaFail(el, s, 4, 'MediaSource is not available.')); return; }
     this._el = el; this._state = s; s.source = this;
-    // The id is shared with the player that op_mse_player opens once video arrives.
+    // The id is shared with the player that op_mse_player opens once every buffer has its init segment.
     s.id = 0;
     const gen = s.gen;
     queueMicrotask(() => {
@@ -19616,17 +19617,57 @@ globalThis.Worker = class Worker {
   }
   _autoRun() {
     if (this._terminated || this._scope || this._code === undefined) return;
+    const worker = this;
     const scope = this._makeScope();
+    // rbrowser: importScripts. Fetching is async here: URLs written as string literals are
+    // fetched before the run; any other script not loaded yet stops the run, is fetched,
+    // and the worker starts over with a fresh scope.
+    // shortcut: such a restart repeats what ran before the call, importScripts of a new URL
+    // after start-up (in a message handler) throws, and `var` globals of an imported script
+    // stay inside it. Upgrade: workers in their own realm with a synchronous fetch.
+    const loaded = worker._imported || (worker._imported = new Map());
+    const literals = new Set();
+    for (const code of [this._code, ...loaded.values()]) {
+      for (const call of String(code).matchAll(/importScripts\s*\(([^)]*)\)/g)) {
+        for (const m of call[1].matchAll(/(['"`])([^'"`]+)\1/g)) {
+          try { const href = new URL(m[2], worker._url).href; if (!loaded.has(href)) literals.add(href); } catch (e) {}
+        }
+      }
+    }
+    if (literals.size) {
+      // A script that fails to load is kept as null: importScripts then throws NetworkError.
+      Promise.all([...literals].map((url) => fetch(url).then((r) => r.ok ? r.text() : null, () => null).then((code) => loaded.set(url, code))))
+        .then(() => worker._autoRun());
+      return;
+    }
+    const NEED = {};
+    let restart = false;
+    const run = new Function('scope', 'source', 'with (scope) { eval(source); }');
+    Object.defineProperty(scope, 'importScripts', { writable: true, configurable: true, value: _markNative(function importScripts(...urls) {
+      for (const u of urls) {
+        const href = new URL(String(u), worker._url).href;
+        if (!loaded.has(href)) { NEED.url = href; throw NEED; }
+        const code = loaded.get(href);
+        if (code == null) throw new DOMException(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${href}' failed to load.`, 'NetworkError');
+        run.call(scope, scope, code);
+      }
+    }) });
     try {
       // Direct eval preserves script directives and resolves bare handler names
       // against the worker scope. Run once so message closures retain their state.
-      const fn = new Function('scope', 'source', 'with (scope) { eval(source); }');
-      fn.call(scope, scope, this._code);
+      run.call(scope, scope, this._code);
     } catch(e) {
+      if (e === NEED) {
+        const url = NEED.url;
+        restart = true;
+        fetch(url).then((r) => r.ok ? r.text() : null, () => null)
+          .then((code) => { loaded.set(url, code); worker._autoRun(); });
+        return;
+      }
       console.error('Worker error:', e.message);
       if (this.onerror) this.onerror(e);
     } finally {
-      if (!this._terminated) {
+      if (!this._terminated && !restart) {
         this._scope = scope;
         for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
       }

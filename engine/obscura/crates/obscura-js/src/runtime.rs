@@ -8467,6 +8467,43 @@ mod tests {
             .unwrap();
     }
 
+    // rbrowser: importScripts, literal and computed URLs, nested, and a failing one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_import_scripts_runs_imported_code_in_the_worker_scope() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("worker-import-scripts", r#"
+            globalThis.__workerReplies = [];
+            globalThis.__fetched = [];
+            const files = {
+                'https://example.com/w/lib.js': 'self.double = x => x * 2; importScripts("more.js");',
+                'https://example.com/w/more.js': 'self.plus = 1;',
+                'https://example.com/w/computed.js': 'self.computed = true;',
+            };
+            globalThis.fetch = async (url) => {
+                __fetched.push(String(url));
+                const body = files[String(url)];
+                return { ok: body !== undefined, status: body === undefined ? 404 : 200, text: async () => body };
+            };
+            const source = 'importScripts("lib.js"); importScripts(["comp", "uted.js"].join("")); ' +
+                'let failed; try { importScripts("missing.js"); } catch (e) { failed = e.name; } ' +
+                'onmessage = e => postMessage([double(e.data) + plus, computed, failed]);';
+            files['https://example.com/w/main.js'] = source;
+            const worker = new Worker('https://example.com/w/main.js');
+            worker.onmessage = event => __workerReplies.push(event.data);
+            worker.postMessage(20);
+        "#).unwrap();
+        rt.run_event_loop_bounded(200).await.unwrap();
+        assert_eq!(
+            rt.evaluate("__workerReplies").unwrap(),
+            serde_json::json!([[41, true, "NetworkError"]])
+        );
+        // Each script is fetched once.
+        assert_eq!(
+            rt.evaluate("String(__fetched.filter(u => u.endsWith('lib.js')).length)").unwrap(),
+            serde_json::json!("1")
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn worker_termination_discards_queued_messages() {
         let mut rt = setup_runtime("<html><body></body></html>");

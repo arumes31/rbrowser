@@ -1,8 +1,8 @@
 use crate::{AudioChunk, Info, VideoFrame};
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::core::{Interface, PCWSTR, Result};
+use windows::core::{GUID, Interface, PCWSTR, Result};
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -16,6 +16,27 @@ pub struct Decoder {
     crop: (u32, u32),
     channels: u16,
     sample_rate: u32,
+}
+
+/// Whether a decoder for this video subtype is installed (HEVC comes as an optional
+/// Store extension, so many machines have none).
+pub fn has_video_decoder(subtype: GUID) -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+            return false;
+        }
+        let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
+        let (mut list, mut count) = (std::ptr::null_mut(), 0u32);
+        let found = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, Some(&input), None, &mut list, &mut count).is_ok() && count > 0;
+        if !list.is_null() {
+            for i in 0..count as usize {
+                drop((*list.add(i)).take());
+            }
+            CoTaskMemFree(Some(list as *const _));
+        }
+        found
+    }
 }
 
 impl Decoder {

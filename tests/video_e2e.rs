@@ -133,6 +133,8 @@ fn video_plays_from_a_file_and_from_mediasource() {
 
     assert_eq!(tab.eval("document.createElement('video').canPlayType('video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"')"), json!("probably"));
     assert_eq!(tab.eval("MediaSource.isTypeSupported('video/webm; codecs=\"vp9\"')"), json!(false));
+    // The first src on a created element loads (players set it once on a fresh element).
+    assert_eq!(tab.eval("(() => { const a = document.createElement('video'); a.src = URL.createObjectURL(new MediaSource()); const b = document.createElement('audio'); b.setAttribute('src', '/v.mp4'); return [a.networkState, b.networkState].join(); })()"), json!("2,2"));
 
     // A progressive file with autoplay: plays to the end by itself.
     tab.open(&format!("{base}/file"));
