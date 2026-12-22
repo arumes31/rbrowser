@@ -41,6 +41,8 @@ fn probe() {
             }
         });
     }
+    let net = std::env::var("PROBE_NET").ok();
+    let started = Instant::now();
     let mut wait = |id: u64, last: &mut Option<cdp::Frame>, frames: &mut usize, until: Instant| -> Value {
         while Instant::now() < until {
             match rx.recv_timeout(Duration::from_millis(50)) {
@@ -51,6 +53,12 @@ fn probe() {
                     *last = Some(f);
                 }
                 Ok(Incoming::Msg(v)) if id != 0 && v["id"].as_u64() == Some(id) => return v,
+                // PROBE_NET=<substring>: network events of matching URLs.
+                Ok(Incoming::Msg(v)) if net.as_ref().is_some_and(|n| v["method"].as_str().is_some_and(|m| m.starts_with("Network.")) && v.to_string().contains(n.as_str())) => {
+                    let p = &v["params"];
+                    println!("net {:?} {} {} {}", started.elapsed(), v["method"], p["request"]["url"].as_str().or(p["response"]["url"].as_str()).unwrap_or("").chars().take(110).collect::<String>(), p["response"]["status"].as_i64().map(|s| s.to_string()).or(p["errorText"].as_str().map(String::from)).unwrap_or_default());
+                    if let Some(body) = p["request"]["postData"].as_str() { println!("    postData {}", body.chars().take(3000).collect::<String>()); }
+                }
                 Ok(Incoming::Closed(e)) => panic!("closed: {e}"),
                 _ => {}
             }
@@ -64,6 +72,9 @@ fn probe() {
     let session = wait(id, &mut last, &mut frames, soon())["result"]["sessionId"].as_str().unwrap().to_string();
     let s = Some(session.as_str());
     cdp.send("Page.enable", json!({}), s);
+    if net.is_some() {
+        cdp.send("Network.enable", json!({}), s);
+    }
     cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
     if std::env::var("PROBE_NOCAST").is_err() {
         cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 80, "rbrowserComposite": true }), s);
