@@ -18,12 +18,36 @@ fn probe() {
     let (cdp, rx) = cdp::connect(engine.port, &engine.token, std::sync::Arc::new(rbrowser::intercept::Interceptor::default()), || {}).expect("CDP connects");
     let mut last = None;
     let mut frames = 0;
+    // Composited like the window: a 60 Hz thread takes the video layer's pictures, as the window does.
+    let layer = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let shown = std::sync::Arc::new(std::sync::Mutex::new((0u32, 0i64, Duration::ZERO, None::<Instant>)));
+    let per_second = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, i64)>::new()));
+    let begun = Instant::now();
+    {
+        let (layer, shown, per_second) = (layer.clone(), shown.clone(), per_second.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_micros(16_667));
+            let Some(p) = rbrowser::media_backend::layer_picture(layer.load(std::sync::atomic::Ordering::Relaxed)) else { continue };
+            let mut s = shown.lock().unwrap();
+            if p.pts_us != s.1 {
+                let now = Instant::now();
+                if let Some(t) = s.3 { s.2 = s.2.max(now - t); }
+                *s = (s.0 + 1, p.pts_us, s.2, Some(now));
+                let sec = begun.elapsed().as_secs() as usize;
+                let mut v = per_second.lock().unwrap();
+                let len = v.len().max(sec + 1);
+                v.resize(len, (0, 0));
+                v[sec] = (v[sec].0 + 1, p.pts_us / 1000);
+            }
+        });
+    }
     let mut wait = |id: u64, last: &mut Option<cdp::Frame>, frames: &mut usize, until: Instant| -> Value {
         while Instant::now() < until {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Incoming::Frame(f)) => {
                     cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
                     *frames += 1;
+                    if let Some(l) = f.layers.first() { layer.store(l.key, std::sync::atomic::Ordering::Relaxed); }
                     *last = Some(f);
                 }
                 Ok(Incoming::Msg(v)) if id != 0 && v["id"].as_u64() == Some(id) => return v,
@@ -42,7 +66,7 @@ fn probe() {
     cdp.send("Page.enable", json!({}), s);
     cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
     if std::env::var("PROBE_NOCAST").is_err() {
-        cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 80 }), s);
+        cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 80, "rbrowserComposite": true }), s);
     }
     if std::env::var("PROBE_INTERCEPT").is_ok() {
         cdp.send("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }), s);
@@ -53,6 +77,9 @@ fn probe() {
     cdp.send("Page.navigate", json!({ "url": url }), s);
     wait(0, &mut last, &mut frames, Instant::now() + Duration::from_secs(secs));
     println!("screencast frames: {frames}");
+    let (n, _, gap, _) = *shown.lock().unwrap();
+    println!("video layer pictures: {n} ({:.1}/s), longest gap {gap:?}", n as f64 / secs as f64);
+    println!("per second (count, last pts ms): {:?}", per_second.lock().unwrap());
     println!("sound tracks playing: {:?}", rbrowser_media::audio::output().map(|m| m.playing()));
     let id = cdp.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }), s);
     println!("expr: {}", wait(id, &mut last, &mut frames, soon())["result"]["result"]["value"]);

@@ -121,3 +121,17 @@ fn mediasource_runs_start_at_the_part_with_the_key_frame() {
     let (_, _, end) = sb.media_from(2.6, 30.0).unwrap();
     assert!((end - 4.0).abs() < 0.05, "the last group of pictures runs to the end: {end}");
 }
+
+/// Decode speed of a real-size clip: `DECODE_BENCH=<mp4> cargo test --release --test decode decode_speed -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn decode_speed() {
+    let bytes = std::fs::read(std::env::var("DECODE_BENCH").unwrap()).unwrap();
+    let mut d = rbrowser_media::Decoder::open(&bytes, "video/mp4").unwrap();
+    let start = std::time::Instant::now();
+    let mut n = 0;
+    while let Ok(Some(_)) = d.next_video() {
+        n += 1;
+    }
+    eprintln!("{n} pictures in {:?}: {:.0}/s", start.elapsed(), n as f64 / start.elapsed().as_secs_f64());
+}

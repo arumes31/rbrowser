@@ -3791,6 +3791,7 @@ dependencies = [
  "obscura-dom",
  "obscura-js",
  "obscura-net",
+ "obscura-render",
  "png",
  "serde",
  "serde_json",
