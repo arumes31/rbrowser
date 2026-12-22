@@ -1423,7 +1423,7 @@ async fn cdp_processor(
                         None => std::future::pending().await,
                     }
                 } => None,
-                pump_result = pump_live_page_event_loop(&mut ctx, &mut idle_pages), if runtime_pump_armed => {
+                pump_result = async { let t = std::time::Instant::now(); let r = pump_live_page_event_loop(&mut ctx, &mut idle_pages).await; slow("pump", t); r }, if runtime_pump_armed => {
                     match pump_result {
                         Ok(reached_idle) => {
                             runtime_pump_error_streak = 0;
@@ -1436,8 +1436,12 @@ async fn cdp_processor(
                             tracing::warn!("autonomous page task failed: {error}");
                         }
                     }
+                    let t = std::time::Instant::now();
                     service_live_page_render_resources(&mut ctx);
+                    slow("render resources", t);
+                    let t = std::time::Instant::now();
                     sync_live_page_background_events(&mut ctx);
+                    slow("background events", t);
                     dispatch::drain_runtime_events(&mut ctx);
                     dispatch::drain_binding_calls(&mut ctx);
                     dispatch::drain_frame_events(&mut ctx);
@@ -1504,10 +1508,12 @@ async fn cdp_processor(
                     None
                 },
                 _ = screencast_tick.tick(), if screencast_active => {
+                    let t = std::time::Instant::now();
                     pump_and_forward_screencast_frames(
                         &mut ctx,
                         connection_reply_tx.as_ref(),
                     ).await;
+                    slow("screencast", t);
                     idle_pages.clear();
                     runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
                     None
@@ -5796,5 +5802,13 @@ mod navigate_commit_reply_tests {
                 );
             })
             .await;
+    }
+}
+
+/// rbrowser: with RB_CAST_DEBUG set, report page-thread steps that block for long.
+fn slow(what: &str, started: std::time::Instant) {
+    let took = started.elapsed();
+    if took > std::time::Duration::from_millis(150) && std::env::var_os("RB_CAST_DEBUG").is_some() {
+        eprintln!("slow {what}: {took:?}");
     }
 }

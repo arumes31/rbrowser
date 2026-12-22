@@ -8131,8 +8131,11 @@ function _mediaPresent(el, s, t) {
     r = frame(s.id, t, s.buf);
   }
   if (r === 1) {
-    const damage = _mediaOp('op_canvas_paint_damage');
-    if (damage) damage(el._nid, _realmFrameId);
+    // Only the picture changed: the screencast can re-raster just this box.
+    const surface = _mediaOp('op_surface_damage'), damage = _mediaOp('op_canvas_paint_damage');
+    const box = surface && el.getBoundingClientRect();
+    if (box) surface(el._nid, _realmFrameId, box.x, box.y, box.width, box.height);
+    else if (damage) damage(el._nid, _realmFrameId);
   }
   return r;
 }

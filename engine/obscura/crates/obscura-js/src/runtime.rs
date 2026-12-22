@@ -4100,6 +4100,13 @@ impl ObscuraJsRuntime {
         self.state.borrow().activity_generation
     }
 
+    /// rbrowser: surface-only damage since the last call: (count of surface bumps, union rect).
+    /// Taking it resets the rect.
+    pub fn take_surface_damage(&self) -> (u64, Option<[f32; 4]>) {
+        let mut st = self.state.borrow_mut();
+        (st.surface_damage_count, st.surface_damage_rect.take())
+    }
+
     fn has_pending_network_requests(&self) -> bool {
         let state = self.state.borrow();
         state

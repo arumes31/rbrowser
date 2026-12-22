@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Same defaults as `obscura serve` (crates/obscura-cli/src/main.rs).
-const V8_FLAGS: &str = "--max-old-space-size=4096 --max-semi-space-size=4 --optimize-for-size --baseline-batch-compilation-threshold=131072";
+const V8_FLAGS: &str = "--max-old-space-size=4096 --max-semi-space-size=32";
 /// V8 takes its stack guard from the native thread; the CLI reserves 512 MiB too.
 const ENGINE_STACK_BYTES: usize = 512 * 1024 * 1024;
 

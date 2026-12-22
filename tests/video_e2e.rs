@@ -46,6 +46,11 @@ ms.addEventListener('sourceopen', async () => {
             let (kind, body): (&str, Vec<u8>) = match path.as_str() {
                 "/file" => ("text/html", page("src=/v.mp4 autoplay muted").into_bytes()),
                 "/mse" => ("text/html", (page("muted") + "<script>" + mse + "</script>").into_bytes()),
+                // YouTube's player structure: the video sits in a zero-height stacking context.
+                "/nested" => ("text/html", format!("<!doctype html><title>video</title><body style='margin:0'>\
+<div style='position:relative;z-index:0;background:#000;width:320px;height:240px;overflow:hidden'>\
+<div style='position:relative;z-index:10'><video id=v src=/v.mp4 autoplay muted style='position:absolute;left:0;top:0;width:320px;height:240px'></video></div>\
+<div style='position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none'></div></div><script>{EVENTS}</script>").into_bytes()),
                 "/v.mp4" => ("video/mp4", fixture("red-blue-2s.mp4")),
                 p if p.starts_with("/dash/") => ("video/mp4", fixture(&p[1..])),
                 _ => ("text/plain", b"not found".to_vec()),
@@ -145,6 +150,11 @@ fn video_plays_from_a_file_and_from_mediasource() {
         assert!(Instant::now() < deadline, "red after seeking back: {:?}", tab.centers.last());
         tab.eval("1");
     }
+
+    // Inside a zero-height positioned container, as on YouTube.
+    tab.open(&format!("{base}/nested"));
+    tab.wait("the nested video to end", "v.ended");
+    assert!(tab.saw_red_then_blue(), "a video in a zero-height stacking context is painted: {:?}", tab.centers);
 
     // MediaSource: appended fragments play, endOfStream ends playback.
     tab.open(&format!("{base}/mse"));

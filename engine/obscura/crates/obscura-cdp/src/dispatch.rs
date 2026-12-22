@@ -39,6 +39,14 @@ pub(crate) struct ScreencastState {
     /// acknowledgement backpressure. Once capacity returns, the newest page
     /// state is captured instead of losing the change.
     pub autonomous_frame_pending: bool,
+    /// rbrowser: raster shares the page's thread, so an autonomous frame waits as long as
+    /// the previous one took; painting never takes more than half of it (video, spinners).
+    pub not_before: Option<std::time::Instant>,
+    /// rbrowser: the last frame sent and what it showed, for surface-only partial frames.
+    pub last_frame: Option<std::sync::Arc<image::RgbaImage>>,
+    pub last_frame_view: ((f32, f32), (f32, f32)),
+    pub last_generation: u64,
+    pub last_surface_count: u64,
 }
 
 #[derive(Clone, Debug)]

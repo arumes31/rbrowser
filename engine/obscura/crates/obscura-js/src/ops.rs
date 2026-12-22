@@ -621,6 +621,11 @@ pub struct ObscuraState {
     /// The browser settle policy samples this to distinguish useful deferred
     /// rendering work from unrelated long-lived timers.
     pub activity_generation: u64,
+    /// rbrowser: activity bumps that only changed a surface's pixels (video pictures), and
+    /// the union of their viewport rects (x0, y0, x1, y1). The screencast re-rasters just
+    /// that rect when nothing else changed.
+    pub surface_damage_count: u64,
+    pub surface_damage_rect: Option<[f32; 4]>,
     /// Monotonic identity of the currently installed document. Async resource
     /// completions use this to discard bytes and lifecycle results belonging
     /// to a navigation that has already been replaced.
@@ -924,6 +929,8 @@ impl ObscuraState {
             next_port_transfer_id: 0,
             page_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             activity_generation: 0,
+            surface_damage_count: 0,
+            surface_damage_rect: None,
             document_generation: 0,
             base_url_cache: RefCell::new(None),
             #[cfg(feature = "render")]
@@ -1253,6 +1260,35 @@ async fn read_body_capped(
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+/// rbrowser: script fetches run on their own threads. The page thread also runs V8, layout
+/// and paint; while a long task runs it polls no sockets, and a 0.3 s request took 5 s.
+fn net_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("obscura-net")
+            .enable_all()
+            .build()
+            .expect("network runtime")
+    })
+}
+
+/// Runs `future` on the network runtime; dropping the returned future (a cancelled fetch)
+/// aborts it there.
+async fn on_net_runtime<T: Send + 'static>(
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, deno_error::JsErrorBox> {
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut handle = AbortOnDrop(net_runtime().spawn(future));
+    (&mut handle.0).await.map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))
 }
 
 struct PageInFlightGuard(Arc<std::sync::atomic::AtomicU32>);
@@ -5330,7 +5366,8 @@ async fn fetch_url_inner(
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 PageInFlightGuard(counter.clone())
             });
-            req.send().await.map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
+            on_net_runtime(req.send()).await?
+                .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
         };
 
         if credentials_allowed {
@@ -5502,7 +5539,7 @@ async fn fetch_url_inner(
     let body = Box::pin(async move {
         let _page_in_flight = _page_in_flight;
         let mut network_guard = network_guard;
-        let resp_bytes = read_body_capped(response, fetch_max_body_bytes()).await?;
+        let resp_bytes = on_net_runtime(read_body_capped(response, fetch_max_body_bytes())).await??;
         if let Some(ref cbs) = callbacks {
             if cbs.has_response_callbacks().await {
                 let resp = fetch_response(
@@ -9415,6 +9452,33 @@ fn op_canvas_paint_damage(state: &OpState, nid: u32, frame_id: u32) -> bool {
     canvas_paint_damage(&mut state, node)
 }
 
+/// rbrowser: like `op_canvas_paint_damage` for a surface whose box is at `x, y, w, h` in
+/// its frame's viewport and whose layout did not change (a new video picture).
+#[cfg(feature = "render")]
+#[op2(fast)]
+fn op_surface_damage(state: &OpState, nid: u32, frame_id: u32, x: f64, y: f64, w: f64, h: f64) -> bool {
+    let shared = frame_state(state, frame_id);
+    let damaged = canvas_paint_damage(&mut shared.borrow_mut(), NodeId::new(nid));
+    if !damaged {
+        return false;
+    }
+    let page = state.borrow::<SharedState>().clone();
+    if Rc::ptr_eq(&page, &shared) {
+        let mut st = page.borrow_mut();
+        st.surface_damage_count = st.surface_damage_count.wrapping_add(1);
+        let r = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
+        st.surface_damage_rect = Some(match st.surface_damage_rect {
+            Some(o) => [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])],
+            None => r,
+        });
+    } else {
+        // A frame's surface: the page repaints fully (frame offsets are not known here).
+        let mut st = page.borrow_mut();
+        st.activity_generation = st.activity_generation.wrapping_add(1);
+    }
+    true
+}
+
 #[cfg(feature = "render")]
 pub(crate) fn canvas_paint_damage(state: &mut ObscuraState, node: NodeId) -> bool {
     if !state.canvas_surfaces.contains_key(&node) {
@@ -9631,6 +9695,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_selected_font_faces());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
+        ops.push(op_surface_damage());
         ops.extend(crate::media::declarations());
         ops.push(op_image_metadata());
         ops.push(op_load_image_metadata());

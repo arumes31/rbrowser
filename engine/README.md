@@ -6,4 +6,20 @@ rBrowser embeds it as its page engine.
 
 Changes against upstream are kept small so upstream fixes can be merged:
 
-- (none yet)
+Every change is marked with an `rbrowser:` comment.
+
+- **Media playback** (`obscura-js/src/media.rs`, `js/bootstrap.js`): a real `HTMLMediaElement`
+  (load algorithm, events, clock, seeking, `<source>` selection), `MediaSource`/`SourceBuffer`,
+  `TimeRanges`, `MediaError` and blob: URLs for a MediaSource. Decoding is the embedder's: it
+  installs a `MediaBackend` (rBrowser: Media Foundation). Pictures reuse the canvas surface path;
+  `<video>` surfaces paint like a canvas bitmap with `object-fit: contain`.
+- **Fetch destination `Media`** (`ops.rs`): media bytes go to the decoder, never to script, so a
+  no-cors cross-origin `<video src>` can be read.
+- **Parser-created media** (`obscura-browser/src/page.rs`): `<video>`/`<audio>` in the HTML start
+  loading before DOMContentLoaded.
+- **Script fetches on a network runtime** (`ops.rs`): `send()` and the body read run on two
+  threads of their own; on the page thread they stalled while V8 or paint ran (5 s instead of 0.3 s).
+- **Screencast** (`obscura-cdp`): autonomous frames take at most half of the page thread (the next
+  frame waits as long as the last one took), and when only video pictures changed, just their
+  rect is rasterized into the previous frame (`op_surface_damage`).
+

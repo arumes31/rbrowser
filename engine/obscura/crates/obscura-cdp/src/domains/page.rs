@@ -618,6 +618,11 @@ fn parse_screencast_state(params: &Value, session_id: i64) -> Result<ScreencastS
         frames_in_flight: 0,
         observed_activity_generation: 0,
         autonomous_frame_pending: false,
+        not_before: None,
+        last_frame: None,
+        last_frame_view: ((0.0, 0.0), (0.0, 0.0)),
+        last_generation: 0,
+        last_surface_count: 0,
     })
 }
 
@@ -722,6 +727,9 @@ pub(crate) fn queue_screencast_frame(
         if state.frames_in_flight >= MAX_SCREENCAST_FRAMES_IN_FLIGHT {
             return Ok(false);
         }
+        if !force && state.not_before.is_some_and(|t| std::time::Instant::now() < t) {
+            return Ok(false);
+        }
         if !force {
             state.command_frame_counter = state.command_frame_counter.saturating_add(1);
             if state.command_frame_counter % u64::from(state.every_nth_frame) != 0 {
@@ -731,7 +739,8 @@ pub(crate) fn queue_screencast_frame(
         state.clone()
     };
     let attached_session = Some(cdp_session_id.to_string());
-    let (viewport, scroll, raster, activity_generation) = {
+    let started = std::time::Instant::now();
+    let (viewport, scroll, raster, activity_generation, surface_count) = {
         // An automatic capture must not activate a deferred document's realm.
         let page = ctx
             .get_session_page(&attached_session)
@@ -740,7 +749,39 @@ pub(crate) fn queue_screencast_frame(
         let viewport = page.viewport;
         let scroll = page.screenshot_scroll_offset_with_animation_sample(animation_sample);
         let (region, output) = screencast_capture_region(viewport, scroll, &state);
-        let raster = if page.js.is_none() {
+        let (generation, (surface_count, surface_rect)) = page
+            .js
+            .as_ref()
+            .map(|js| (js.activity_generation(), js.take_surface_damage()))
+            .unwrap_or_default();
+        // rbrowser: when only surfaces (video pictures) changed since the last frame, re-raster
+        // just their rect into it instead of the whole page.
+        let partial = state.last_frame.as_ref()
+            .filter(|_| !force && page.js.is_some() && state.last_frame_view == (viewport, scroll))
+            .filter(|last| last.dimensions() == output && output == (viewport.0.round() as u32, viewport.1.round() as u32))
+            .filter(|_| generation != state.last_generation
+                && generation.wrapping_sub(state.last_generation) == surface_count.wrapping_sub(state.last_surface_count))
+            .filter(|_| !page.prepared_has_active_css_animations())
+            .and_then(|last| {
+                let r = surface_rect?;
+                let x0 = r[0].max(0.0).floor() as u32;
+                let y0 = r[1].max(0.0).floor() as u32;
+                let x1 = (r[2].min(viewport.0).ceil().max(0.0) as u32).min(output.0);
+                let y1 = (r[3].min(viewport.1).ceil().max(0.0) as u32).min(output.1);
+                let mut frame = (**last).clone();
+                if x1 > x0 && y1 > y0 {
+                    let (w, h) = (x1 - x0, y1 - y0);
+                    let part = page.screenshot_region_raster_with_animation_sample(
+                        obscura_browser::CaptureRegion::new(scroll.0 + x0 as f32, scroll.1 + y0 as f32, w as f32, h as f32, 1.0),
+                        animation_sample,
+                    ).ok().filter(|p| p.dimensions() == (w, h))?;
+                    image::imageops::replace(&mut frame, &part, i64::from(x0), i64::from(y0));
+                }
+                Some(frame)
+            });
+        let raster = if let Some(frame) = partial {
+            frame
+        } else if page.js.is_none() {
             // Recovered HTML can be painted without activating its scripts.
             // Keep the viewport allocation bound before the DOM-only fallback.
             obscura_browser::validate_capture_region(obscura_browser::CaptureRegion::new(
@@ -757,14 +798,13 @@ pub(crate) fn queue_screencast_frame(
         } else {
             resize_screencast_frame(&raster, output)?
         };
-        let activity_generation = page
-            .js
-            .as_ref()
-            .map(|js| js.activity_generation())
-            .unwrap_or(0);
-        (viewport, scroll, raster, activity_generation)
+        (viewport, scroll, raster, generation, surface_count)
     };
+    let rastered = started.elapsed();
     let encoded = encode_screencast_frame(&raster, &state)?;
+    if std::env::var_os("RB_CAST_DEBUG").is_some() {
+        eprintln!("cast frame: raster {:?} encode {:?}", rastered, started.elapsed() - rastered);
+    }
     use base64::Engine as _;
     let data = base64::engine::general_purpose::STANDARD.encode(encoded);
     let Some(live) = ctx.screencasts.get_mut(cdp_session_id) else {
@@ -774,6 +814,11 @@ pub(crate) fn queue_screencast_frame(
         return Ok(false);
     }
     live.frames_in_flight = live.frames_in_flight.saturating_add(1);
+    live.not_before = Some(std::time::Instant::now() + started.elapsed());
+    live.last_frame = Some(std::sync::Arc::new(raster.clone()));
+    live.last_frame_view = (viewport, scroll);
+    live.last_generation = activity_generation;
+    live.last_surface_count = surface_count;
     live.observed_activity_generation = activity_generation;
     live.autonomous_frame_pending = false;
     ctx.pending_events.push(CdpEvent {
