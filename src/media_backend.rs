@@ -52,6 +52,11 @@ pub fn layer_picture(key: u64) -> Option<Arc<Picture>> {
     video.0.current_picture()
 }
 
+/// Players still alive (for leak checks: closed tabs must release theirs).
+pub fn live_players() -> usize {
+    LAYERS.lock().ok().and_then(|l| l.as_ref().map(|l| l.values().filter(|v| v.strong_count() > 0).count())).unwrap_or(0)
+}
+
 fn us(seconds: f64) -> i64 {
     (seconds * 1e6) as i64
 }
