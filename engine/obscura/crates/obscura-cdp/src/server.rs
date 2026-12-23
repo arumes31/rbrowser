@@ -621,10 +621,17 @@ pub async fn start_with_serve_options_and_platform(
     // Cookie and localStorage deltas are merged here, but new connections clone the
     // immutable startup snapshot and can never inherit another live client's
     // session state.
-    let mut persistence = shared_ctx.connection_copy("persistence".to_string());
+    // rbrowser: OBSCURA_CDP_SHARED_PROFILE=1 makes every connection use this context itself, so an
+    // embedder that gives each tab its own connection (and thread) keeps one live profile:
+    // cookies, localStorage and IndexedDB written in one tab are seen by the others at once.
+    let shared_profile = std::env::var_os("OBSCURA_CDP_SHARED_PROFILE").is_some_and(|v| v == "1");
+    let mut persistence = shared_ctx.connection_copy(if shared_profile { "default" } else { "persistence" }.to_string());
     persistence.storage_dir = shared_ctx.storage_dir.clone();
     let persistence_ctx = Arc::new(persistence);
     let persistence_lock = Arc::new(std::sync::Mutex::new(()));
+    if shared_profile {
+        let _ = SHARED_PROFILE.set((persistence_ctx.clone(), persistence_lock.clone()));
+    }
 
     // One graceful-shutdown watcher for the whole server. It flips the accept
     // flag (stopping the accept thread) and wakes every connection processor via
@@ -722,6 +729,7 @@ pub async fn start_with_serve_options_and_platform(
             persistence_lock.clone(),
             shutdown_notify.clone(),
             live_connections.clone(),
+            shared_profile,
         );
     }
 
@@ -886,6 +894,19 @@ fn claim_connection_memory_trim(last_trim: &AtomicU64, now: u64, idle: bool) -> 
     }).is_ok()
 }
 
+/// rbrowser: the live profile of a shared-profile server (OBSCURA_CDP_SHARED_PROFILE=1).
+static SHARED_PROFILE: std::sync::OnceLock<(Arc<obscura_browser::BrowserContext>, Arc<std::sync::Mutex<()>>)> =
+    std::sync::OnceLock::new();
+
+/// rbrowser: writes a shared-profile server's cookies and localStorage to its storage directory
+/// now. An embedder calls it before the process exits, which does not wait for connections to close.
+pub fn save_shared_profile() {
+    if let Some((context, lock)) = SHARED_PROFILE.get() {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        context.save_storage();
+    }
+}
+
 /// Run each connection's `cdp_processor` (with its own `CdpContext` and pages)
 /// on a dedicated `current_thread` Tokio runtime and `LocalSet`. A second thread
 /// handles WebSocket I/O independently. Confining a connection's pages
@@ -899,6 +920,7 @@ fn run_connection(
     persistence_lock: Arc<std::sync::Mutex<()>>,
     shutdown_notify: Arc<Notify>,
     live_connections: Arc<AtomicUsize>,
+    shared_profile: bool,
 ) {
     // Releases the slot reserved by the accept loop when the thread unwinds,
     // however it exits — clean close, error return, or panic. A plain
@@ -927,9 +949,11 @@ fn run_connection(
             // V8's shared read-only heap is worth keeping between them.
             obscura_js::runtime::retain_read_only_heap();
             let mut slot_guard = SlotGuard(Some(slot));
-            let default_context = Arc::new(
-                context_template.connection_copy("default".to_string()),
-            );
+            let default_context = if shared_profile {
+                persistence_context.clone()
+            } else {
+                Arc::new(context_template.connection_copy("default".to_string()))
+            };
             let initial_cookies = default_context.cookie_jar.get_all_cookies();
             let initial_local_storage = default_context.local_storage.isolated_snapshot();
             let persisted_context = default_context.clone();
@@ -1023,7 +1047,11 @@ fn run_connection(
             // Apply only this connection's cookie changes to the persistence
             // template. Unchanged cookies cannot overwrite another connection's
             // updates, while explicit deletes and replacements still persist.
-            if persistence_context.storage_dir.is_some() {
+            if shared_profile && persistence_context.storage_dir.is_some() {
+                // The live profile already holds every change; write it out.
+                let _guard = persistence_lock.lock().unwrap_or_else(|e| e.into_inner());
+                persistence_context.save_storage();
+            } else if persistence_context.storage_dir.is_some() {
                 let _guard = persistence_lock.lock().unwrap_or_else(|e| e.into_inner());
                 merge_cookie_delta(
                     &persistence_context.cookie_jar,
@@ -3662,7 +3690,7 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server, false);
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
@@ -3720,7 +3748,7 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(Notify::new()), live_server, false);
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();
@@ -3785,7 +3813,7 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 live_server.fetch_add(1, Ordering::AcqRel);
                 super::run_connection(stream.into_std().unwrap(), context.clone(), context.clone(),
-                    Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server.clone());
+                    Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server.clone(), false);
             }
         });
         for _ in 0..8 {
@@ -3861,7 +3889,7 @@ mod tests {
             stream.set_nodelay(true).unwrap();
             let context = crate::dispatch::CdpContext::new().default_context;
             super::run_connection(stream.into_std().unwrap(), context.clone(), context,
-                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server);
+                Arc::new(std::sync::Mutex::new(())), Arc::new(tokio::sync::Notify::new()), live_server, false);
         });
         let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/devtools/browser")).await.unwrap();
         accept.await.unwrap();

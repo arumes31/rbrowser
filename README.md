@@ -9,9 +9,9 @@ no separate `obscura.exe`.
 
 ```
 ┌──────────── rbrowser.exe ─────────────────────────────────────┐
-│ egui UI thread      ── CDP over loopback WebSocket ──▶  Obscura engine thread │
-│ tabs, toolbar,      ◀── JPEG screencast frames ──────   (obscura-cdp, V8)    │
-│ input forwarding                                                           │
+│ egui UI thread      ── one CDP connection per tab ──▶  an Obscura engine     │
+│ tabs, toolbar,      ◀── screencast frames ───────────   thread per tab       │
+│ input forwarding        (loopback WebSocket)            (obscura-cdp, V8)    │
 └───────────────────────────────────────────────────────────────┘
 ```
 
@@ -138,13 +138,14 @@ Cloudflare Turnstile's), `document.all` was missing, and faces of unused font fa
   font rasterisation differ from Chromium, and heavy sites may render incompletely.
 - Printable keys reach the page as text input (`Input.insertText`), so pages that listen for
   `keydown` on letters (games, some editors) won't see them.
-- All tabs share one engine thread. A page task that runs long holds up every tab and the
-  window's page commands: an endless loop in a page timer is stopped after about 5 s, and every
-  other tab waits that long. Background tabs are not throttled (timers and animation frames run
-  at full rate). Single runs on a busy machine, with tabs that are one third plain pages, one third
-  test pages with timers and a playing video, one third real sites: with 25 tabs a command to an
-  idle tab took up to 3.6 s (median 37 ms); with 50 tabs the median was 160 ms and memory about
-  150 MB per tab. Closing tabs releases their players, sound and threads; about 280 MB stayed
+- Each tab runs on its own engine thread (its own CDP connection; all share one live profile),
+  so a page that computes for long holds up only its own tab: with one tab running an endless
+  loop, or a timer that computes 90% of the time, another tab answers in 4-9 ms. Background tabs
+  are not throttled (timers and animation frames run at full rate). With 25 tabs (one third plain
+  pages, one third test pages with timers and a playing video, one third local pages) a command
+  to an idle tab took at most 9 ms, against up to 3.6 s when all tabs shared one thread; earlier
+  runs with real sites in a third of the tabs used about 150 MB per tab. Pages that open pages
+  (`window.open`) are not supported: it returns `null`. Closing tabs releases their players, sound and threads; about 280 MB stayed
   committed 20 s after closing 50 tabs. The program runs on the Windows segment heap
   (`rbrowser.manifest`): with the default heap, freed video buffers stayed committed in its
   segments, and after closing 4 MediaSource video tabs memory came back to the start level only now

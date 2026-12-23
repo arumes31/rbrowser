@@ -94,7 +94,6 @@ pub struct CdpContext {
     next_screencast_session_id: i64,
     pub default_context: Arc<BrowserContext>,
     pub browser_contexts: HashMap<String, Arc<BrowserContext>>,
-    page_counter: u32,
     browser_context_counter: u32,
     target_session_counter: u64,
     pub preload_scripts: Vec<(String, String)>, // (identifier, source)
@@ -218,7 +217,6 @@ impl CdpContext {
             next_screencast_session_id: 0,
             default_context,
             browser_contexts: HashMap::new(),
-            page_counter: 0,
             browser_context_counter: 0,
             target_session_counter: 0,
             preload_scripts: Vec::new(),
@@ -292,8 +290,10 @@ impl CdpContext {
                 .ok_or_else(|| format!("Browser context not found: {}", id))?,
             None => self.default_context.clone(),
         };
-        self.page_counter += 1;
-        let page_id = format!("page-{}", self.page_counter);
+        // rbrowser: target ids are unique in the process, as in Chrome: an embedder that gives
+        // each tab its own connection (and thread) routes by them.
+        static PAGE_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let page_id = format!("page-{}", PAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
         let mut page = Page::new(page_id.clone(), context);
         page.navigate_blank();
         self.pages.push(page);

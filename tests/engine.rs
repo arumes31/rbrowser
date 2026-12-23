@@ -66,4 +66,21 @@ fn engine_renders_and_takes_input() {
     let id = cdp.send("Runtime.evaluate", json!({ "expression": "scrollY", "returnByValue": true }), s);
     let scrolled = response(&rx, id)["result"]["result"]["value"].as_f64().unwrap_or(0.0);
     assert!(scrolled > 0.0, "wheel should scroll the page, scrollY = {scrolled}");
+
+    // Each tab is its own connection and engine thread: a busy page does not hold up another tab.
+    let id = cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
+    let second = response(&rx, id)["result"]["targetId"].as_str().unwrap().to_string();
+    let id = cdp.send("Target.attachToTarget", json!({ "targetId": second, "flatten": true }), None);
+    let second_session = response(&rx, id)["result"]["sessionId"].as_str().unwrap().to_string();
+    let busy = cdp.send("Runtime.evaluate", json!({ "expression": "{ const t = Date.now(); while (Date.now() - t < 1500); 1 }" }), s);
+    std::thread::sleep(Duration::from_millis(100));
+    let asked = Instant::now();
+    let id = cdp.send("Runtime.evaluate", json!({ "expression": "2", "returnByValue": true }), Some(&second_session));
+    assert_eq!(response(&rx, id)["result"]["result"]["value"], 2.0);
+    assert!(asked.elapsed() < Duration::from_millis(700), "the second tab waited {:?} for the busy one", asked.elapsed());
+    response(&rx, busy);
+    cdp.send("Target.closeTarget", json!({ "targetId": second }), None);
+    wait_for(&rx, "second tab destroyed", |m| matches!(m, Incoming::Msg(v) if v["method"] == "Target.targetDestroyed" && v["params"]["targetId"] == second.as_str()));
+    let id = cdp.send("Runtime.evaluate", json!({ "expression": "3", "returnByValue": true }), s);
+    assert_eq!(response(&rx, id)["result"]["result"]["value"], 3.0, "the first tab outlives the second");
 }

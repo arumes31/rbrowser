@@ -12,6 +12,8 @@
 //!   SOAK_REMOVE=0 makes the local page never call SourceBuffer.remove().
 //! - `soak_video_close`: SOAK_ROUNDS rounds of SOAK_K playing tabs opened and closed;
 //!   players, sound, threads and handles must come back.
+//! - `soak_busy_neighbour`: a tab whose page computes 90% of the time must not stall another tab,
+//!   and storage written in one tab is seen in the other.
 //!
 //! SOAK_MEDIA_DIR holds `v720.mp4` (fragmented H.264, video only) and `a.mp4` (fragmented
 //! AAC) of SOAK_MEDIA_SECONDS (default 60) each; without it the 2 s fixtures are used. Made with
@@ -359,7 +361,11 @@ struct Driver {
 
 impl Driver {
     fn start() -> Self {
-        let engine = rbrowser::engine::start(None).expect("engine starts");
+        Self::start_with(None)
+    }
+
+    fn start_with(storage: Option<std::path::PathBuf>) -> Self {
+        let engine = rbrowser::engine::start(storage).expect("engine starts");
         let (cdp, rx) = cdp::connect(engine.port, &engine.token, Default::default(), || {}).expect("CDP connects");
         Driver { cdp, rx, wanted: HashSet::new(), replies: HashMap::new(), destroyed: HashSet::new(), layers: HashMap::new(), frames: 0, exceptions: 0 }
     }
@@ -815,4 +821,60 @@ fn soak_video_close() {
     let col = |i: usize| (slope(&points.iter().map(|p| (p.0, [p.1, p.2, p.3][i])).collect::<Vec<_>>()) * 100.0).round() / 100.0;
     sample(json!({ "done": true, "handles_per_round": col(0), "commit_mb_per_round": col(1), "threads_per_round": col(2),
         "threads_over_base": c.threads as i64 - base_c.threads as i64, "handles_over_base": c.handles as i64 - base_c.handles as i64 }));
+}
+
+/// `soak_busy_neighbour`: tab A runs a page timer that computes 900 ms of every second; tab B's
+/// evaluation round trip shows whether A stalls it. Then a cookie, localStorage and IndexedDB entry
+/// written in A must be visible in B (tabs are separate connections sharing one profile).
+#[test]
+#[ignore]
+fn soak_busy_neighbour() {
+    let base = serve();
+    let storage = std::env::temp_dir().join(format!("rbrowser-soak-profile-{}", std::process::id()));
+    std::fs::create_dir_all(&storage).unwrap();
+    let mut d = Driver::start_with(Some(storage.clone()));
+    // As the app does; replayed on every tab's connection.
+    d.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
+    let a = d.open(&format!("{base}/plain"), false);
+    let b = d.open(&format!("{base}/plain"), false);
+    assert!(d.wait_true(&a, READY, Duration::from_secs(15)) && d.wait_true(&b, READY, Duration::from_secs(15)));
+    let lat = |d: &mut Driver| {
+        let mut v: Vec<f64> = Vec::new();
+        let mut lost = 0;
+        for _ in 0..40 {
+            match d.ping(&b, Duration::from_secs(30)) {
+                Some(ms) => v.push(ms),
+                None => lost += 1,
+            }
+            d.idle(Duration::from_millis(200));
+        }
+        json!({ "p50": percentile(&mut v, 0.5).round(), "p95": percentile(&mut v, 0.95).round(), "max": percentile(&mut v, 1.0).round(), "timeouts": lost })
+    };
+    let quiet = lat(&mut d);
+    d.eval(&a, "setInterval(() => { const t = Date.now(); while (Date.now() - t < 900); }, 1000), 1", Duration::from_secs(10));
+    let busy = lat(&mut d);
+    println!("{}", json!({ "neighbour_quiet_ms": quiet, "neighbour_busy_ms": busy }));
+
+    let write = "(async () => { document.cookie = 'shared=1; path=/'; localStorage.setItem('shared', '1');
+        const db = await new Promise(r => { const q = indexedDB.open('shared', 1); q.onupgradeneeded = () => q.result.createObjectStore('s'); q.onsuccess = () => r(q.result); });
+        await new Promise(r => { const t = db.transaction('s', 'readwrite'); t.objectStore('s').put('1', 'k'); t.oncomplete = r; }); return true; })()";
+    let id = d.send("Runtime.evaluate", json!({ "expression": write, "awaitPromise": true, "returnByValue": true }), Some(&a.session));
+    d.wanted.insert(id);
+    d.reply(id, Duration::from_secs(30)).expect("write in A");
+    let read = "(async () => { const db = await new Promise(r => { const q = indexedDB.open('shared', 1); q.onupgradeneeded = () => q.result.createObjectStore('s'); q.onsuccess = () => r(q.result); });
+        const idb = await new Promise(r => { const q = db.transaction('s').objectStore('s').get('k'); q.onsuccess = () => r(q.result); });
+        return [document.cookie.includes('shared=1'), localStorage.getItem('shared'), idb].join(); })()";
+    let id = d.send("Runtime.evaluate", json!({ "expression": read, "awaitPromise": true, "returnByValue": true }), Some(&b.session));
+    d.wanted.insert(id);
+    let seen = d.reply(id, Duration::from_secs(30)).expect("read in B")["result"]["result"]["value"].clone();
+    println!("{}", json!({ "seen_in_b": seen }));
+    assert_eq!(seen, json!("true,1,1"));
+    // What the app does on exit, with both tabs still open.
+    obscura_cdp::save_shared_profile();
+    let cookies = std::fs::read_to_string(storage.join("cookies.json")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&storage);
+    assert!(cookies.contains("shared"), "the open tabs' cookie is saved: {cookies}");
+
+    let p95 = busy["p95"].as_f64().unwrap_or(f64::MAX);
+    assert!(p95 < 300.0, "a busy tab stalls its neighbour: {busy}");
 }

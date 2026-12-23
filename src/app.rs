@@ -1357,6 +1357,11 @@ impl eframe::App for BrowserApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
+
+    fn on_exit(&mut self) {
+        // The engine saves the profile when a connection closes; open tabs' connections never do.
+        obscura_cdp::save_shared_profile();
+    }
 }
 
 impl BrowserApp {

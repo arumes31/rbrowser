@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 const V8_FLAGS: &str = "--max-old-space-size=4096 --max-semi-space-size=32";
 /// V8 takes its stack guard from the native thread; the CLI reserves 512 MiB too.
 const ENGINE_STACK_BYTES: usize = 512 * 1024 * 1024;
+/// One connection per tab, plus the browser's own.
+const MAX_CONNECTIONS: usize = 1024;
 
 /// Windows fonts that cover scripts Obscura's bundled fonts lack (CJK, emoji, symbols, Indic).
 const SYSTEM_FONTS: &[&str] = &[
@@ -42,6 +44,8 @@ pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
         std::env::set_var("OBSCURA_CDP_TOKEN", &token);
         // A desktop browser must reach localhost and the LAN; Obscura blocks them by default.
         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        // Each tab is its own connection (see cdp.rs); they share one live profile.
+        std::env::set_var("OBSCURA_CDP_SHARED_PROFILE", "1");
     }
     obscura_js::set_v8_flags(V8_FLAGS);
     #[cfg(windows)]
@@ -72,7 +76,7 @@ pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
                         false,
                         storage_dir,
                         true,
-                        obscura_cdp::DEFAULT_MAX_CONNECTIONS,
+                        MAX_CONNECTIONS,
                         obscura_net::StealthPlatform::default(),
                         Some(&ready_for_thread),
                     ))

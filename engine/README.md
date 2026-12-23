@@ -115,6 +115,13 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **Tabs on their own threads** (`dispatch.rs`, `server.rs`): the server already ran each CDP
+  connection on its own thread; rBrowser now opens one connection per tab. Target ids are unique
+  in the process (a static counter), so the embedder routes by them, and
+  `OBSCURA_CDP_SHARED_PROFILE=1` makes every connection use one live context (cookies,
+  localStorage, IndexedDB) instead of a copy merged back when the connection closes.
+  `save_shared_profile()` writes that profile at once; rBrowser calls it on exit, since a process
+  that ends does not close its open tabs' connections (before, only a closed connection saved).
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
   page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
   constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,

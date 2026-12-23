@@ -1,10 +1,12 @@
-//! Minimal CDP client: one I/O thread owns the WebSocket; the UI sends JSON and receives events.
+//! Minimal CDP client: one connection per tab, each with an I/O thread that owns its WebSocket;
+//! the UI sends JSON and receives the events of all of them.
 
 use base64::Engine as _;
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::net::TcpStream;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
@@ -44,141 +46,261 @@ pub enum Incoming {
     Closed(String),
 }
 
+type Targets = Arc<Mutex<HashMap<String, Sender<String>>>>;
+type Opener = Box<dyn Fn() -> anyhow::Result<Sender<String>> + Send + Sync>;
+
+/// A client of the engine. Each tab gets its own CDP connection, which the engine runs on its own
+/// thread, so a busy page stalls only its tab. Commands go to the connection that owns their
+/// session or target; replies and events of all connections arrive on one receiver.
 #[derive(Clone)]
 pub struct Cdp {
-    tx: Sender<String>,
     ids: Arc<AtomicU64>,
+    router: Arc<Router>,
+}
+
+struct Router {
+    /// The first connection: browser-wide commands, and everything when no tab connection opens.
+    browser: Sender<String>,
+    /// Target id -> outgoing queue of the connection that owns it, kept by the I/O threads.
+    targets: Targets,
+    /// Browser-wide commands that set per-connection state, replayed on every new connection.
+    sticky: Mutex<Vec<(String, Value)>>,
+    /// Opens the connection for a new tab; `None` for a client made by [`Cdp::from_sender`].
+    open: Option<Opener>,
 }
 
 impl Cdp {
     /// A client whose commands go to `tx` (for tests).
     pub fn from_sender(tx: Sender<String>) -> Self {
-        Self { tx, ids: Arc::new(AtomicU64::new(1)) }
+        let router = Router { browser: tx, targets: Default::default(), sticky: Default::default(), open: None };
+        Self { ids: Arc::new(AtomicU64::new(1)), router: Arc::new(router) }
     }
 
     /// Sends a command; `session` targets a page, `None` the browser. Returns the message id.
     pub fn send(&self, method: &str, params: Value, session: Option<&str>) -> u64 {
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let mut msg = json!({ "id": id, "method": method, "params": params });
-        if let Some(s) = session {
-            msg["sessionId"] = json!(s);
-        }
-        let text = msg.to_string();
+        let text = message(id, method, &params, session);
         if trace() && method != "Page.screencastFrameAck" {
             eprintln!("-> {text}");
         }
-        let _ = self.tx.send(text);
+        let r = &self.router;
+        let owner = |target: &str| r.targets.lock().ok().and_then(|t| t.get(target).cloned());
+        let tx = match session {
+            // Session ids start with their target's id ("page-3-session-1").
+            Some(s) => owner(s.split_once("-session").map_or(s, |(t, _)| t)),
+            None if method == "Target.createTarget" => r.open.as_ref().and_then(|open| match open() {
+                Ok(tx) => {
+                    for (method, params) in r.sticky.lock().map(|s| s.clone()).unwrap_or_default() {
+                        let _ = tx.send(message(self.ids.fetch_add(1, Ordering::Relaxed), &method, &params, None));
+                    }
+                    Some(tx)
+                }
+                Err(e) => {
+                    eprintln!("rbrowser: the new tab shares the browser connection: {e:#}");
+                    None
+                }
+            }),
+            None => match params["targetId"].as_str() {
+                Some(target) => owner(target),
+                None => {
+                    if method == "Target.setDiscoverTargets" && let Ok(mut sticky) = r.sticky.lock() {
+                        sticky.push((method.to_string(), params.clone()));
+                    }
+                    None
+                }
+            },
+        };
+        let _ = tx.as_ref().unwrap_or(&r.browser).send(text);
         id
     }
+}
+
+fn message(id: u64, method: &str, params: &Value, session: Option<&str>) -> String {
+    let mut msg = json!({ "id": id, "method": method, "params": params });
+    if let Some(s) = session {
+        msg["sessionId"] = json!(s);
+    }
+    msg.to_string()
 }
 
 pub fn connect(
     port: u16,
     token: &str,
     interceptor: Arc<crate::intercept::Interceptor>,
-    wake: impl Fn() + Send + 'static,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> anyhow::Result<(Cdp, Receiver<Incoming>)> {
-    let mut req = format!("ws://127.0.0.1:{port}/devtools/browser").into_client_request()?;
-    req.headers_mut().insert("Authorization", format!("Bearer {token}").parse()?);
-    let stream = TcpStream::connect(("127.0.0.1", port))?;
-    stream.set_nodelay(true)?;
-    let (mut ws, _) = tungstenite::client(req, stream).map_err(|e| anyhow::anyhow!("CDP handshake: {e}"))?;
-    ws.get_mut().set_nonblocking(true)?;
-
-    let (out_tx, out_rx) = mpsc::channel::<String>();
     let (in_tx, in_rx) = mpsc::channel::<Incoming>();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
     let ids = Arc::new(AtomicU64::new(1));
-    // shortcut: the engine keeps one hook per process, so the first connection's interceptor
-    // answers synchronous XHRs of every later one; fine with one window, per-connection if not.
+    let targets = Targets::default();
+    // One hook per process: the connections share the interceptor, which knows every target.
     let sync = interceptor.clone();
     obscura_js::ops::set_sync_intercept_hook(Box::new(move |request| sync.answer_sync(request)));
-    let cdp = Cdp { tx: out_tx, ids: ids.clone() };
-    let acker = cdp.clone();
+    let link = Link { port, token: token.to_string(), interceptor, events: in_tx, wake, targets: targets.clone(), ids: ids.clone() };
+    let browser = link.open(false)?;
+    let open: Opener = Box::new(move || link.open(true));
+    let router = Router { browser, targets, sticky: Default::default(), open: Some(open) };
+    Ok((Cdp { ids, router: Arc::new(router) }, in_rx))
+}
 
-    std::thread::Builder::new().name("cdp-io".into()).spawn(move || {
-        let close = |why: String| {
-            let _ = in_tx.send(Incoming::Closed(why));
-            wake();
-        };
-        loop {
-            let mut busy = false;
+/// What every connection's I/O thread shares.
+struct Link {
+    port: u16,
+    token: String,
+    interceptor: Arc<crate::intercept::Interceptor>,
+    events: Sender<Incoming>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    targets: Targets,
+    ids: Arc<AtomicU64>,
+}
+
+impl Link {
+    /// Opens a connection and its I/O thread. A tab connection closes once its last target is
+    /// gone; if it fails, its targets are reported destroyed. The browser connection failing is fatal.
+    fn open(&self, tab: bool) -> anyhow::Result<Sender<String>> {
+        let mut req = format!("ws://127.0.0.1:{}/devtools/browser", self.port).into_client_request()?;
+        req.headers_mut().insert("Authorization", format!("Bearer {}", self.token).parse()?);
+        let stream = TcpStream::connect(("127.0.0.1", self.port))?;
+        stream.set_nodelay(true)?;
+        let (mut ws, _) = tungstenite::client(req, stream).map_err(|e| anyhow::anyhow!("CDP handshake: {e}"))?;
+        ws.get_mut().set_nonblocking(true)?;
+
+        let (out_tx, out_rx) = mpsc::channel::<String>();
+        let own = out_tx.clone();
+        let (interceptor, in_tx, wake, targets, ids) =
+            (self.interceptor.clone(), self.events.clone(), self.wake.clone(), self.targets.clone(), self.ids.clone());
+        std::thread::Builder::new().name(if tab { "cdp-io-tab" } else { "cdp-io" }.into()).spawn(move || {
+            let mut owned = std::collections::HashSet::<String>::new();
+            // Set when a tab connection's last target is gone: replies still in flight (closeTarget's
+            // own) are read until then, and the socket closes with its engine thread and pages.
+            let mut closing: Option<std::time::Instant> = None;
+            let close = |why: String, owned: &std::collections::HashSet<String>| {
+                if tab {
+                    for target in owned {
+                        if let Ok(mut t) = targets.lock() {
+                            t.remove(target);
+                        }
+                        let _ = in_tx.send(Incoming::Msg(json!({ "method": "Target.targetDestroyed", "params": { "targetId": target } })));
+                    }
+                    eprintln!("rbrowser: a tab connection ended: {why}");
+                } else {
+                    let _ = in_tx.send(Incoming::Closed(why));
+                }
+                wake();
+            };
+            // Acks go straight to this connection's socket, queued behind the outgoing commands.
+            let reply = |method: &str, params: Value, session: Option<&str>| {
+                let _ = own.send(message(ids.fetch_add(1, Ordering::Relaxed), method, &params, session));
+            };
             loop {
-                match out_rx.try_recv() {
-                    Ok(text) => {
+                if closing.is_some_and(|at| std::time::Instant::now() >= at) {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    return;
+                }
+                let mut busy = false;
+                loop {
+                    match out_rx.try_recv() {
+                        Ok(text) => {
+                            busy = true;
+                            if let Err(e) = ws.write(Message::text(text)) {
+                                if !is_would_block(&e) {
+                                    return close(format!("CDP write: {e}"), &owned);
+                                }
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return, // UI is gone
+                    }
+                }
+                if let Err(e) = ws.flush() {
+                    if !is_would_block(&e) {
+                        return close(format!("CDP write: {e}"), &owned);
+                    }
+                }
+                match ws.read() {
+                    Ok(Message::Text(text)) => {
                         busy = true;
-                        if let Err(e) = ws.write(Message::text(text)) {
-                            if !is_would_block(&e) {
-                                return close(format!("CDP write: {e}"));
+                        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                        if trace() && v["method"] != "Page.screencastFrame" {
+                            eprintln!("<- {}", text.chars().take(trace_len()).collect::<String>());
+                        }
+                        if v["method"] == "Fetch.requestPaused" {
+                            // Answered here, not on the UI thread: a paused request blocks the page.
+                            let (method, params) = interceptor.answer(v["sessionId"].as_str().unwrap_or_default(), &v["params"]);
+                            reply(method, params, v["sessionId"].as_str());
+                            continue;
+                        }
+                        // Record this connection's targets before the UI hears of them, so its next
+                        // command is routed here: the createTarget reply, and pages a page opened.
+                        let created = match v["method"].as_str() {
+                            None => v["result"]["targetId"].as_str(),
+                            // Every connection also announces the browser itself; that is no tab.
+                            Some("Target.targetCreated" | "Target.attachedToTarget") if v["params"]["targetInfo"]["type"] != "browser" => {
+                                v["params"]["targetInfo"]["targetId"].as_str()
+                            }
+                            _ => None,
+                        };
+                        if let Some(target) = created {
+                            if owned.insert(target.to_string()) && let Ok(mut t) = targets.lock() {
+                                t.insert(target.to_string(), own.clone());
+                            }
+                            closing = None;
+                        }
+                        if v["method"] == "Target.targetDestroyed" && let Some(target) = v["params"]["targetId"].as_str() {
+                            if owned.remove(target) && let Ok(mut t) = targets.lock() {
+                                t.remove(target);
+                            }
+                            if tab && owned.is_empty() {
+                                closing = Some(std::time::Instant::now() + Duration::from_secs(1));
                             }
                         }
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return, // UI is gone
-                }
-            }
-            if let Err(e) = ws.flush() {
-                if !is_would_block(&e) {
-                    return close(format!("CDP write: {e}"));
-                }
-            }
-            match ws.read() {
-                Ok(Message::Text(text)) => {
-                    busy = true;
-                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                    if trace() && v["method"] != "Page.screencastFrame" {
-                        eprintln!("<- {}", text.chars().take(trace_len()).collect::<String>());
-                    }
-                    if v["method"] == "Fetch.requestPaused" {
-                        // Answered here, not on the UI thread: a paused request blocks the page.
-                        let (method, params) = interceptor.answer(v["sessionId"].as_str().unwrap_or_default(), &v["params"]);
-                        acker.send(method, params, v["sessionId"].as_str());
-                        continue;
-                    }
-                    if v["method"] == "Target.attachedToTarget" {
-                        let (target, session) = (v["params"]["targetInfo"]["targetId"].as_str(), v["params"]["sessionId"].as_str());
-                        if let (Some(target), Some(session), Ok(mut sessions)) = (target, session, interceptor.sessions.write()) {
-                            sessions.insert(target.to_string(), session.to_string());
-                        }
-                    }
-                    if v["method"] == "Target.detachedFromTarget" {
-                        if let (Some(session), Ok(mut sessions)) = (v["params"]["sessionId"].as_str(), interceptor.sessions.write()) {
-                            sessions.retain(|_, s| s != session);
-                        }
-                    }
-                    if v["method"] == "Page.frameNavigated" && v["params"]["frame"]["parentId"].is_null() {
-                        let frame = &v["params"]["frame"];
-                        let (id, url) = (frame["id"].as_str().unwrap_or_default(), frame["url"].as_str().unwrap_or_default());
-                        interceptor.blocker.frame_committed(v["sessionId"].as_str().unwrap_or_default(), id, url);
-                    }
-                    let msg = if v["method"] == "Page.screencastFrame" {
-                        let session = v["sessionId"].as_str().unwrap_or_default().to_string();
-                        match decode_frame(&v["params"], session.clone()) {
-                            Some(f) => Incoming::Frame(f),
-                            None => {
-                                // Undecodable: ack anyway, or the engine stops sending frames.
-                                acker.send("Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] }), Some(&session));
-                                continue;
+                        if v["method"] == "Target.attachedToTarget" {
+                            let (target, session) = (v["params"]["targetInfo"]["targetId"].as_str(), v["params"]["sessionId"].as_str());
+                            if let (Some(target), Some(session), Ok(mut sessions)) = (target, session, interceptor.sessions.write()) {
+                                sessions.insert(target.to_string(), session.to_string());
                             }
                         }
-                    } else {
-                        Incoming::Msg(v)
-                    };
-                    if in_tx.send(msg).is_err() {
-                        return;
+                        if v["method"] == "Target.detachedFromTarget" {
+                            if let (Some(session), Ok(mut sessions)) = (v["params"]["sessionId"].as_str(), interceptor.sessions.write()) {
+                                sessions.retain(|_, s| s != session);
+                            }
+                        }
+                        if v["method"] == "Page.frameNavigated" && v["params"]["frame"]["parentId"].is_null() {
+                            let frame = &v["params"]["frame"];
+                            let (id, url) = (frame["id"].as_str().unwrap_or_default(), frame["url"].as_str().unwrap_or_default());
+                            interceptor.blocker.frame_committed(v["sessionId"].as_str().unwrap_or_default(), id, url);
+                        }
+                        let msg = if v["method"] == "Page.screencastFrame" {
+                            let session = v["sessionId"].as_str().unwrap_or_default().to_string();
+                            match decode_frame(&v["params"], session.clone()) {
+                                Some(f) => Incoming::Frame(f),
+                                None => {
+                                    // Undecodable: ack anyway, or the engine stops sending frames.
+                                    reply("Page.screencastFrameAck", json!({ "sessionId": v["params"]["sessionId"] }), Some(&session));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            Incoming::Msg(v)
+                        };
+                        if in_tx.send(msg).is_err() {
+                            return;
+                        }
+                        wake();
                     }
-                    wake();
+                    Ok(Message::Close(_)) => return close("CDP connection closed".into(), &owned),
+                    Ok(_) => {}
+                    Err(e) if is_would_block(&e) => {}
+                    Err(e) => return close(format!("CDP read: {e}"), &owned),
                 }
-                Ok(Message::Close(_)) => return close("CDP connection closed".into()),
-                Ok(_) => {}
-                Err(e) if is_would_block(&e) => {}
-                Err(e) => return close(format!("CDP read: {e}")),
+                if !busy {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
-            if !busy {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-    })?;
-    Ok((cdp, in_rx))
+        })?;
+        Ok(out_tx)
+    }
 }
 
 /// `RBROWSER_TRACE=1` logs CDP traffic to stderr.
