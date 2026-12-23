@@ -5471,8 +5471,8 @@ mod tests {
             document.querySelector('p').dispatchEvent(e);
             const c = new CustomEvent('c', { detail: 7 });
             c.initEvent('d', false, false);
-            return [type(e), button(e), e.type, seen, e.cancelBubble, name(new File([], 'f.txt')), c.type, c.detail, Object.keys(e).includes('type')].join();
-        })()"#).unwrap(), serde_json::json!("click,2,click,clickp,true,f.txt,d,7,true"));
+            return [type(e), button(e), e.type, seen, e.cancelBubble, name(new File([], 'f.txt')), c.type, c.detail, Object.keys(e).includes('type'), 'type' in e].join();
+        })()"#).unwrap(), serde_json::json!("click,2,click,clickp,true,f.txt,d,7,false,true"));
     }
 
     #[test]

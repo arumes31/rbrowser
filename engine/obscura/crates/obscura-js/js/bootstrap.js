@@ -22885,20 +22885,23 @@ if (typeof globalThis.SVGAnimatedString !== 'function') globalThis.SVGAnimatedSt
 if (typeof globalThis.WebKitCSSMatrix !== 'function' && typeof globalThis.DOMMatrix === 'function') globalThis.WebKitCSSMatrix = globalThis.DOMMatrix;
 if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMutationObserver = globalThis.MutationObserver;
 
-// rbrowser: event and File fields are own data properties of each instance, but Chrome has them
+// rbrowser: event and File fields were own data properties of each instance, but Chrome has them
 // as prototype accessors, and code takes Object.getOwnPropertyDescriptor(Event.prototype, 'type')
-// .get to call later (Shopify's exit interstitial threw "type is not defined"). Give each such
-// field a prototype accessor that reads the instance's own value; the setter makes the own data
-// property, so the constructors' assignments keep working.
+// .get to call later (Shopify's exit interstitial threw "type is not defined"). Each such field
+// gets a prototype accessor over a symbol slot, so the constructors' assignments stay plain
+// stores. Instances made before this ran keep their own data properties, which the getter reads.
 (function _eventFieldAccessors() {
   const own = Object.prototype.hasOwnProperty;
+  const slots = new Map();
   const expose = (C, sample) => {
     for (const k of Object.keys(sample)) {
-      if (k[0] === '_' || k in C.prototype) continue;
-      const accessors = {
-        get [k]() { return own.call(this, k) ? Object.getOwnPropertyDescriptor(this, k).value : undefined; },
-        set [k](v) { Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true }); },
-      };
+      if (k[0] === '_' || k in C.prototype || !/^[A-Za-z$][\w$]*$/.test(k)) continue;
+      if (!slots.has(k)) slots.set(k, Symbol(k));
+      // One compiled pair per field: a shared body would make every slot store megamorphic.
+      const accessors = new Function('slot', 'own', `return {
+        get ${k}() { const v = this[slot]; return v === undefined && own.call(this, '${k}') ? this.${k} : v; },
+        set ${k}(v) { this[slot] = v; },
+      };`)(slots.get(k), own);
       const d = Object.getOwnPropertyDescriptor(accessors, k);
       _markNative(d.get); _markNative(d.set);
       Object.defineProperty(C.prototype, k, { get: d.get, set: d.set, enumerable: true, configurable: true });

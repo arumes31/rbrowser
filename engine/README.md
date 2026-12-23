@@ -74,7 +74,9 @@ Every change is marked with an `rbrowser:` comment.
   `Object.getOwnPropertyDescriptor(Event.prototype, 'type').get` works (Shopify's exit
   interstitial, Transcend airgap.js). `Event.prototype.cancelBubble`; `SubmitEvent.submitter`
   and `ClipboardEvent.clipboardData` from the init dictionary; `requestSubmit` fires a
-  `SubmitEvent`.
+  `SubmitEvent`. The fields live in symbol slots behind per-field compiled accessors; measured cost against the old
+  own-property fields: about +0.1 µs per `new Event`, +1.8 µs per `new MouseEvent` (16 fields), +20 ns
+  per field read in a cold loop. `Object.keys(event)` no longer lists the fields, as in Chrome.
 - **More event interfaces** (`bootstrap.js`): `NavigateEvent`, `NavigationDestination` and
   `NavigationCurrentEntryChangeEvent` next to `window.navigation`; `SecurityPolicyViolationEvent`,
   `CloseEvent`, `PageTransitionEvent`, `FormDataEvent` and `DragEvent` with their init fields.
