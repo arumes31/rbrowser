@@ -55,7 +55,10 @@ impl Decoder {
             let mut attrs = None;
             MFCreateAttributes(&mut attrs, 2)?;
             let attrs = attrs.unwrap();
-            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?; // YUV -> RGB32
+            // YUV -> RGB32. The advanced processor (XVP) converts 3-4 times as fast as the plain
+            // one (720p: about 160 instead of 45 pictures/s on a busy machine), which could not
+            // keep up with 60 pictures/s streams: playback then ran in slow motion.
+            attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             let reader = MFCreateSourceReaderFromByteStream(&byte_stream, &attrs)?;
 

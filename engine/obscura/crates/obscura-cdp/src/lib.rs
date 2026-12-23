@@ -19,6 +19,6 @@ pub use server::{
     DEFAULT_MAX_CONNECTIONS,
 };
 #[cfg(feature = "render")]
-pub use domains::page::take_raw_screencast_frame;
+pub use domains::page::{raw_screencast_frames_waiting, take_raw_screencast_frame};
 #[cfg(feature = "render")]
 pub use obscura_render::VideoLayer;

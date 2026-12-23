@@ -126,12 +126,27 @@ fn mediasource_runs_start_at_the_part_with_the_key_frame() {
 #[test]
 #[ignore]
 fn decode_speed() {
-    let bytes = std::fs::read(std::env::var("DECODE_BENCH").unwrap()).unwrap();
+    let mut bytes = std::fs::read(std::env::var("DECODE_BENCH").unwrap()).unwrap();
+    // DECODE_RUN_S: decode a MediaSource run of that many seconds instead of the whole file.
+    if let Ok(run) = std::env::var("DECODE_RUN_S") {
+        let mut sb = rbrowser_media::mse::TrackBuffer::default();
+        sb.append(&bytes).unwrap();
+        bytes = sb.media_from(10.0, run.parse().unwrap()).unwrap().0;
+    }
+    let opened = std::time::Instant::now();
     let mut d = rbrowser_media::Decoder::open(&bytes, "video/mp4").unwrap();
+    let open = opened.elapsed();
     let start = std::time::Instant::now();
     let mut n = 0;
-    while let Ok(Some(_)) = d.next_video() {
+    let mut first = None;
+    while let Ok(Some(f)) = d.next_video() {
+        if first.is_none() {
+            // Mean of the last rows: padding rows (1080p decodes as 1088) would show up here.
+            let row = |y: u32| f.bgra[(y * f.width * 4) as usize..((y + 1) * f.width * 4) as usize].iter().map(|b| *b as u64).sum::<u64>() / (f.width as u64 * 4);
+            eprintln!("{}x{}, row means top {} bottom-1 {} bottom {}", f.width, f.height, row(0), row(f.height - 2), row(f.height - 1));
+        }
+        first.get_or_insert(start.elapsed());
         n += 1;
     }
-    eprintln!("{n} pictures in {:?}: {:.0}/s", start.elapsed(), n as f64 / start.elapsed().as_secs_f64());
+    eprintln!("open {open:?}, first picture {first:?}; {n} pictures in {:?}: {:.0}/s", start.elapsed(), n as f64 / start.elapsed().as_secs_f64());
 }

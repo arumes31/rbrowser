@@ -63,7 +63,7 @@ registry, which only works when both are on the same drive (no symlink privilege
 Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
-**Video and audio.** `<video>` and `<audio>` play MP4 (H.264, AAC; HEVC where Windows has a decoder) from files and through MediaSource, the way YouTube and Twitch stream, with Windows Media Foundation decoding. Sound plays through the default device and follows volume, mute and playback speed (pitch is not kept). The window draws video pictures straight from the player under the page instead of repainting the page for each picture (measured off-screen: YouTube 480p at its 30 pictures/s, Twitch 720p60 at about 55/s; not yet measured on a real display). YouTube often stops after about 50 s with "Something went wrong": in those runs its server answers every request for more video with a short refusal after about 25 s of playback (reported as `ump.spsrejectfailure`, YouTube's stream protection); the cause on the engine side is not found yet. Other runs played through. Twitch plays on. Not supported: WebM/VP9/AV1, encrypted media (DRM), and picture-in-picture. Videos inside iframes or under CSS opacity/transforms are painted with the page, at a lower rate.
+**Video and audio.** `<video>` and `<audio>` play MP4 (H.264, AAC; HEVC where Windows has a decoder) from files and through MediaSource, the way YouTube and Twitch stream, with Windows Media Foundation decoding. Sound plays through the default device and follows volume, mute and playback speed (pitch is not kept). The window draws video pictures straight from the player under the page instead of repainting the page for each picture (measured off-screen: YouTube 480p at its 30 pictures/s, Twitch 720p60 at about 55/s; not yet measured on a real display). YouTube often stops after about 50 s with "Something went wrong": in those runs its server answers every request for more video with a short refusal after about 25 s of playback (reported as `ump.spsrejectfailure`, YouTube's stream protection); the cause on the engine side is not found yet. Other runs played through. Twitch plays on. Long playback (`tests/zz_soak.rs`, measured off-screen): a local 720p MediaSource stream ran 30 minutes (without sound) at 30 pictures/s with no stall, and 10 minutes with sound (into a silent test output) with its clock within 0.02 s of the wall clock; a Twitch 720p60 channel ran 24 minutes (until it went offline) at about 52 of its 60 pictures/s, its clock keeping pace. A SourceBuffer keeps at most 150 MB of video and 12 MB of sound (Chromium's limits): beyond that, data more than 10 s behind the playhead is dropped, so players that never call `remove()` (hls.js keeps its whole back buffer by default) stay bounded. Not supported: WebM/VP9/AV1, encrypted media (DRM), and picture-in-picture. Videos inside iframes or under CSS opacity/transforms are painted with the page, at a lower rate.
 
 **Tab unloading.** Background tabs that have not been selected for 15 minutes are unloaded: the page is closed to free memory, the tab keeps its title and last picture, and selecting it loads the page again (scroll position, form input and back/forward history of that tab are lost). The selected tab and tabs with a playing `<video>`/`<audio>` are never unloaded. Set `unload_tabs_after_minutes` (0 = off) and `keep_tabs_playing_media` in `settings.json` in the profile folder; the file is written with the defaults on first start.
 
@@ -123,6 +123,16 @@ button for such sites.
   font rasterisation differ from Chromium, and heavy sites may render incompletely.
 - Printable keys reach the page as text input (`Input.insertText`), so pages that listen for
   `keydown` on letters (games, some editors) won't see them.
+- All tabs share one engine thread. A page task that runs long holds up every tab and the
+  window's page commands: an endless loop in a page timer is stopped after about 5 s, and every
+  other tab waits that long. Background tabs are not throttled (timers and animation frames run
+  at full rate). Single runs on a busy machine, with tabs that are one third plain pages, one third
+  test pages with timers and a playing video, one third real sites: with 25 tabs a command to an
+  idle tab took up to 3.6 s (median 37 ms); with 50 tabs the median was 160 ms and memory about
+  150 MB per tab. Closing tabs releases their players, sound and threads; about 280 MB stayed
+  committed 20 s after closing 50 tabs. After closing MediaSource video tabs, committed memory
+  comes back to the start level only now and then (40 rounds of 4 tabs: back to 120-140 MB four
+  times, in between 240-300 MB and creeping); the cause is not found.
 - Debug builds abort inside V8 at startup (`table->address(index) == table->address(encoded_index)`); use `--release`.
 - Not built yet: favicons, downloads, history, the menu, find-in-page, zoom, cursor shapes
   from the page, and text selection copy.

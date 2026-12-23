@@ -215,7 +215,7 @@ impl Player {
         video.wake.notify_all();
         let p = st.queue.front()?.clone();
         // Up to one frame early is fine (see frame_into).
-        if p.pts_us > time_us + 20_000 {
+        if p.pts_us > time_us + early_us(&st, time_us) {
             return None;
         }
         st.shown_pts = Some(p.pts_us);
@@ -239,7 +239,7 @@ impl Player {
             return if st.exhausted { done } else { FrameResult::Waiting };
         }
         // Up to one frame early is fine: the clock and the frame rate never line up exactly.
-        if p.pts_us > time_us + 20_000 {
+        if p.pts_us > time_us + early_us(&st, time_us) {
             return if st.shown_pts.is_some() { FrameResult::NoChange } else { FrameResult::Waiting };
         }
         if st.shown_pts == Some(p.pts_us) {
@@ -315,6 +315,14 @@ impl Drop for Player {
             t.wake.notify_all();
         }
     }
+}
+
+/// How early a picture may be shown: one frame, as the clock and the frame rate never line up.
+/// At the start (opening, or a seek into the first second) the first picture up to a second
+/// early: streams whose first picture comes after 0 (B-frames without an edit list) start with
+/// it, as Chromium does (`kSeekToStartFudgeRoom`), instead of waiting at 0 forever.
+fn early_us(st: &State, time_us: i64) -> i64 {
+    if st.shown_pts.is_none() && time_us < 1_000_000 { 1_000_000 } else { 20_000 }
 }
 
 /// Drops pictures whose time has passed, keeping the latest one that is due.
@@ -639,5 +647,23 @@ mod tests {
         p.data_changed(true);
         show(&p, 1_960_000, &mut buf);
         assert_eq!(ends(&p, 2_400_000, &mut buf), FrameResult::Ended);
+    }
+
+    /// ffmpeg's fragmented MP4 without an edit list starts its pictures at 2 frames (67 ms):
+    /// playback starts at 0 with the first picture instead of waiting there.
+    #[test]
+    fn a_stream_whose_first_picture_comes_after_zero_starts() {
+        let buffer = Arc::new(Mutex::new(TrackBuffer::default()));
+        {
+            let mut b = buffer.lock().unwrap();
+            b.append(&fixture("dash/init-0.m4s")).unwrap();
+            b.timestamp_offset = 0.067;
+            b.append(&fixture("dash/seg-0-1.m4s")).unwrap();
+        }
+        let p = Player::from_mse(Some(buffer), None, "video/mp4");
+        let mut buf = Vec::new();
+        assert_eq!(show(&p, 0, &mut buf), FrameResult::NewFrame);
+        assert!(center(&buf)[0] > 200, "the first (red) picture: {:?}", center(&buf));
+        assert_eq!(p.frame_into(0, &mut buf), FrameResult::NoChange, "once shown, later pictures wait for their time");
     }
 }

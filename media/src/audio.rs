@@ -49,11 +49,13 @@ pub struct Mixer {
     pub rate: u32,
     pub channels: u16,
     tracks: Mutex<Vec<Weak<Track>>>,
+    /// Frames a playing track had no samples for (gaps in its sound), for diagnostics.
+    starved: std::sync::atomic::AtomicU64,
 }
 
 impl Mixer {
     pub fn new(rate: u32, channels: u16) -> Arc<Self> {
-        Arc::new(Self { rate, channels, tracks: Mutex::new(Vec::new()) })
+        Arc::new(Self { rate, channels, tracks: Mutex::new(Vec::new()), starved: Default::default() })
     }
 
     pub fn track(&self) -> Arc<Track> {
@@ -75,6 +77,11 @@ impl Mixer {
         self.tracks.lock().map(|t| t.iter().filter_map(Weak::upgrade).filter(|t| t.st.lock().is_ok_and(|s| s.playing)).count()).unwrap_or(0)
     }
 
+    /// Milliseconds of sound playing tracks were short of so far (each track counted).
+    pub fn starved_ms(&self) -> u64 {
+        self.starved.load(std::sync::atomic::Ordering::Relaxed) * 1000 / self.rate.max(1) as u64
+    }
+
     /// Fills `out` (interleaved, the mixer's format) with the sum of the playing tracks.
     pub fn mix(&self, out: &mut [f32]) {
         out.fill(0.0);
@@ -90,6 +97,9 @@ impl Mixer {
             // Short of samples (decoding behind, or MediaSource data missing): play what there
             // is; the clock only advances by what was played.
             let n = out.len().min(st.samples.len());
+            if n < out.len() && !(st.exhausted && st.end_of_stream) {
+                self.starved.fetch_add(((out.len() - n) / self.channels as usize) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             let volume = st.volume;
             for (o, s) in out.iter_mut().zip(st.samples.drain(..n)) {
                 *o += s * volume;
@@ -138,6 +148,22 @@ pub fn output() -> Option<Arc<Mixer>> {
                         let _keep = stream;
                         loop {
                             std::thread::park();
+                        }
+                    }
+                    // RBROWSER_NULL_AUDIO=1: without a device (a disconnected remote session), a
+                    // silent sink paced by the wall clock, so soak tests exercise the sound path.
+                    None if std::env::var_os("RBROWSER_NULL_AUDIO").is_some() => {
+                        let mixer = Mixer::new(48_000, 2);
+                        let _ = tx.send(Some(mixer.clone()));
+                        let start = std::time::Instant::now();
+                        let mut played = 0u64;
+                        let mut buf = Vec::new();
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            let due = (start.elapsed().as_secs_f64() * 48_000.0) as u64;
+                            buf.resize((due - played) as usize * 2, 0.0);
+                            mixer.mix(&mut buf);
+                            played = due;
                         }
                     }
                     None => {
