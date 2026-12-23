@@ -3845,16 +3845,20 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     let seeded_content_images =
         resources.seed_content_image_intrinsics(tree, &mut intrinsic, &mut selected_images);
     let sources = collect_font_sources(tree, viewport, media_type, base_url, dynamic_fonts);
+    // resvg resolves SVG text families itself (attributes, inner <style>), outside the cascade,
+    // so with SVG text every face stays loaded.
+    let svg_text = has_inline_svg_text(tree);
     let mut fonts = None;
     let mut layout = |resources: &mut RenderResourceCache, intrinsic: &HashMap<NodeId, crate::ReplacedIntrinsic>,
         retained, mutations: &[crate::dom::RetainedStyleMutation], query_seed: &mut Option<RetainedStyleMaps>| {
         layout_dom_with_query_seed(
             tree, viewport, intrinsic,
             &mut |styles, emoji| {
-                // On oversubscribed sheets the cascade decides which families get
-                // the limited slots. Container-query passes may change that demand.
-                if fonts.is_none() || sources.over_font_limit() {
-                    fonts = Some(load_font_sources(&sources, base_url, resources, Some(styles)));
+                // The cascade decides which families load (only used ones), and a later
+                // pass (container queries, content images) may use another. Decoded fonts
+                // stay on the cache, so reloading costs only the used-family scan.
+                if fonts.is_none() || !sources.rules.is_empty() {
+                    fonts = Some(load_font_sources(&sources, base_url, resources, (!svg_text).then_some(styles)));
                 }
                 crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts.as_deref().unwrap_or(&[]), emoji)
             },
@@ -3891,7 +3895,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         laid = layout(resources, &intrinsic, None, &[], &mut query_seed);
         query_seed = None;
     }
-    let svg_fonts = if has_inline_svg_text(tree) {
+    let svg_fonts = if svg_text {
         svg_font_database_with_web_fonts(fonts.as_deref().unwrap_or(&[]))
     } else {
         svg_font_database()
@@ -19429,6 +19433,29 @@ mod tests {
         let mut fetched = cache.entries.keys().cloned().collect::<Vec<_>>();
         fetched.sort();
         assert_eq!(fetched, ["https://example.test/body.woff2", "https://example.test/icons.woff2"]);
+    }
+
+    #[test]
+    fn face_loads_once_a_script_change_makes_its_family_used() {
+        let tree = parse_html(r#"<style>@font-face{font-family:Late;src:url(late.woff2)}
+            .on{font-family:Late}</style><p id=p>text</p>"#);
+        let mut cache = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
+        prepare_dom(&tree, (180.0, 100.0), Some("https://example.test/"), &mut cache).unwrap();
+        assert!(cache.entries.is_empty());
+        let p = tree.get_element_by_id("p").unwrap();
+        tree.with_node_mut(p, |node| node.set_attribute("class", "on".into()));
+        prepare_dom(&tree, (180.0, 100.0), Some("https://example.test/"), &mut cache).unwrap();
+        assert!(cache.entries.contains_key("https://example.test/late.woff2"));
+    }
+
+    #[test]
+    fn svg_text_font_family_attribute_loads_its_face() {
+        let tree = parse_html(r#"<style>@font-face{font-family:Chart;src:url(chart.woff2)}
+            @font-face{font-family:Unused;src:url(unused.woff2)}</style>
+            <svg width=100 height=40><text x=0 y=20 font-family="Chart">1</text></svg>"#);
+        let mut cache = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
+        prepare_dom(&tree, (180.0, 100.0), Some("https://example.test/"), &mut cache).unwrap();
+        assert!(cache.entries.contains_key("https://example.test/chart.woff2"));
     }
 
     #[test]

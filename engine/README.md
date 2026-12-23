@@ -122,7 +122,8 @@ Every change is marked with an `rbrowser:` comment.
   1.18 s (median, interleaved, `tests/zz_layout_bench.rs`); pages without such rules are unchanged.
 - **Only used font families load** (`paint.rs` `load_font_sources`): with the cascade at hand the
   renderer fetches faces only for families an element, its `::before` or its `::after` uses, plus
-  every face script added to `document.fonts`. Before, unused faces were fetched after the used ones
+  every face script added to `document.fonts`; each layout pass rescans, and pages with inline SVG
+  text keep every face (resvg resolves those families itself). Before, unused faces were fetched after the used ones
   (an unused icon font with a redirect loop held huid.manakonline.in's load event).
 - **Synchronous XMLHttpRequest** (`ops.rs` `op_fetch_url_sync`, `bootstrap.js` `#sendSync`):
   `open(method, url, false)` blocks `send()` until the response is complete; the page thread waits
