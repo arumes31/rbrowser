@@ -5,6 +5,12 @@ edition = "2024"
 license = "Apache-2.0"
 description = "A native Windows browser: egui UI with Obscura's Rust/V8 engine embedded in-process"
 
+[features]
+default = ["chrome-network"]
+# Obscura's wreq/BoringSSL transport: TLS and HTTP/2 handshakes like Chrome's (see README).
+# `--no-default-features` builds with rustls only.
+chrome-network = ["obscura-cdp/stealth"]
+
 [dependencies]
 # Obscura's engine, embedded in-process. Pinned: its internal API is not semver-stable.
 obscura-cdp = { path = "engine/obscura/crates/obscura-cdp", features = ["render"] }

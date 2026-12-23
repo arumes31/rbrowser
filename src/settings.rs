@@ -15,11 +15,14 @@ pub struct Settings {
     pub keep_tabs_playing_media: bool,
     /// Never unload a tab with typed form input that was not sent yet.
     pub keep_tabs_with_unsaved_forms: bool,
+    /// Connect with Chrome's TLS and HTTP/2 handshake (the wreq transport) instead of rustls.
+    /// Takes effect on the next start; ignored in builds without the `chrome-network` feature.
+    pub chrome_like_network: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true }
+        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true, chrome_like_network: true }
     }
 }
 
@@ -47,7 +50,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(Settings::open(Some(&dir)), Settings::default());
         let text = std::fs::read_to_string(dir.join("settings.json")).unwrap();
-        assert!(text.contains("\"unload_tabs_after_minutes\": 15") && text.contains("\"keep_tabs_playing_media\": true"), "{text}");
+        assert!(text.contains("\"unload_tabs_after_minutes\": 15") && text.contains("\"keep_tabs_playing_media\": true")
+            && text.contains("\"chrome_like_network\": true"), "{text}");
         std::fs::write(dir.join("settings.json"), r#"{ "unload_tabs_after_minutes": 0 }"#).unwrap();
         let s = Settings::open(Some(&dir));
         assert_eq!((s.unload_tabs_after_minutes, s.keep_tabs_playing_media), (0, true));

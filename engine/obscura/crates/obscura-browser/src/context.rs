@@ -275,7 +275,9 @@ impl BrowserContext {
             self.proxy_url.as_deref(),
             self.allow_private_network,
         );
-        if self.stealth {
+        // rbrowser: OBSCURA_BLOCK_TRACKERS=0 turns the list off here too, as it does in the wreq client.
+        if self.stealth && !matches!(std::env::var("OBSCURA_BLOCK_TRACKERS").as_deref().map(str::trim),
+            Ok("0" | "false" | "no" | "off")) {
             client.block_trackers = true;
         }
         client.set_allow_file_access(self.allow_file_access);

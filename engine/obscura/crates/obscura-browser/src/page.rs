@@ -3158,6 +3158,8 @@ impl Page {
             return (Vec::new(), true);
         }
         let client = self.http_client.clone();
+        #[cfg(feature = "stealth")]
+        let stealth_client = self.stealth_client.clone();
         let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
@@ -3169,6 +3171,8 @@ impl Page {
             .enumerate()
             .map(|(order, (idx, nid, url))| {
                 let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
                 let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
@@ -3243,9 +3247,15 @@ impl Page {
                         ));
                     }
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
-                    match client
-                        .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
-                        .await
+                    // rbrowser: parser-inserted scripts used the rustls client even in stealth mode.
+                    #[cfg(feature = "stealth")]
+                    let fetched = match stealth_client {
+                        Some(stealth) => stealth.fetch_resource_with_callbacks(&parsed, request, Some(&cbs)).await,
+                        None => client.fetch_resource_with_callbacks(&parsed, request, Some(&cbs)).await,
+                    };
+                    #[cfg(not(feature = "stealth"))]
+                    let fetched = client.fetch_resource_with_callbacks(&parsed, request, Some(&cbs)).await;
+                    match fetched
                     {
                         Ok(resp) => Some((
                             idx,

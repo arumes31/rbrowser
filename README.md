@@ -31,7 +31,10 @@ no separate `obscura.exe`.
 ## Build and run
 
 Requirements: Windows x64, the Rust toolchain from `rust-toolchain.toml` (MSVC, because V8
-ships Windows prebuilts only for MSVC), Visual Studio Build Tools and LLVM (`libclang`).
+ships Windows prebuilts only for MSVC), Visual Studio 2022 Build Tools, LLVM (`libclang`), and
+CMake and NASM for BoringSSL (Strawberry Perl ships both). Run the first build from a Developer
+PowerShell for VS 2022: BoringSSL's bindings need the MSVC include paths it sets.
+`cargo build --release --no-default-features` builds without BoringSSL (rustls only).
 
 ```powershell
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
@@ -63,7 +66,8 @@ registry, which only works when both are on the same drive (no symlink privilege
 Pages that open new windows (`target=_blank` links, `window.open`) open them as new tabs, only
 right after a click or key press (Chrome's popup blocker rule). The new tab has no link back to
 its opener: `window.open` returns `null`, so sign-in popups that report back to the page that
-opened them do not work yet. A new tab runs on its opener's engine thread, so a busy page in
+opened them do not work yet. WebSocket and `navigator.sendBeacon` are stand-ins that open no
+connection, so live chats and similar pushed updates do not arrive. A new tab runs on its opener's engine thread, so a busy page in
 one of the two slows the other. Forms with `target=_blank` still submit in the same tab. Cookies and localStorage (`storage\`, written when a tab closes and
 on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
@@ -127,8 +131,16 @@ button for such sites.
 `tests/zz_crawl.rs` loads one site per process and records the load state, JavaScript exceptions,
 images and how much of the first screen is painted. In December 2026 it ran against 10,299 popular
 sites with no crash and no hang: 26% loaded cleanly, a third ended at a network error (14%) or a
-bot-protection page (18%), and a third did not reach `complete` within the crawl's time limit. Most bot walls (Cloudflare, Akamai) key on the TLS/HTTP2 fingerprint of the
-rustls+hyper stack; the engine does not imitate Chrome's fingerprint. The engine fixes from that
+bot-protection page (18%), and a third did not reach `complete` within the crawl's time limit.
+That crawl connected through rustls. rBrowser now connects with Chrome's TLS and HTTP/2 handshake
+(Obscura's wreq/BoringSSL transport, `chrome_like_network` in `settings.json`, on by default),
+and every kind of page request carries it, including scripts, fonts, XHR, workers and media.
+On 39 of those bot-protected sites, loaded with each transport in turn, 5 now load (among them
+zalando.no, lloydsbank.co.uk, elmueble.com) and 34 still show their block page, which then
+depends on other signals. With this transport the browser reports itself as Chrome 145 (rustls:
+143), and it trusts Mozilla's root certificates rather than the Windows certificate store, so a
+company CA installed only in Windows is not trusted (turn `chrome_like_network` off, or point
+`SSL_CERT_FILE` at the CA). The engine fixes from that
 run are listed in [engine/README.md](engine/README.md). On 100 sites that had thrown exceptions, old
 and new builds run side by side (6 workers each) give 603-695 exceptions before and 140 after; the
 share of pages that reach `complete` did not change (single runs vary by about 10%).
@@ -136,8 +148,8 @@ share of pages that reach `complete` did not change (single runs vary by about 1
 Gaps the crawl found and that are fixed since: synchronous `XMLHttpRequest` ran asynchronously,
 iframes were never painted and laid out at 300x150 (which also hid closed shadow roots such as
 Cloudflare Turnstile's), `document.all` was missing, faces of unused font families were fetched, and
-all tabs shared one engine thread. Still open: TLS/HTTP2 fingerprint bot walls, YouTube's stream
-refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
+all tabs shared one engine thread. Still open: bot walls that remain with Chrome's fingerprint, YouTube's
+stream refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
 inserts nodes one at a time (theverge.com fills its ad slots so, as in Chromium) pays a full
 layout of about 0.7 s each. On 23 slow sites, loaded by the build before these fixes and the build
 after them in turn (2 rounds, one site per process, with other builds running on the machine),

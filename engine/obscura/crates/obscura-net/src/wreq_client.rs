@@ -189,6 +189,22 @@ async fn send_get_with_connection_reset_retry(
     }
 }
 
+/// rbrowser: sends `request` on the network runtime, as the rustls client does (see
+/// `client::net_runtime`): hyper drives a connection on the runtime that opened it, so a page
+/// thread busy in layout, or blocked in a synchronous XHR, would stall every request on it.
+#[cfg(feature = "stealth")]
+async fn send_on_net_runtime(request: wreq::RequestBuilder, url: &Url, retry_reset: bool)
+    -> Result<wreq::Response, ObscuraNetError>
+{
+    let task_url = url.clone();
+    crate::client::on_net_runtime(async move {
+        if retry_reset { send_get_with_connection_reset_retry(request, &task_url).await } else { request.send().await }
+    })
+    .await
+    .map_err(|e| ObscuraNetError::Network(format!("request task failed: {e}")))?
+    .map_err(|e| request_error(url, &e))
+}
+
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
@@ -530,13 +546,7 @@ impl StealthHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = if method == wreq::Method::GET {
-                send_get_with_connection_reset_retry(req, &current_url).await
-            } else { req.send().await }
-
-                .map_err(|e| {
-                    request_error(&current_url, &e)
-                })?;
+            let resp = send_on_net_runtime(req, &current_url, method == wreq::Method::GET).await?;
 
             let status = resp.status();
             validate_wreq_cors_response(
@@ -728,9 +738,7 @@ impl StealthHttpClient {
         }
 
         let in_flight = InFlightGuard::new(&self.in_flight);
-        let resp = req.send().await.map_err(|e| {
-            request_error(url, &e)
-        })?;
+        let resp = send_on_net_runtime(req, url, false).await?;
 
         let status = resp.status();
         if store_cookies {

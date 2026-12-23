@@ -122,6 +122,20 @@ Every change is marked with an `rbrowser:` comment.
   localStorage, IndexedDB) instead of a copy merged back when the connection closes.
   `save_shared_profile()` writes that profile at once; rBrowser calls it on exit, since a process
   that ends does not close its open tabs' connections (before, only a closed connection saved).
+- **Stealth transport on every request path** (`wreq_client.rs`, `page.rs`, `context.rs`):
+  rBrowser builds with `stealth`. Three gaps showed up when every request kind was measured
+  against a ClientHello logger:
+  - wreq requests ran on the page thread's runtime. A synchronous XHR blocked on a connection that
+    thread drives and timed out after 30 s, and long layouts stalled requests. They now run on
+    `net_runtime`, as the rustls client's do.
+  - Parser-inserted classic scripts were always fetched with the rustls client. They now use the
+    stealth client, like stylesheets and modules.
+  - The rustls client of a stealth context blocked trackers no matter what `OBSCURA_BLOCK_TRACKERS`
+    said. It now honours `OBSCURA_BLOCK_TRACKERS=0`, as the wreq client does.
+
+  Measured: document, frames, CSS, images, fonts, classic and module scripts, fetch, sync and async
+  XHR, workers and media all carry Chrome's JA4 (`t13d1516h2_8daaf6152771_d8a2da3f94cd`) and
+  HTTP/2 fingerprint. WebSocket and `sendBeacon` are stubs that open no connection.
 - **New windows** (`bootstrap.js`, `ops.rs` `op_open_window`, `server.rs`, `target.rs`):
   `window.open` returned `null` and did nothing, and `target=_blank` links navigated the page
   itself. Both now queue a new window, which the server opens as a target whose

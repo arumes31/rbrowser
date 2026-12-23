@@ -36,8 +36,16 @@ pub struct Engine {
     pub token: String,
 }
 
-/// Starts the engine on a random loopback port and waits until V8 is initialised.
+/// Starts the engine on a random loopback port and waits until V8 is initialised, with the
+/// Chrome-like transport when the build has it.
 pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
+    // RBROWSER_RUSTLS=1 lets tests compare against the rustls transport.
+    start_with(storage_dir, std::env::var_os("RBROWSER_RUSTLS").is_none())
+}
+
+/// Like `start`; `chrome_network` false connects through rustls even in a `chrome-network` build.
+pub fn start_with(storage_dir: Option<PathBuf>, chrome_network: bool) -> anyhow::Result<Engine> {
+    let stealth = chrome_network && cfg!(feature = "chrome-network");
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     // SAFETY: called from main before any other thread exists; the engine reads these at startup.
     unsafe {
@@ -46,6 +54,9 @@ pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
         std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
         // Each tab is its own connection (see cdp.rs); they share one live profile.
         std::env::set_var("OBSCURA_CDP_SHARED_PROFILE", "1");
+        // The engine's own tracker list would block behind the shield button's back (no badge,
+        // no "Off for this site"); the ad blocker decides alone.
+        std::env::set_var("OBSCURA_BLOCK_TRACKERS", "0");
     }
     obscura_js::set_v8_flags(V8_FLAGS);
     #[cfg(windows)]
@@ -71,7 +82,7 @@ pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
                         0,
                         "127.0.0.1",
                         None,
-                        false,
+                        stealth,
                         None,
                         false,
                         storage_dir,

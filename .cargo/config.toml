@@ -7,3 +7,6 @@ target-dir = "C:/cargo-target/rbrowser"
 [env]
 # bindgen (V8 build) needs libclang.
 LIBCLANG_PATH = { value = "C:\\Program Files\\LLVM\\bin", force = false }
+# BoringSSL (chrome-network feature) builds with CMake; its auto-detection can pick a Visual
+# Studio generator CMake does not know.
+CMAKE_GENERATOR = { value = "Visual Studio 17 2022", force = false }

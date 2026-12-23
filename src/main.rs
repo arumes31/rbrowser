@@ -13,7 +13,8 @@ fn main() -> eframe::Result {
     if let Some(dir) = &storage {
         let _ = std::fs::create_dir_all(dir);
     }
-    let started = engine::start(storage);
+    let chrome_network = rbrowser::settings::Settings::open(profile.as_deref()).chrome_like_network;
+    let started = engine::start_with(storage, chrome_network);
     // `rbrowser file.xpi` / `file.user.js` (or "Open with") installs the add-on; anything else is a URL.
     let arg = std::env::args().nth(1);
     let install = arg.as_ref().map(std::path::PathBuf::from).filter(|p| {
