@@ -5437,6 +5437,38 @@ mod tests {
     }
 
     #[test]
+    fn event_fields_have_prototype_accessors() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const call = Function.prototype.bind.bind(Function.prototype.call);
+            const type = call(Object.getOwnPropertyDescriptor(Event.prototype, 'type').get);
+            const button = call(Object.getOwnPropertyDescriptor(MouseEvent.prototype, 'button').get);
+            const name = call(Object.getOwnPropertyDescriptor(File.prototype, 'name').get);
+            const e = new MouseEvent('click', { button: 2, bubbles: true });
+            let seen = '';
+            document.body.addEventListener('click', (ev) => { seen = type(ev) + ev.target.localName; ev.cancelBubble = true; });
+            document.querySelector('p').dispatchEvent(e);
+            const c = new CustomEvent('c', { detail: 7 });
+            c.initEvent('d', false, false);
+            return [type(e), button(e), e.type, seen, e.cancelBubble, name(new File([], 'f.txt')), c.type, c.detail, Object.keys(e).includes('type')].join();
+        })()"#).unwrap(), serde_json::json!("click,2,click,clickp,true,f.txt,d,7,true"));
+    }
+
+    #[test]
+    fn submit_event_carries_the_submitter_and_request_fields_have_accessors() {
+        let mut rt = setup_runtime("<form action='javascript:void 0'><button id=b>go</button></form>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            let got = '';
+            const f = document.querySelector('form');
+            f.addEventListener('submit', (e) => { got = e.constructor.name + ':' + (e.submitter && e.submitter.id); e.preventDefault(); });
+            f.requestSubmit(document.getElementById('b'));
+            const url = Object.getOwnPropertyDescriptor(Request.prototype, 'url').get;
+            const status = Object.getOwnPropertyDescriptor(Response.prototype, 'status').get;
+            return [got, url.call(new Request('https://example.com/a')), status.call(new Response('', { status: 201 }))].join();
+        })()"#).unwrap(), serde_json::json!("SubmitEvent:b,https://example.com/a,201"));
+    }
+
+    #[test]
     fn interface_members_are_own_properties_of_their_interface() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {

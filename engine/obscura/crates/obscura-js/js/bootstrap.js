@@ -5896,7 +5896,7 @@ class Element extends Node {
         );
       }
     }
-    const cancelled = !this.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    const cancelled = !this.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null }));
     if (cancelled) return;
     this._navigateSubmit(submitter);
   }
@@ -13107,6 +13107,8 @@ globalThis.Event = class Event {
   // A read-only prototype accessor, as in browsers, so a page (or Playwright's
   // page.clock) can redefine Event.prototype.timeStamp.
   get timeStamp() { return this._timeStamp; }
+  get cancelBubble() { return this._propagationStopped; }
+  set cancelBubble(v) { if (v) this._propagationStopped = true; }
   preventDefault() { if (this.cancelable) this.defaultPrevented=true; } stopPropagation(){ this._propagationStopped=true; } stopImmediatePropagation(){ this._propagationStopped=true; this._immediatePropagationStopped=true; }
   initEvent(type,bubbles,cancelable) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'initEvent' on 'Event': 1 argument required, but only 0 present.");
@@ -13333,8 +13335,13 @@ globalThis.ProgressEvent = class ProgressEvent extends Event {
     this.total = i.total != null ? Number(i.total) : 0;
   }
 };
-globalThis.ClipboardEvent = class extends Event {};
-globalThis.SubmitEvent = class extends Event {};
+// rbrowser: clipboardData and submitter from the init dictionary.
+globalThis.ClipboardEvent = class ClipboardEvent extends Event {
+  constructor(t, o = {}) { super(t, o); this.clipboardData = o.clipboardData || null; }
+};
+globalThis.SubmitEvent = class SubmitEvent extends Event {
+  constructor(t, o = {}) { super(t, o); this.submitter = o.submitter || null; }
+};
 
 // ToggleEvent backs the popover beforetoggle/toggle events. oldState and
 // newState are "open"/"closed". These events do not bubble; beforetoggle is
@@ -16354,15 +16361,16 @@ SVGAnimatedString.prototype._read = function() {
   if (v === null && this._fallback) v = this._el.getAttribute(this._fallback);
   return v == null ? '' : v;
 };
-Object.defineProperty(SVGAnimatedString.prototype, 'baseVal', {
-  get() { return this._read(); },
-  set(v) { this._el.setAttribute(this._attr, String(v)); },
-  configurable: true, enumerable: true,
-});
-Object.defineProperty(SVGAnimatedString.prototype, 'animVal', {
-  get() { return this._read(); },
-  configurable: true, enumerable: true,
-});
+// rbrowser: named accessors marked native, now that SVGAnimatedString is a global.
+Object.defineProperties(SVGAnimatedString.prototype, Object.getOwnPropertyDescriptors({
+  get baseVal() { return this._read(); },
+  set baseVal(v) { this._el.setAttribute(this._attr, String(v)); },
+  get animVal() { return this._read(); },
+}));
+for (const k of ['baseVal', 'animVal']) {
+  const d = Object.getOwnPropertyDescriptor(SVGAnimatedString.prototype, k);
+  _markNative(d.get); if (d.set) _markNative(d.set);
+}
 Object.defineProperty(SVGAnimatedString.prototype, Symbol.toStringTag, { value: 'SVGAnimatedString', configurable: true });
 _markNative(SVGAnimatedString);
 
@@ -22809,6 +22817,46 @@ if (typeof globalThis.SVGAnimatedString !== 'function') globalThis.SVGAnimatedSt
 if (typeof globalThis.WebKitCSSMatrix !== 'function' && typeof globalThis.DOMMatrix === 'function') globalThis.WebKitCSSMatrix = globalThis.DOMMatrix;
 if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMutationObserver = globalThis.MutationObserver;
 
+// rbrowser: event and File fields are own data properties of each instance, but Chrome has them
+// as prototype accessors, and code takes Object.getOwnPropertyDescriptor(Event.prototype, 'type')
+// .get to call later (Shopify's exit interstitial threw "type is not defined"). Give each such
+// field a prototype accessor that reads the instance's own value; the setter makes the own data
+// property, so the constructors' assignments keep working.
+(function _eventFieldAccessors() {
+  const own = Object.prototype.hasOwnProperty;
+  const expose = (C, sample) => {
+    for (const k of Object.keys(sample)) {
+      if (k[0] === '_' || k in C.prototype) continue;
+      const accessors = {
+        get [k]() { return own.call(this, k) ? Object.getOwnPropertyDescriptor(this, k).value : undefined; },
+        set [k](v) { Object.defineProperty(this, k, { value: v, writable: true, enumerable: true, configurable: true }); },
+      };
+      const d = Object.getOwnPropertyDescriptor(accessors, k);
+      _markNative(d.get); _markNative(d.set);
+      Object.defineProperty(C.prototype, k, { get: d.get, set: d.set, enumerable: true, configurable: true });
+    }
+  };
+  // Parents first, so a subclass only gets the fields it adds.
+  const names = Object.getOwnPropertyNames(globalThis).filter((n) => /Event$/.test(n) && typeof globalThis[n] === 'function' && globalThis[n].prototype instanceof Event || n === 'Event');
+  const depth = (C) => { let d = 0; for (let p = C.prototype; p; p = Object.getPrototypeOf(p)) d++; return d; };
+  // The event constructors read performance.now, whose clock must not start before the page does.
+  const perf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+  Object.defineProperty(globalThis, 'performance', { value: { now: () => 0, timeOrigin: 0 }, configurable: true, writable: true });
+  try {
+    for (const n of names.sort((a, b) => depth(globalThis[a]) - depth(globalThis[b]))) {
+      let sample;
+      try { sample = new globalThis[n]('x', {}); } catch (_) { continue; }
+      expose(globalThis[n], sample);
+    }
+    try { expose(File, new File([], 'x')); } catch (_) {}
+    // Field lists, not samples: a Request or Response cannot live in the snapshot.
+    expose(Request, { url: 0, method: 0, headers: 0, body: 0, mode: 0, credentials: 0, redirect: 0, referrer: 0, signal: 0, cache: 0 });
+    expose(Response, { status: 0, statusText: 0, ok: 0, headers: 0, type: 0, url: 0, redirected: 0 });
+  } finally {
+    if (perf) Object.defineProperty(globalThis, 'performance', perf); else delete globalThis.performance;
+  }
+})();
+
 // rbrowser: Chrome keeps these members on the interface named here; the engine inherits them from a
 // shared prototype (often Element), so Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,
 // 'src') was undefined and page code patching it threw. Mirror the inherited descriptor onto the
@@ -22846,6 +22894,12 @@ if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMu
         const get = Object.getOwnPropertyDescriptor({ get [key]() { return value; } }, key).get;
         _markNative(get);
         Object.defineProperty(NP, key, { get, set: undefined, enumerable: true, configurable: true });
+      } else if (d.get) {
+        // Named, so the getter prints as "function get userAgent() { [native code] }".
+        const inner = d.get;
+        const get = Object.getOwnPropertyDescriptor({ get [key]() { return inner.call(this); } }, key).get;
+        _markNative(get);
+        Object.defineProperty(NP, key, { get, set: d.set, enumerable: true, configurable: true });
       } else {
         Object.defineProperty(NP, key, { ...d, enumerable: d.enumerable !== false, configurable: true });
       }

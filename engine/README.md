@@ -67,3 +67,10 @@ Every change is marked with an `rbrowser:` comment.
   `WeakMap`, `WeakSet`, `WeakRef` and `Promise`, so a page replacing them with polyfills does not
   break attributes, events and animation frames (work24.go.kr).
 - **Globals** (`bootstrap.js`): `SVGAnimatedString`, `WebKitCSSMatrix` and `WebKitMutationObserver`.
+- **Event, File, Request and Response fields as prototype accessors** (`bootstrap.js`): the
+  fields stay own data properties of each instance, but `Event.prototype`, `MouseEvent.prototype`,
+  `File.prototype`, `Request.prototype` etc. also carry accessors for them, so code that takes
+  `Object.getOwnPropertyDescriptor(Event.prototype, 'type').get` works (Shopify's exit
+  interstitial, Transcend airgap.js). `Event.prototype.cancelBubble`; `SubmitEvent.submitter`
+  and `ClipboardEvent.clipboardData` from the init dictionary; `requestSubmit` fires a
+  `SubmitEvent`.
