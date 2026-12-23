@@ -642,6 +642,12 @@ pub fn take_raw_screencast_frame(id: u64) -> Option<std::sync::Arc<image::RgbaIm
     frames.remove(at).map(|(_, f)| f)
 }
 
+/// rbrowser: composited frames nobody took yet (for leak checks).
+#[cfg(feature = "render")]
+pub fn raw_screencast_frames_waiting() -> usize {
+    RAW_FRAMES.lock().map_or(0, |f| f.len())
+}
+
 #[cfg(feature = "render")]
 fn put_raw_screencast_frame(frame: std::sync::Arc<image::RgbaImage>) -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

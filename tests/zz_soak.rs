@@ -165,21 +165,24 @@ ms.addEventListener('sourceopen', async () => {
   const vb = ms.addSourceBuffer('video/mp4; codecs="avc1.4D401F"');
   const ab = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
   const wait = (sb, start) => new Promise((ok, bad) => { sb.addEventListener('updateend', ok, { once: true }); sb.addEventListener('error', bad, { once: true }); start(); });
-  let copy = 0, busy = false;
+  let copy = 0, busy = false, L = M.duration;
   const feed = async () => {
     for (const [sb, list] of [[vb, data.v], [ab, data.a]]) {
-      sb.timestampOffset = copy * M.duration;
+      sb.timestampOffset = copy * L;
       for (const d of list) await wait(sb, () => sb.appendBuffer(d));
     }
     copy++; st.appends++;
   };
-  await feed(); await feed();
+  await feed();
+  // A copy is as long as its longest track: shorter offsets would overlap the previous copy.
+  st.copy = [vb.buffered.end(0), ab.buffered.end(0)]; L = Math.max(...st.copy);
+  await feed();
   v.play().catch((e) => st.errors.push('play: ' + e));
   setInterval(async () => {
     if (busy) return; busy = true;
     try {
       const end = vb.buffered.length ? vb.buffered.end(vb.buffered.length - 1) : 0;
-      if (end - v.currentTime < M.duration * 1.5) await feed();
+      if (end - v.currentTime < L * 1.5) await feed();
       if (REMOVE && v.currentTime > 30) {
         for (const sb of [vb, ab]) if (sb.buffered.length && sb.buffered.start(0) < v.currentTime - 25) await wait(sb, () => sb.remove(0, v.currentTime - 20));
         st.removes++;
@@ -399,7 +402,8 @@ fn sample(extra: Value) -> Value {
     let c = counters();
     let mut v = json!({ "ws_mb": c.ws_mb, "commit_mb": c.commit_mb, "threads": c.threads, "handles": c.handles,
         "players": rbrowser::media_backend::live_players(),
-        "sounds": rbrowser_media::audio::output().map(|m| m.playing()) });
+        "sounds": rbrowser_media::audio::output().map(|m| m.playing()),
+        "raw_frames": obscura_cdp::raw_screencast_frames_waiting() });
     if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
         o.extend(e);
     }
@@ -424,6 +428,8 @@ fn soak_cycles() {
     let (mut not_ready, mut not_closed) = (0u64, 0u64);
     let mut missing: HashMap<String, u64> = HashMap::new();
     let mut ms_sum = 0.0;
+    // Where a cycle's time goes: opening, until the page is ready, closing; and an idle ping.
+    let mut phase = [0.0f64; 4];
     let nav_tab = nav.then(|| d.open(&format!("{base}/plain"), true));
     sample(json!({ "cycle": 0, "page": page, "nav": nav }));
     for i in 1..=cycles {
@@ -437,6 +443,8 @@ fn soak_cycles() {
             }
             None => d.open(&url, true),
         };
+        phase[0] += t.elapsed().as_secs_f64() * 1000.0;
+        let t_ready = Instant::now();
         let marker = if url.contains("/plain") { "plain" } else { page.as_str() };
         let ok = d.wait_true(&tab, &format!("document.title === '{marker}' && location.search === '?{i}' && ({READY})"), Duration::from_secs(15));
         if !ok {
@@ -445,16 +453,21 @@ fn soak_cycles() {
                 *missing.entry(m.as_str().unwrap_or("?").to_string()).or_default() += 1;
             }
         }
+        phase[1] += t_ready.elapsed().as_secs_f64() * 1000.0;
         // A heavy page lives a little: timers, the worker and the video run.
         d.idle(Duration::from_millis(env("SOAK_DWELL_MS", 300)));
+        phase[3] += d.ping(&tab, Duration::from_secs(30)).unwrap_or(30_000.0);
+        let t_close = Instant::now();
         if nav_tab.is_none() && !d.close(tab) {
             not_closed += 1;
         }
+        phase[2] += t_close.elapsed().as_secs_f64() * 1000.0;
         ms_sum += t.elapsed().as_secs_f64() * 1000.0;
         if i % every == 0 {
             d.idle(Duration::from_millis(500));
-            let s = sample(json!({ "cycle": i, "cycle_ms": (ms_sum / every as f64).round(), "not_ready": not_ready, "not_closed": not_closed, "missing": missing, "exceptions": d.exceptions }));
+            let s = sample(json!({ "cycle": i, "cycle_ms": (ms_sum / every as f64).round(), "open_ready_close_ping_ms": phase.map(|p| (p / every as f64).round()), "not_ready": not_ready, "not_closed": not_closed, "missing": missing, "exceptions": d.exceptions }));
             ms_sum = 0.0;
+            phase = [0.0; 4];
             if i >= warmup {
                 points.push((i as f64, s["commit_mb"].as_f64().unwrap(), s["ws_mb"].as_f64().unwrap(), s["handles"].as_f64().unwrap()));
             }
@@ -481,7 +494,6 @@ fn soak_tabs() {
     assert!(d.wait_true(&busy_tab, READY, Duration::from_secs(15)));
     d.idle(Duration::from_secs(2));
     let base_c = counters();
-    sample(json!({ "tabs": 2, "phase": "base" }));
     let mut tabs: Vec<Tab> = Vec::new();
     let mut site_i = 0;
     let lat = |d: &mut Driver, tab: &Tab, n: usize| -> Value {
@@ -496,6 +508,8 @@ fn soak_tabs() {
         }
         json!({ "p50": percentile(&mut v, 0.5).round(), "p95": percentile(&mut v, 0.95).round(), "max": percentile(&mut v, 1.0).round(), "timeouts": lost })
     };
+    let base_lat = lat(&mut d, &idle_tab, 30);
+    sample(json!({ "tabs": 0, "phase": "base", "lat_idle_ms": base_lat }));
     for &n in &counts {
         let t = Instant::now();
         while tabs.len() < n {
@@ -535,6 +549,14 @@ fn soak_tabs() {
             "per_tab_ws_mb": ((c.ws_mb - base_c.ws_mb) / n as f64 * 10.0).round() / 10.0,
             "lat_idle_ms": idle, "lat_busy_timers_ms": timers, "frames": d.frames }));
     }
+    let n = tabs.len();
+    let mut not_closed = 0;
+    for tab in tabs {
+        not_closed += !d.close(tab) as u32;
+    }
+    d.idle(Duration::from_secs(5));
+    let c = counters();
+    sample(json!({ "phase": "closed", "closed": n, "not_closed": not_closed, "commit_over_base_mb": ((c.commit_mb - base_c.commit_mb) * 10.0).round() / 10.0, "threads_over_base": c.threads as i64 - base_c.threads as i64, "handles_over_base": c.handles as i64 - base_c.handles as i64 }));
     // An endless loop in one tab: does every tab stop answering, and does the loop get stopped?
     let looping = d.send("Runtime.evaluate", json!({ "expression": "while (true) {}" }), Some(&busy_tab.session));
     d.wanted.insert(looping);
@@ -545,21 +567,16 @@ fn soak_tabs() {
     let busy_back = d.ping(&busy_tab, Duration::from_secs(30));
     sample(json!({ "phase": "endless_loop", "idle_tab_answer_ms": first.map(f64::round), "loop_ended_after_ms": t.elapsed().as_millis() as u64,
         "loop_reply": loop_reply.map(|v| v.get("error").cloned().unwrap_or(v["result"]["exceptionDetails"]["text"].clone())), "busy_tab_answers_ms": busy_back.map(f64::round) }));
-    // Same from a page timer (no CDP command to bound it).
+    if busy_back.is_none() {
+        return; // the engine does not answer any more
+    }
+    // Same from a page timer (no CDP command to bound it). Last: it may never end.
     d.eval(&busy_tab, "setTimeout(() => { while (true) {} }, 0); 1", Duration::from_secs(10));
     d.idle(Duration::from_millis(200));
     let t = Instant::now();
     let first = d.ping(&idle_tab, Duration::from_secs(90));
     let busy_back = d.ping(&busy_tab, Duration::from_secs(30));
     sample(json!({ "phase": "endless_timer", "idle_tab_answer_ms": first.map(f64::round), "waited_ms": t.elapsed().as_millis() as u64, "busy_tab_answers_ms": busy_back.map(f64::round) }));
-    let n = tabs.len();
-    let mut not_closed = 0;
-    for tab in tabs {
-        not_closed += !d.close(tab) as u32;
-    }
-    d.idle(Duration::from_secs(5));
-    let c = counters();
-    sample(json!({ "phase": "closed", "closed": n, "not_closed": not_closed, "commit_over_base_mb": ((c.commit_mb - base_c.commit_mb) * 10.0).round() / 10.0, "threads_over_base": c.threads as i64 - base_c.threads as i64, "handles_over_base": c.handles as i64 - base_c.handles as i64 }));
 }
 
 const VIDEO_STATE: &str = "(() => { const v = document.querySelector('video'); if (!v) return { none: true, title: document.title.slice(0, 60) };
@@ -581,10 +598,12 @@ fn soak_video() {
     // A 60 Hz consumer of the video layer, as the window's paint loop.
     let layer = Arc::new(AtomicU64::new(0));
     let shown = Arc::new(Mutex::new((0u64, i64::MIN, Duration::ZERO, Instant::now())));
+    let ticks = Arc::new(AtomicU64::new(0));
     {
-        let (layer, shown) = (layer.clone(), shown.clone());
+        let (layer, shown, ticks) = (layer.clone(), shown.clone(), ticks.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_micros(16_667));
+            ticks.fetch_add(1, Ordering::Relaxed);
             let Some(p) = rbrowser::media_backend::layer_picture(layer.load(Ordering::Relaxed)) else { continue };
             let mut s = shown.lock().unwrap();
             if p.pts_us != s.1 {
@@ -602,7 +621,7 @@ fn soak_video() {
     sample(json!({ "url": url, "playing": playing, "after_s": started.elapsed().as_secs() }));
     let t0 = Instant::now();
     let mut first_t: Option<f64> = None;
-    let (mut last_pics, mut last_at) = (0u64, Instant::now());
+    let (mut last_pics, mut last_at, mut last_ticks) = (0u64, Instant::now(), 0u64);
     let mut stalls = 0;
     let mut last_t = -1.0;
     let mut points = Vec::new();
@@ -631,9 +650,12 @@ fn soak_video() {
             s.2 = Duration::ZERO;
             (s.0, g)
         };
-        let fps = (pics - last_pics) as f64 / last_at.elapsed().as_secs_f64();
-        (last_pics, last_at) = (pics, Instant::now());
-        let s = sample(json!({ "min": (wall / 6.0).round() / 10.0, "pics_per_s": (fps * 10.0).round() / 10.0, "max_picture_gap_ms": max_gap.as_millis() as u64,
+        let secs = last_at.elapsed().as_secs_f64();
+        let fps = (pics - last_pics) as f64 / secs;
+        // The consumer's own rate: low with low fps means the host is busy, not the decoder.
+        let tick_hz = (ticks.load(Ordering::Relaxed) - last_ticks) as f64 / secs;
+        (last_pics, last_at, last_ticks) = (pics, Instant::now(), ticks.load(Ordering::Relaxed));
+        let s = sample(json!({ "min": (wall / 6.0).round() / 10.0, "pics_per_s": (fps * 10.0).round() / 10.0, "poll_hz": tick_hz.round(), "max_picture_gap_ms": max_gap.as_millis() as u64,
             "drift_s": t.zip(first_t).map(|(t, f)| ((t - wall - f) * 100.0).round() / 100.0), "stalled_samples": stalls,
             "ping_ms": ping.map(f64::round), "layer": layer.load(Ordering::Relaxed), "frames": d.frames, "video": st }));
         points.push((wall / 60.0, s["commit_mb"].as_f64().unwrap()));
