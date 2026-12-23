@@ -12388,13 +12388,14 @@ class CustomElementRegistry {
     if (this._defining) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': operation is not supported while a definition is in progress", "NotSupportedError");
     if (this._registry.has(name)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the name \"" + name + "\" has already been used with this registry", "NotSupportedError");
     if (this._byCtor.has(cls)) throw new DOMException("Failed to execute 'define' on 'CustomElementRegistry': the constructor has already been used with this registry", "NotSupportedError");
+    // rbrowser: "element definition is running" covers only reading the class (spec step 14);
+    // upgrades run after it, so a connectedCallback may define further elements (stern.de threw).
     this._defining = true;
-    try {
-      const observed = _observedAttributesOf(cls);
-      this._byCtor.set(cls, name);
-      if (observed) this._observedAttributes.set(name, observed);
-      this._defineInner(name, cls, opts);
-    } finally { this._defining = false; }
+    let observed;
+    try { observed = _observedAttributesOf(cls); } finally { this._defining = false; }
+    this._byCtor.set(cls, name);
+    if (observed) this._observedAttributes.set(name, observed);
+    this._defineInner(name, cls, opts);
   }
   _defineInner(name, cls, opts) {
     this._registry.set(name, cls);

@@ -5437,6 +5437,21 @@ mod tests {
     }
 
     #[test]
+    fn custom_element_upgrade_may_define_more_elements() {
+        let mut rt = setup_runtime("<x-outer></x-outer>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const seen = [];
+            customElements.define('x-outer', class extends HTMLElement {
+                connectedCallback() {
+                    customElements.define('x-inner', class extends HTMLElement {});
+                    seen.push('outer connected, inner ' + !!customElements.get('x-inner'));
+                }
+            });
+            return seen.join();
+        })()"#).unwrap(), serde_json::json!("outer connected, inner true"));
+    }
+
+    #[test]
     fn html_document_xpath_evaluator_and_service_worker_registration_exist() {
         let mut rt = setup_runtime("<div id='d'><b>x</b><b>y</b></div>");
         assert_eq!(rt.evaluate(r#"(() => {

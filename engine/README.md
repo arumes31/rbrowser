@@ -48,3 +48,5 @@ Every change is marked with an `rbrowser:` comment.
 - **HTMLDocument, XPathEvaluator** (`bootstrap.js`): the live document is an `HTMLDocument`;
   `XPathEvaluator`, `XPathExpression` and `document.createExpression` wrap `document.evaluate`;
   `navigator.serviceWorker.getRegistration` exists. Found by the 10,000-site crawl.
+- **customElements.define** (`bootstrap.js`): the "definition is running" guard covers only
+  reading the class, so an upgrade's `connectedCallback` may define further elements.

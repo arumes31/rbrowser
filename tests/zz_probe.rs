@@ -42,6 +42,7 @@ fn probe() {
         });
     }
     let net = std::env::var("PROBE_NET").ok();
+    let errors = std::env::var("PROBE_ERRORS").is_ok();
     let started = Instant::now();
     let mut wait = |id: u64, last: &mut Option<cdp::Frame>, frames: &mut usize, until: Instant| -> Value {
         while Instant::now() < until {
@@ -59,6 +60,15 @@ fn probe() {
                     println!("net {:?} {} {} {}", started.elapsed(), v["method"], p["request"]["url"].as_str().or(p["response"]["url"].as_str()).unwrap_or("").chars().take(110).collect::<String>(), p["response"]["status"].as_i64().map(|s| s.to_string()).or(p["errorText"].as_str().map(String::from)).unwrap_or_default());
                     if let Some(body) = p["request"]["postData"].as_str() { println!("    postData {}", body.chars().take(3000).collect::<String>()); }
                 }
+                // PROBE_ERRORS=1: uncaught exceptions with where they were thrown, and console errors.
+                Ok(Incoming::Msg(v)) if errors && v["method"] == "Runtime.exceptionThrown" => {
+                    let d = &v["params"]["exceptionDetails"];
+                    let text = d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("?");
+                    println!("exception {}:{}:{} {}", d["url"].as_str().unwrap_or(""), d["lineNumber"], d["columnNumber"], text.chars().take(600).collect::<String>());
+                }
+                Ok(Incoming::Msg(v)) if errors && v["method"] == "Runtime.consoleAPICalled" && v["params"]["type"] == "error" => {
+                    println!("console.error {}", v["params"]["args"].to_string().chars().take(600).collect::<String>());
+                }
                 Ok(Incoming::Closed(e)) => panic!("closed: {e}"),
                 _ => {}
             }
@@ -74,6 +84,9 @@ fn probe() {
     cdp.send("Page.enable", json!({}), s);
     if net.is_some() {
         cdp.send("Network.enable", json!({}), s);
+    }
+    if errors {
+        cdp.send("Runtime.enable", json!({}), s);
     }
     cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
     if std::env::var("PROBE_NOCAST").is_err() {
