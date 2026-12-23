@@ -1,5 +1,8 @@
 "use strict";
 (function () {
+// rbrowser: the engine's own collections and promises. Pages that replace window.Map/Set/Promise
+// with polyfills (work24.go.kr) broke every internal Map and with it attributes and rAF.
+const { Map, Set, WeakMap, WeakSet, WeakRef, Promise } = globalThis;
 
 // deno_core installs its privileged bridge in the page's V8 context. Capture
 // it in this private bootstrap closure. The host removes the public global

@@ -63,3 +63,6 @@ Every change is marked with an `rbrowser:` comment.
   mirrored there from the shared prototype the engine defines them on; `navigator`'s members move
   to `Navigator.prototype` (`Object.keys(navigator)` is empty, as in Chrome). Scripts that wrap
   these descriptors threw on undefined (patreon.com, rbc.ua, skechers.com, hse.de).
+- **Own intrinsics** (`bootstrap.js`): the bootstrap scope keeps the original `Map`, `Set`,
+  `WeakMap`, `WeakSet`, `WeakRef` and `Promise`, so a page replacing them with polyfills does not
+  break attributes, events and animation frames (work24.go.kr).

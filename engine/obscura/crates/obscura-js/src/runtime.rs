@@ -5467,6 +5467,21 @@ mod tests {
     }
 
     #[test]
+    fn page_polyfills_of_map_and_set_do_not_break_the_dom() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            window.Map = function Map() {}; window.Set = function Set() {}; window.WeakMap = function WeakMap() {};
+            const d = document.createElement('div');
+            d.setAttribute('data-a', '1');
+            d.className = 'k';
+            document.body.appendChild(d);
+            requestAnimationFrame(() => {});
+            d.addEventListener('click', () => {});
+            return d.getAttribute('data-a') + document.querySelectorAll('.k').length + d.outerHTML;
+        })()"#).unwrap(), serde_json::json!("11<div data-a=\"1\" class=\"k\"></div>"));
+    }
+
+    #[test]
     fn navigator_members_live_on_navigator_prototype() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {
