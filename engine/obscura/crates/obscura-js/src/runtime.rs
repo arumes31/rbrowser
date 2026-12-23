@@ -5437,6 +5437,13 @@ mod tests {
     }
 
     #[test]
+    fn navigator_has_the_legacy_app_constants() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => { let r; with (navigator) { r = [appName, appCodeName, vendorSub === ''].join(); } return r; })()"#).unwrap(),
+            serde_json::json!("Netscape,Mozilla,true"));
+    }
+
+    #[test]
     fn constructing_a_defined_custom_element_creates_it() {
         let mut rt = setup_runtime("<div id='host'></div>");
         assert_eq!(rt.evaluate(r#"(() => {

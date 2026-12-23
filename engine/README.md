@@ -52,3 +52,7 @@ Every change is marked with an `rbrowser:` comment.
   reading the class, so an upgrade's `connectedCallback` may define further elements.
 - **new on a custom element class** (`bootstrap.js`): `new C()` for a defined element creates
   that element; it was a node without a name, so `attachInternals` threw (colab.research.google.com).
+- **Classic script encoding** (`obscura-net/src/encoding.rs`, `page.rs`, `bootstrap.js`): BOM, then
+  the Content-Type charset, then the document's encoding; scripts of Shift_JIS pages without a
+  charset were decoded as UTF-8 and threw SyntaxErrors. The engine workspace's reqwest gets `http2`.
+- **navigator.appName/appCodeName/vendorSub** (`bootstrap.js`): "Netscape", "Mozilla", "".

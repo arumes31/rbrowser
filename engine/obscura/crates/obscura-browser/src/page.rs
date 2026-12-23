@@ -3429,7 +3429,8 @@ impl Page {
             }
             // Script bodies: only the HTTP Content-Type charset matters
             // (no in-band meta-charset for JS).
-            let code = obscura_net::decode_non_html(&resp.body, resp.content_type());
+            // rbrowser: without a charset the document's encoding applies.
+            let code = obscura_net::decode_classic_script(&resp.body, resp.content_type(), &self.encoding);
             fetched.insert(idx, (url, code, resp, intercepted));
         }
 

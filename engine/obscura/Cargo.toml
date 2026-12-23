@@ -48,7 +48,8 @@ tokio-tungstenite = "0.26"
 # (obscura-net/src/cookies.rs) and never uses reqwest's cookie store. Pulling
 # it in only added the cookie/cookie_store crates, and cookie 0.18.1's blanket
 # From impl fails to compile under coherence on some toolchains (issue #295).
-reqwest = { version = "0.12", features = ["gzip", "brotli", "deflate", "rustls-tls", "socks"], default-features = false }
+# rbrowser: http2, which rBrowser turns on anyway, so http2_max_header_list_size builds here too.
+reqwest = { version = "0.12", features = ["gzip", "brotli", "deflate", "rustls-tls", "socks", "http2"], default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 url = "2.5.9"

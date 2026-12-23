@@ -20,7 +20,7 @@ pub use cookies::{
     canonical_domain, default_cookie_path, same_site, CookieInfo, CookieJar, SameSiteContext,
 };
 pub use encoding::{
-    decode_non_html, decode_response, decode_response_with_name, decode_with_label, label_name,
+    decode_classic_script, decode_non_html, decode_response, decode_response_with_name, decode_with_label, label_name,
     url_encode_query,
 };
 pub use robots::RobotsCache;

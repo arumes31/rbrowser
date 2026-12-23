@@ -433,6 +433,14 @@ async function __fetchDynClassicScript(task) {
       throw new Error('HTTP ' + (parsed.status || 0));
     }
     body = parsed.body;
+    // rbrowser: decode with the Content-Type charset, else the document's encoding (the op's
+    // text is UTF-8); a Shift_JIS page's scripts were SyntaxErrors.
+    const ct = (parsed.headers && (parsed.headers['content-type'] || parsed.headers['Content-Type'])) || '';
+    const charset = /charset\s*=\s*"?([^";\s]+)/i.exec(ct);
+    const label = (charset && charset[1]) || (globalThis.document && document.characterSet) || 'UTF-8';
+    if (parsed.bodyBase64 && !/^utf-?8$/i.test(label)) {
+      try { body = new TextDecoder(label).decode(_base64ToUint8Array(parsed.bodyBase64)); } catch (_) {}
+    }
   }
   return body;
 }
@@ -9488,6 +9496,10 @@ globalThis.navigator = {
   }
 
   defGetter('webdriver', function() { return false; });
+  // rbrowser: the legacy constants every browser still has (with (navigator) { appName } threw).
+  defGetter('appName', function() { return "Netscape"; });
+  defGetter('appCodeName', function() { return "Mozilla"; });
+  defGetter('vendorSub', function() { return ""; });
   defGetter('userAgent', function() {
     return globalThis.__obscura_ua ||
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +

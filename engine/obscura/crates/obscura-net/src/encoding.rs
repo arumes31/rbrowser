@@ -243,6 +243,18 @@ pub fn decode_non_html(bytes: &[u8], content_type_header: Option<&str>) -> Strin
     cow.into_owned()
 }
 
+/// rbrowser: a classic script's encoding per HTML: a BOM, then the Content-Type charset, then the
+/// document's encoding (scripts of a Shift_JIS page without a charset are Shift_JIS), then UTF-8.
+pub fn decode_classic_script(bytes: &[u8], content_type_header: Option<&str>, document_encoding: &str) -> String {
+    let encoding = content_type_header
+        .and_then(charset_from_content_type)
+        .and_then(|name| Encoding::for_label(name.as_bytes()))
+        .or_else(|| Encoding::for_label(document_encoding.as_bytes()))
+        .unwrap_or(UTF_8);
+    let (cow, _, _) = encoding.decode(bytes);
+    cow.into_owned()
+}
+
 /// Resolve the encoding to use for an HTML response, mirroring the HTML5
 /// detection order. Returns the encoding and a tag describing where it was
 /// picked from (for logging / tests).
@@ -692,6 +704,17 @@ mod tests {
         let bytes = br#"var x = '<meta charset="gbk">'; // not the real charset"#;
         let s = decode_non_html(bytes, Some("application/javascript"));
         assert!(s.contains("<meta charset="));
+    }
+
+    #[test]
+    fn classic_scripts_fall_back_to_the_document_encoding() {
+        // "\u{3042}" (HIRAGANA A) is 82 A0 in Shift_JIS.
+        let bytes = b"var a = '\x82\xa0';";
+        assert_eq!(decode_classic_script(bytes, Some("application/javascript"), "Shift_JIS"), "var a = '\u{3042}';");
+        assert_eq!(decode_classic_script(bytes, Some("application/javascript"), "windows-31j"), "var a = '\u{3042}';");
+        // The header wins over the document, a BOM over both.
+        assert_eq!(decode_classic_script("var a = 'é';".as_bytes(), Some("text/javascript; charset=utf-8"), "Shift_JIS"), "var a = 'é';");
+        assert_eq!(decode_classic_script(b"\xef\xbb\xbfvar a = '\xc3\xa9';", Some("text/javascript"), "Shift_JIS"), "var a = 'é';");
     }
 
     #[test]
