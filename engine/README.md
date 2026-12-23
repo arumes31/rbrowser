@@ -109,3 +109,6 @@ Every change is marked with an `rbrowser:` comment.
 - **Window prototype chain, isSecureContext** (`bootstrap.js`): `window`'s first prototype is
   `Window.prototype` (`[object Window]`), then `WindowProperties`, then `EventTarget.prototype`.
   `isSecureContext` (https, wss, file, about and localhost) and `crossOriginIsolated` (false) exist.
+- **document.forms, images, links, scripts are HTMLCollections** (`bootstrap.js`): named access
+  works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
+  (jugandoonline.com.ar threw reading 'submit' of undefined).

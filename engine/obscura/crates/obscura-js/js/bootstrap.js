@@ -7464,10 +7464,12 @@ class Document extends Node {
     if (!this._styleSheetList) this._styleSheetList = new StyleSheetList(this);
     return this._styleSheetList;
   }
-  get forms() { return this.querySelectorAll("form"); }
-  get images() { return this.querySelectorAll("img"); }
-  get links() { return this.querySelectorAll("a[href], area[href]"); }
-  get scripts() { return this.querySelectorAll("script"); }
+  // rbrowser: HTMLCollections, so named access works: ASP.NET WebForms pages run
+  // theForm = document.forms['form1'] for <form id="form1">, and it was undefined.
+  get forms() { return HTMLCollection._from(this.querySelectorAll("form")); }
+  get images() { return HTMLCollection._from(this.querySelectorAll("img")); }
+  get links() { return HTMLCollection._from(this.querySelectorAll("a[href], area[href]")); }
+  get scripts() { return HTMLCollection._from(this.querySelectorAll("script")); }
   get cookie() {
     // A document without a browsing context is cookie-averse.
     if (this._detached) return "";

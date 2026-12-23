@@ -5528,6 +5528,15 @@ mod tests {
     }
 
     #[test]
+    fn document_forms_has_named_access() {
+        let mut rt = setup_runtime("<form id=form1></form><form name=login></form><img id=logo><script id=s></script>");
+        assert_eq!(rt.evaluate(r#"[document.forms['form1'] === document.getElementById('form1'), document.forms.login.getAttribute('name'),
+            document.forms.namedItem('form1').id, document.forms.length, document.forms instanceof HTMLCollection,
+            document.images.logo.id, document.scripts.s.id, document.forms.missing].join()"#).unwrap(),
+            serde_json::json!("true,login,form1,2,true,logo,s,"));
+    }
+
+    #[test]
     fn navigation_api_event_interfaces_exist() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {
