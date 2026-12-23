@@ -60,7 +60,9 @@ registry, which only works when both are on the same drive (no symlink privilege
 | Add-ons | puzzle button, `Ctrl+Shift+A` |
 | Window | drag the empty part of the tab row, double-click it to maximize, drag the edges to resize |
 
-Pages that open new windows (`target=_blank`, `window.open`) open as new tabs. Cookies (`storage\`) and bookmarks (`bookmarks.json`) are kept in the profile folder,
+Pages cannot open new windows yet: a `target=_blank` link opens in the same tab and
+`window.open` returns `null`. Cookies and localStorage (`storage\`, written when a tab closes and
+on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
 **Video and audio.** `<video>` and `<audio>` play MP4 (H.264, AAC; HEVC where Windows has a decoder) from files and through MediaSource, the way YouTube and Twitch stream, with Windows Media Foundation decoding. Sound plays through the default device and follows volume, mute and playback speed (pitch is not kept). The window draws video pictures straight from the player under the page instead of repainting the page for each picture (measured off-screen: YouTube 480p at its 30 pictures/s, Twitch 720p60 at about 55/s; not yet measured on a real display). YouTube plays in real time but stops after about 45–60 s with "Something went wrong": its server then refuses every request for more video (YouTube's stream protection, reported as `ump.spsrejectfailure`). Its attestation answer differs from a fresh Chrome profile's; whether a missing Web API or the network fingerprint causes it is not established. A comparison of the Web API surface with Chromium's fixed the deviations it found (see engine/README.md) without changing this. Twitch plays on. Long playback (`tests/zz_soak.rs`, measured off-screen): a local 720p MediaSource stream ran 30 minutes (without sound) at 30 pictures/s with no stall, and 10 minutes with sound (into a silent test output) with its clock within 0.02 s of the wall clock; a Twitch 720p60 channel ran 24 minutes (until it went offline) at about 52 of its 60 pictures/s, its clock keeping pace. A SourceBuffer keeps at most 150 MB of video and 12 MB of sound (Chromium's limits): beyond that, data more than 10 s behind the playhead is dropped, so players that never call `remove()` (hls.js keeps its whole back buffer by default) stay bounded. Not supported: WebM/VP9/AV1, encrypted media (DRM), and picture-in-picture. Videos inside iframes or under CSS opacity/transforms are painted with the page, at a lower rate.
@@ -148,8 +150,8 @@ layout of about 0.7 s each.
   are not throttled (timers and animation frames run at full rate). With 25 tabs (one third plain
   pages, one third test pages with timers and a playing video, one third local pages) a command
   to an idle tab took at most 9 ms, against up to 3.6 s when all tabs shared one thread; earlier
-  runs with real sites in a third of the tabs used about 150 MB per tab. Pages that open pages
-  (`window.open`) are not supported: it returns `null`. Closing tabs releases their players, sound and threads; about 280 MB stayed
+  runs with real sites in a third of the tabs used about 150 MB per tab. Closing tabs releases
+  their players, sound and threads; about 280 MB stayed
   committed 20 s after closing 50 tabs. The program runs on the Windows segment heap
   (`rbrowser.manifest`): with the default heap, freed video buffers stayed committed in its
   segments, and after closing 4 MediaSource video tabs memory came back to the start level only now
