@@ -760,10 +760,13 @@ pub(crate) fn queue_screencast_frame(
         let Some(state) = ctx.screencasts.get_mut(cdp_session_id) else {
             return Ok(false);
         };
+        let cast_debug = std::env::var_os("RB_CAST_DEBUG").is_some();
         if state.frames_in_flight >= MAX_SCREENCAST_FRAMES_IN_FLIGHT {
+            if cast_debug { eprintln!("cast skip: {} frames in flight", state.frames_in_flight); }
             return Ok(false);
         }
         if !force && state.not_before.is_some_and(|t| std::time::Instant::now() < t) {
+            if cast_debug { eprintln!("cast skip: not before"); }
             return Ok(false);
         }
         if !force {
@@ -863,7 +866,8 @@ pub(crate) fn queue_screencast_frame(
         (base64::engine::general_purpose::STANDARD.encode(encode_screencast_frame(&raster, &state)?), None)
     };
     if std::env::var_os("RB_CAST_DEBUG").is_some() {
-        eprintln!("cast frame: raster {:?} encode {:?}", rastered, started.elapsed() - rastered);
+        eprintln!("cast frame: raster {:?} encode {:?} generation {} url {}", rastered, started.elapsed() - rastered, activity_generation,
+            ctx.get_session_page(&attached_session).map(|page| page.url_string()).unwrap_or_default());
     }
     let Some(live) = ctx.screencasts.get_mut(cdp_session_id) else {
         return Ok(false);
@@ -3599,6 +3603,8 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Accepted sockets inherit non-blocking mode on Windows.
+                        let _ = stream.set_nonblocking(false);
                         let mut request = [0u8; 2048];
                         let _ = stream.read(&mut request);
                         observed.fetch_add(1, Ordering::SeqCst);
@@ -3648,10 +3654,9 @@ mod tests {
         .await
         .expect("navigate capture fixture");
 
-        for (index, method) in ["captureScreenshot", "startScreencast", "printToPDF"]
-            .into_iter()
-            .enumerate()
-        {
+        // rbrowser: one script adds every box. A later script would start the loads the
+        // previous capture missed, and loads now run off this thread at once.
+        for index in 0..3 {
             let asset = format!("http://{address}/capture-{index}.svg");
             let script = format!(
                 "(function(){{const box=document.createElement('div');box.setAttribute('style','width:10px;height:10px;background-image:url('+{}+')');document.body.appendChild(box);}})()",
@@ -3660,6 +3665,8 @@ mod tests {
             ctx.get_session_page_mut(&session)
                 .expect("page")
                 .evaluate(&script);
+        }
+        for method in ["captureScreenshot", "startScreencast", "printToPDF"] {
             handle(method, &json!({}), &mut ctx, &session)
                 .await
                 .unwrap_or_else(|error| panic!("{method} failed: {error}"));

@@ -414,6 +414,31 @@ fn default_navigation_timeout() -> std::time::Duration {
     navigation_timeout_from_env_value(std::env::var("OBSCURA_NAV_TIMEOUT_MS").ok().as_deref())
 }
 
+/// rbrowser: debug (RB_NAV_DEBUG): when each navigation phase ended, and scripts that ran long.
+fn nav_debug_on() -> bool {
+    std::env::var_os("RB_NAV_DEBUG").is_some()
+}
+
+thread_local!(static NAV_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+
+fn nav_debug_start() {
+    if nav_debug_on() {
+        NAV_STARTED.set(Some(std::time::Instant::now()));
+    }
+}
+
+fn nav_debug(phase: &str) {
+    if let Some(t) = NAV_STARTED.get().filter(|_| nav_debug_on()) {
+        eprintln!("nav {:>7.2}s {phase}", t.elapsed().as_secs_f32());
+    }
+}
+
+fn nav_debug_slow(what: &str, started: std::time::Instant) {
+    if nav_debug_on() && started.elapsed() > std::time::Duration::from_millis(300) {
+        nav_debug(&format!("script {:?} ran {:?}", what.chars().take(100).collect::<String>(), started.elapsed()));
+    }
+}
+
 fn navigation_timeout_from_env_value(value: Option<&str>) -> std::time::Duration {
     let milliseconds = value
         .and_then(|value| value.parse().ok())
@@ -2823,6 +2848,18 @@ impl Page {
         pending: fn(&mut ObscuraJsRuntime) -> bool,
         label: &str,
     ) -> bool {
+        let started = std::time::Instant::now();
+        let result = Self::drive_pending_scripts_inner(js, deadline, pending, label).await;
+        nav_debug_slow(&format!("<{label} scripts>"), started);
+        result
+    }
+
+    async fn drive_pending_scripts_inner(
+        js: &mut ObscuraJsRuntime,
+        deadline: tokio::time::Instant,
+        pending: fn(&mut ObscuraJsRuntime) -> bool,
+        label: &str,
+    ) -> bool {
         while pending(js) {
             let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
             else {
@@ -3640,7 +3677,10 @@ impl Page {
                                 "<current-script>",
                                 &format!("globalThis.__currentScriptNid={};", script.nid),
                             );
-                            if let Err(error) = js.execute_script_guarded(&execution_url, &code) {
+                            let started = std::time::Instant::now();
+                            let result = js.execute_script_guarded(&execution_url, &code);
+                            nav_debug_slow(&execution_url, started);
+                            if let Err(error) = result {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
                             let _ = js.execute_script(
@@ -3655,8 +3695,10 @@ impl Page {
                             "<current-script>",
                             &format!("globalThis.__currentScriptNid={};", script.nid),
                         );
-                        if let Err(error) =
-                            js.execute_script_guarded(&script.base_url, &script.inline)
+                        let started = std::time::Instant::now();
+                        let result = js.execute_script_guarded(&script.base_url, &script.inline);
+                        nav_debug_slow("<inline>", started);
+                        if let Err(error) = result
                         {
                             tracing::warn!("Inline script error: {}", error);
                         }
@@ -3965,6 +4007,7 @@ impl Page {
     }
 
     async fn finish_load_event(&mut self, script_deadline: tokio::time::Instant) {
+        nav_debug("load event");
         let Some(js) = &mut self.js else { return; };
         let load_blockers_finished = Self::drive_load_delaying_scripts(js, script_deadline).await;
         if !load_blockers_finished {
@@ -3988,6 +4031,15 @@ impl Page {
     #[cfg(feature = "render")]
     async fn finish_deferred_load_if_ready(&mut self) -> bool {
         let Some(deadline) = self.pending_load_deadline else { return false; };
+        if std::env::var_os("RB_LOAD_DEBUG").is_some() {
+            thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+            if LAST.get().is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
+                LAST.set(Some(std::time::Instant::now()));
+                let sample = self.js.as_ref().map(|js| js.pending_render_resource_sample());
+                let scripts = self.js.as_mut().map(ObscuraJsRuntime::has_pending_load_delaying_scripts);
+                eprintln!("load gate: resources {sample:?} scripts {scripts:?} deadline in {:?}", deadline.checked_duration_since(tokio::time::Instant::now()));
+            }
+        }
         if self.has_pending_render_resources() || (tokio::time::Instant::now() < deadline
             && self.js.as_mut().is_some_and(ObscuraJsRuntime::has_pending_load_delaying_scripts)) {
             return false;
@@ -4565,6 +4617,7 @@ impl Page {
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
+        nav_debug_start();
         self.navigation_timing = NavigationTiming::default();
 
         // The previous document's background loads end with the document.
@@ -4682,6 +4735,7 @@ impl Page {
             })
         }).await;
         let (response, was_intercepted) = response?;
+        nav_debug("document response");
         self.navigation_timing.record("responseEnd");
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
@@ -4782,6 +4836,7 @@ impl Page {
                 let (sheets, events) = self.fetch_stylesheets_from_plan(stylesheet_plan).await;
                 (sheets, events, None)
             };
+        nav_debug("stylesheets and script prefetch");
         for event in stylesheet_events {
             self.record_network_event_with_body(
                 &event.url,
@@ -4868,6 +4923,7 @@ impl Page {
                 .unwrap_or(1_000);
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
+        nav_debug("resource warmup");
 
         // Spec: DOMContentLoaded fires AFTER parser-blocking scripts run,
         // not before. Skipping execute_scripts() on the DCL path meant
@@ -4891,6 +4947,7 @@ impl Page {
                 "navigation exceeded {}ms deadline", duration_millis_u64(self.navigation_timeout())
             )));
         }
+        nav_debug("scripts");
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
         self.context.save_local_storage();
@@ -4913,6 +4970,7 @@ impl Page {
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
 
+        nav_debug("post-script warmup");
         self.lifecycle = LifecycleState::DomContentLoaded;
 
         // Before any `wait_until` can return, because the frames belong to the
@@ -4921,6 +4979,7 @@ impl Page {
         // on the next line, so building frames further down left every real CDP
         // client seeing a page with no frames at all.
         self.build_document_frames().await;
+        nav_debug("frames");
 
         #[cfg(feature = "render")]
         self.finish_deferred_load_if_ready().await;
@@ -12089,6 +12148,8 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         std::thread::spawn(move || {
+                            // Accepted sockets inherit non-blocking mode on Windows.
+                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
                             let mut request = [0u8; 2048];
                             let read = stream.read(&mut request).unwrap_or(0);
@@ -12149,6 +12210,67 @@ mod tests {
             "load returned before the image: {:?}", started.elapsed());
         assert_eq!(load_page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
             serde_json::json!("complete:true"));
+    }
+
+    /// rbrowser: render-resource loads run off the page thread. A script that keeps the page
+    /// thread busy must not hold back an image request started before it: the connection, the
+    /// server's delay and the body read all happen while the script runs.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_loads_progress_while_the_page_thread_is_busy() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_thread = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { break };
+                let served = served_thread.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 2048];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let is_image = String::from_utf8_lossy(&request[..read]).starts_with("GET /slow.svg ");
+                    let (content_type, body): (&str, &[u8]) = if is_image {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        ("image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#)
+                    } else {
+                        ("text/html", b"<body></body>")
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                    if is_image {
+                        served.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "busy-image".into(), None, false, None, None, true,
+        ));
+        let mut page = super::Page::new("busy-image".into(), context);
+        page.navigate_with_wait(&format!("http://{address}/page"), crate::lifecycle::WaitUntil::DomContentLoaded)
+            .await
+            .unwrap();
+        page.evaluate_script("document.body.innerHTML = '<img src=\"/slow.svg\">'").unwrap();
+        // Started without an await before the busy script, so this thread never polls it.
+        assert_eq!(page.spawn_pending_render_resources(), 1);
+        page.evaluate_script("const end = Date.now() + 1500; while (Date.now() < end) {}").unwrap();
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst),
+            "the image request waited for the busy script");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while page.has_pending_render_resources() {
+                page.run_autonomous_event_loop_turn().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// A page with a transport and one `<img>`, wired the way `init_js` does
@@ -13573,6 +13695,44 @@ mod tests {
                 assert!(seen.try_recv().is_err(), "continued image must not be fetched twice");
             }
         }
+    }
+
+    /// rbrowser: the transfer limit must not hold requests the client has not answered yet.
+    /// Otherwise a client that answers between long page-thread tasks sees 16 pauses per
+    /// round trip, and a page with 100 images needs seven round trips to load.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_image_pauses_before_the_client_answers_any() {
+        use obscura_js::ops::InterceptResolution;
+        let (address, peak, _open, _seen) = spawn_counting_svg_server(0, 6);
+        let body: String = (0..40).map(|i| format!(r#"<img src="http://{address}/{i}.svg">"#)).collect();
+        let mut page = page_with_transport_and_body("pause-all", &format!("http://{address}/page"), "");
+        page.js.as_ref().unwrap().set_intercept_page_id("pause-all");
+        let mut requests = page.enable_interception();
+        page.js.as_mut().unwrap().set_dom(parse_html(&format!("<html><body>{body}</body></html>")));
+        page.js.as_mut().unwrap().run_page_init();
+        let ((), paused) = tokio::join!(async {
+            page.prepare_screenshot_resources(3_000).await;
+            assert!(!page.has_pending_render_resources());
+            assert_eq!(page.evaluate("document.images[39].naturalWidth"), serde_json::json!(20.0));
+            drop(page);
+        }, async {
+            let mut held = Vec::new();
+            while held.len() < 40 {
+                match tokio::time::timeout(std::time::Duration::from_secs(1), requests.recv()).await {
+                    Ok(Some(request)) => held.push(request),
+                    _ => break,
+                }
+            }
+            let paused = held.len();
+            for request in held {
+                request.resolver.send(InterceptResolution::Continue { url: None, method: None, headers: None, body: None }).ok().unwrap();
+            }
+            paused
+        });
+        assert_eq!(paused, 40, "requests waiting for the client must not hold transfer permits");
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= obscura_js::ops::RENDER_RESOURCE_CONCURRENCY,
+            "transfers stay bounded: {}", peak.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[cfg(feature = "render")]

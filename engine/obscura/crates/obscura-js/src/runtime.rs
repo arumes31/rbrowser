@@ -1500,7 +1500,11 @@ impl ObscuraJsRuntime {
         let mut gs = self.state.borrow_mut();
         gs.replace_dom(dom);
         gs.document_generation = gs.document_generation.wrapping_add(1);
-        gs.activity_generation = 0;
+        // rbrowser: each document counts from its own process-wide base. A screencast compares
+        // generations to see new paint; a reset to 0 matched the 0 it saw on the previous
+        // document, so a document loaded by script (a reload after a bot check) never painted.
+        static NEXT_DOCUMENT_ACTIVITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        gs.activity_generation = NEXT_DOCUMENT_ACTIVITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 24; // stays exact as the f64 op_stylesheet_generation returns
         gs.page_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         gs.already_started_scripts.borrow_mut().clear();
         // A new document owns a fresh retained scene and resource cache.
@@ -2777,7 +2781,9 @@ impl ObscuraJsRuntime {
             let image_generation = profile.and_then(|profile| state.render_resources.begin_html_image_request(&url, profile));
             (url, profile, is_font, image_generation)
         }).collect();
-        let task = tokio::spawn(async move {
+        // rbrowser: on the network runtime, so a long layout or script on the page thread
+        // neither stalls the loads nor keeps their concurrency permits after they finish.
+        let task = obscura_net::client::net_runtime().spawn(async move {
             use deno_core::futures::StreamExt as _;
             let loads = deno_core::futures::stream::iter(requests.into_iter().map(
                 |(raw, profile, is_font, image_request_generation)| {
@@ -2786,9 +2792,6 @@ impl ObscuraJsRuntime {
                 let limiter = limiter.clone();
                 let fallback = (raw.clone(), profile, is_font);
                 let load = async move {
-                    // Every load of this page waits for the same permits, so
-                    // repeated scans cannot multiply the request rate.
-                    let _permit = limiter.acquire_owned().await.ok();
                     let parsed = match url::Url::parse(&raw) {
                         Ok(parsed) => parsed,
                         Err(_) => {
@@ -2820,7 +2823,9 @@ impl ObscuraJsRuntime {
                         }
                         _ => {}
                     }
-                    let (response, network_event) = fetcher.fetch(&parsed, request).await;
+                    // Every load of this page waits for the same permits, so
+                    // repeated scans cannot multiply the request rate.
+                    let (response, network_event) = fetcher.fetch(&parsed, request, Some(limiter)).await;
                     crate::ops::RenderResourceLoad {
                         generation,
                         url: raw,
@@ -2854,7 +2859,8 @@ impl ObscuraJsRuntime {
                     })
                 },
             ))
-            .buffer_unordered(crate::ops::RENDER_RESOURCE_CONCURRENCY);
+            // rbrowser: the limiter bounds transfers; paused interceptions wait outside it.
+            .buffer_unordered(MAX_PENDING_RENDER_RESOURCES);
             deno_core::futures::pin_mut!(loads);
             while let Some(load) = loads.next().await {
                 tracing::debug!(
@@ -2909,6 +2915,14 @@ impl ObscuraJsRuntime {
     #[cfg(feature = "render")]
     pub fn has_pending_render_resources(&self) -> bool {
         !self.state.borrow().render_resource_in_flight.is_empty()
+    }
+
+    /// rbrowser: debug view of the loads in flight (count, a few URLs).
+    #[cfg(feature = "render")]
+    pub fn pending_render_resource_sample(&self) -> (usize, Vec<String>) {
+        let state = self.state.borrow();
+        (state.render_resource_in_flight.len(),
+            state.render_resource_in_flight.iter().take(3).map(|(url, _, _)| url.chars().take(120).collect()).collect())
     }
 
     /// Apply every finished page-transport load without waiting. Called at

@@ -115,3 +115,17 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **Network runtime for page HTTP** (`obscura-net` `client.rs` `net_runtime`, `runtime.rs`
+  render loads): connections and image/font loads run on the `obscura-net` threads, not the
+  page thread (a document body is still read by the navigation, so a cancelled one keeps it). A 2 s layout or script no longer stalls every request of the page, and
+  a finished load gives back its concurrency permit at once. The engine workspace enables
+  reqwest `http2`, which `http2_max_header_list_size` needs (only the app enabled it).
+- **Render-resource permits** (`ops.rs` `RenderResourceFetcher::fetch`): the 16 transfer
+  permits cover the transfer only. An intercepted image or font waits for the client's answer
+  without one, so all paused loads reach the client in one round trip, not 16 per round trip.
+- **Document activity generations** (`runtime.rs` `set_dom`): each document's activity
+  generation starts from its own process-wide base instead of 0. A screencast that saw 0 on a
+  bot-check page never painted the document the page's reload brought in.
+- **Primary session** (`dispatch.rs` `primary_session`): a navigation the page starts itself,
+  its background events and intercepted requests go to a screencasting or explicitly attached
+  session, not to whichever of it and the managed `{id}-session` the HashMap gave first.
