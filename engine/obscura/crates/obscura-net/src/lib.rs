@@ -1,4 +1,5 @@
 pub mod client;
+pub mod tls; // rbrowser
 mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;
@@ -11,7 +12,7 @@ pub mod stealth_platform;
 pub mod wreq_client;
 
 pub use client::{
-    env_allows_private_network, is_forbidden_ip, reqwest_proxy, validate_proxy_url,
+    env_allows_private_network, is_forbidden_ip, net_error_code, reqwest_proxy, validate_proxy_url,
     CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback, RequestCredentials,
     RequestInfo, RequestMode, ResourceRequest, ResourceType, Response, ResponseCallback,
     SsrfGuardResolver,

@@ -2597,13 +2597,14 @@ fn op_execute_classic_script<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
     realm: v8::Local<'s, v8::Object>,
     source: v8::Local<'s, v8::String>,
+    name: v8::Local<'s, v8::String>,
 ) -> Result<(), deno_error::JsErrorBox> {
     // Bound ops live in main; use the private caller's creation realm for frames.
     let context = realm.get_creation_context(scope)
         .ok_or_else(|| deno_error::JsErrorBox::type_error("Invalid script realm"))?;
     let scope = &mut v8::ContextScope::new(scope, context);
-    // shortcut: preserve document-based imports until per-script bases are tracked.
-    let name = v8::String::empty(scope);
+    // rbrowser: the script URL for external scripts (stacks, import() base, as parser scripts);
+    // empty for inline code, so it keeps the document base.
     let origin = v8::ScriptOrigin::new(scope, name.into(), 0, 0, false, 0, None,
         false, false, false, None);
     if let Some(script) = v8::Script::compile(scope, source, Some(&origin)) {
@@ -4412,6 +4413,9 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         // a navigation. Keep connections warm longer.
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
+    if let Some(tls) = obscura_net::tls::client_config() {
+        builder = builder.use_preconfigured_tls(tls); // rbrowser: also servers without their intermediate
+    }
     if let Some(proxy) = proxy_url {
         let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);

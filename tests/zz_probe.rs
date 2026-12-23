@@ -43,6 +43,7 @@ fn probe() {
     }
     let net = std::env::var("PROBE_NET").ok();
     let errors = std::env::var("PROBE_ERRORS").is_ok();
+    let log = std::env::var("PROBE_LOG").is_ok();
     let started = Instant::now();
     let mut wait = |id: u64, last: &mut Option<cdp::Frame>, frames: &mut usize, until: Instant| -> Value {
         while Instant::now() < until {
@@ -57,7 +58,7 @@ fn probe() {
                 // PROBE_NET=<substring>: network events of matching URLs.
                 Ok(Incoming::Msg(v)) if net.as_ref().is_some_and(|n| v["method"].as_str().is_some_and(|m| m.starts_with("Network.")) && v.to_string().contains(n.as_str())) => {
                     let p = &v["params"];
-                    println!("net {:?} {} {} {}", started.elapsed(), v["method"], p["request"]["url"].as_str().or(p["response"]["url"].as_str()).unwrap_or("").chars().take(110).collect::<String>(), p["response"]["status"].as_i64().map(|s| s.to_string()).or(p["errorText"].as_str().map(String::from)).unwrap_or_default());
+                    println!("net {:?} {} {} {} {} {}", started.elapsed(), v["method"], p["requestId"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or(""), p["request"]["url"].as_str().or(p["response"]["url"].as_str()).unwrap_or("").chars().take(110).collect::<String>(), p["response"]["status"].as_i64().map(|s| s.to_string()).or(p["errorText"].as_str().map(String::from)).unwrap_or_default());
                     if let Some(body) = p["request"]["postData"].as_str() { println!("    postData {}", body.chars().take(3000).collect::<String>()); }
                 }
                 // PROBE_ERRORS=1: uncaught exceptions with where they were thrown, and console errors.
@@ -68,6 +69,14 @@ fn probe() {
                 }
                 Ok(Incoming::Msg(v)) if errors && v["method"] == "Runtime.consoleAPICalled" && v["params"]["type"] == "error" => {
                     println!("console.error {}", v["params"]["args"].to_string().chars().take(600).collect::<String>());
+                }
+                // PROBE_LOG=1: exceptions and console messages of every frame.
+                Ok(Incoming::Msg(v)) if log && matches!(v["method"].as_str(), Some("Runtime.exceptionThrown" | "Runtime.consoleAPICalled")) => {
+                    let p = &v["params"];
+                    let d = &p["exceptionDetails"];
+                    let text = d["exception"]["description"].as_str().or(d["text"].as_str()).map(String::from)
+                        .unwrap_or_else(|| p["args"].as_array().map(|a| a.iter().map(|x| x["value"].as_str().map(String::from).unwrap_or_else(|| x["description"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join(" ")).unwrap_or_default());
+                    println!("log {:?} {} {} {} {}", started.elapsed(), p["type"].as_str().unwrap_or("exception"), d["url"].as_str().unwrap_or(""), d["lineNumber"], text.chars().take(400).collect::<String>());
                 }
                 Ok(Incoming::Closed(e)) => panic!("closed: {e}"),
                 _ => {}
@@ -85,7 +94,7 @@ fn probe() {
     if net.is_some() {
         cdp.send("Network.enable", json!({}), s);
     }
-    if errors {
+    if errors || log {
         cdp.send("Runtime.enable", json!({}), s);
     }
     cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
@@ -98,8 +107,11 @@ fn probe() {
     if let Ok(path) = std::env::var("PROBE_PRELOAD") {
         cdp.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": std::fs::read_to_string(path).unwrap() }), s);
     }
-    cdp.send("Page.navigate", json!({ "url": url }), s);
-    wait(0, &mut last, &mut frames, Instant::now() + Duration::from_secs(secs));
+    let nav = cdp.send("Page.navigate", json!({ "url": url }), s);
+    let until = Instant::now() + Duration::from_secs(secs);
+    let reply = wait(nav, &mut last, &mut frames, until);
+    println!("navigate reply after {:?}: {}", started.elapsed(), reply.to_string().chars().take(400).collect::<String>());
+    wait(0, &mut last, &mut frames, until);
     println!("screencast frames: {frames}");
     let (n, _, gap, _) = *shown.lock().unwrap();
     println!("video layer pictures: {n} ({:.1}/s), longest gap {gap:?}", n as f64 / secs as f64);

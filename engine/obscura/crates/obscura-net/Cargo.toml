@@ -26,12 +26,18 @@ encoding_rs = "0.8"
 tempfile = "3"
 psl = "2"
 futures-util = { version = "0.3", optional = true }
+# rbrowser: webpki verification with the Windows verifier as fallback (src/tls.rs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
 # wreq and wreq-util are pre-release crates whose API changes between rc builds
 # (CertStore moved out of `tls`, `cert_store` renamed to `tls_cert_store`, the
 # Emulation builder reshuffled). A caret requirement let a fresh resolve pull a
 # newer, incompatible rc and broke `cargo build --features stealth` (issue #234).
 # Pin exact versions so the build always resolves to the API wreq_client.rs targets.
 wreq-util = { path = "../../vendor/wreq-util", version = "=3.0.0-rc.12", optional = true, features = ["emulation-compression"] }
+
+[target.'cfg(windows)'.dependencies]
+rustls-platform-verifier = "0.6"
 
 [dev-dependencies]
 socket2 = "0.6"

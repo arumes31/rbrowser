@@ -2525,7 +2525,7 @@ async fn process_with_interception(
     if !committed && (cancelled || navigation_error.is_some()) {
         let error = navigation_error.as_deref().unwrap_or("net::ERR_ABORTED");
         let error = error.strip_prefix("Network error: ").unwrap_or(error);
-        let error_text = if error.starts_with("net::ERR_") { error } else { "net::ERR_FAILED" };
+        let error_text = obscura_net::net_error_code(error); // rbrowser: the real cause, not always ERR_FAILED
         crate::domains::page::emit_uncommitted_navigation_failure(ctx, &session_for_events, &frame_id,
             &loader_id, &navigation_url, &navigation_method, &page_id_for_events, document_request_started, error_text);
     } else {
@@ -2533,7 +2533,7 @@ async fn process_with_interception(
             let error = if cancelled { "net::ERR_ABORTED" }
                 else { navigation_error.as_deref().unwrap_or("net::ERR_FAILED") };
             let error = error.strip_prefix("Network error: ").unwrap_or(error);
-            let error_text = if error.starts_with("net::ERR_") { error } else { "net::ERR_FAILED" };
+            let error_text = obscura_net::net_error_code(error); // rbrowser: the real cause, not always ERR_FAILED
             crate::domains::page::emit_navigation_failure(ctx, &session_for_events, request_id,
                 &page_id_for_events, error_text);
         }

@@ -27740,6 +27740,36 @@ mod tests {
         assert_eq!(result.value.unwrap(), serde_json::json!([42,42]));
     }
 
+    // rbrowser: stacks of an inserted external script name its URL (Turnstile reported `<anonymous>`).
+    #[tokio::test(flavor = "current_thread")]
+    async fn inserted_external_script_stack_names_its_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 2048]);
+            let body = "globalThis.scriptStack = (function where() { return new Error('x').stack; })();";
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let url = format!("http://{address}/page");
+        let mut rt = ObscuraJsRuntime::with_base_url(&url);
+        rt.set_dom(parse_html("<html><head></head><body></body></html>"));
+        rt.set_url(&url);
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.run_page_init();
+        let result = rt.call_function_on_for_cdp(r#"async () => {
+            const external = document.createElement('script'); external.src = '/lib/widget.js';
+            await new Promise(resolve => { external.onload = resolve; external.onerror = resolve; document.head.appendChild(external); });
+            return globalThis.scriptStack;
+        }"#, None, &[], true, true).await.unwrap();
+        let stack = result.value.unwrap();
+        assert!(stack.as_str().unwrap().contains(&format!("at where (http://{address}/lib/widget.js:1:")), "{stack}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn cross_origin_dynamic_script_loads_without_exposing_fetch_body() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1369,6 +1369,7 @@ fn network_loading_failed(
     event: &obscura_browser::NetworkEvent, request_id: &str,
     session_id: Option<String>, error_text: &str,
 ) -> CdpEvent {
+    let error_text = obscura_net::net_error_code(error_text); // rbrowser: a net::ERR_ name like Chrome
     CdpEvent {
         method: "Network.loadingFailed".into(),
         params: json!({"requestId": request_id, "timestamp": event.timestamp,
@@ -1540,7 +1541,7 @@ async fn do_navigate(
     if result.is_err() && !committed {
         let error = result.as_ref().unwrap_err();
         let error = error.strip_prefix("Network error: ").unwrap_or(error);
-        let error_text = if error.starts_with("net::ERR_") { error } else { "net::ERR_FAILED" };
+        let error_text = obscura_net::net_error_code(error); // rbrowser: the real cause, not always ERR_FAILED
         let method = params.get("__method").and_then(Value::as_str).unwrap_or("GET");
         emit_uncommitted_navigation_failure(ctx, session_id, &frame_id, &loader_id, url, method,
             &page_id, false, error_text);
