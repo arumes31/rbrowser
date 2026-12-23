@@ -5437,6 +5437,22 @@ mod tests {
     }
 
     #[test]
+    fn interface_members_are_own_properties_of_their_interface() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const src = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+            const href = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, 'href');
+            const disabled = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'disabled');
+            // The pattern from the crawl: wrap the setter, then use it.
+            Object.defineProperty(HTMLScriptElement.prototype, 'src', { get: src.get, set(v) { src.set.call(this, v + '?x'); }, configurable: true });
+            const s = document.createElement('script');
+            s.src = 'https://example.com/a.js';
+            const a = document.createElement('a'); a.href = '/p';
+            return [typeof src.get, typeof src.set, typeof href.get, typeof disabled.set, s.getAttribute('src'), a.href.endsWith('/p')].join();
+        })()"#).unwrap(), serde_json::json!("function,function,function,function,https://example.com/a.js?x,true"));
+    }
+
+    #[test]
     fn token_list_properties_take_assignment() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => { 'use strict';
@@ -5448,6 +5464,17 @@ mod tests {
             }
             return out.join(' ');
         })()"#).unwrap(), serde_json::json!("link:16x16:16x16 source:100vw:100vw a:noopener:noopener output:a b:a b div:q:null"));
+    }
+
+    #[test]
+    fn navigator_members_live_on_navigator_prototype() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const ua = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent');
+            return [Object.keys(navigator).length, Object.getPrototypeOf(navigator) === Navigator.prototype, typeof ua.get,
+                ua.get.call(navigator) === navigator.userAgent, typeof navigator.sendBeacon, typeof navigator.serviceWorker.register,
+                navigator.webdriver, 'clipboard' in navigator, typeof Object.getOwnPropertyDescriptor(Navigator.prototype, 'language').get].join();
+        })()"#).unwrap(), serde_json::json!("0,true,function,true,function,function,false,true,function"));
     }
 
     #[test]

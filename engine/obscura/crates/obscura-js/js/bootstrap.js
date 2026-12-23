@@ -22801,6 +22801,52 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
   }
 })();
 
+// rbrowser: Chrome keeps these members on the interface named here; the engine inherits them from a
+// shared prototype (often Element), so Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,
+// 'src') was undefined and page code patching it threw. Mirror the inherited descriptor onto the
+// interface. The list is Chrome's own properties that the engine has only further up the chain.
+(function _mirrorInterfaceMembers() {
+  const table = "HTMLAnchorElement:download,href,hreflang,name,ping,referrerPolicy,rel,relList,target,text,toString,type;HTMLAreaElement:download,href,ping,referrerPolicy,rel,relList,target,toString;HTMLBaseElement:href,target;HTMLBodyElement:onbeforeprint,onbeforeunload,onblur,onerror,onfocus,onhashchange,onlanguagechange,onload,onmessage,onoffline,ononline,onpagehide,onpageshow,onpopstate,onrejectionhandled,onresize,onscroll,onstorage,onunhandledrejection,onunload,text;HTMLButtonElement:checkValidity,disabled,labels,name,reportValidity,setCustomValidity,type,validationMessage,validity,value,willValidate;HTMLCollection:length;HTMLDataElement:value;HTMLDataListElement:options;HTMLDetailsElement:name,open;HTMLDialogElement:close,open,returnValue,show,showModal;HTMLEmbedElement:name,src,type;HTMLFieldSetElement:checkValidity,disabled,name,reportValidity,setCustomValidity,type,validationMessage,validity,willValidate;HTMLFormElement:action,checkValidity,method,name,rel,relList,reportValidity,requestSubmit,submit,target;HTMLFrameElement:contentDocument,contentWindow,name,src;HTMLFrameSetElement:onbeforeprint,onbeforeunload,onblur,onerror,onfocus,onhashchange,onlanguagechange,onload,onmessage,onoffline,ononline,onpagehide,onpageshow,onpopstate,onrejectionhandled,onresize,onscroll,onstorage,onunhandledrejection,onunload;HTMLIFrameElement:contentDocument,contentWindow,name,referrerPolicy,src;HTMLImageElement:name,referrerPolicy;HTMLInputElement:accept,checkValidity,disabled,files,indeterminate,labels,max,min,name,placeholder,reportValidity,select,selectionDirection,selectionEnd,selectionStart,setCustomValidity,setRangeText,setSelectionRange,src,step,stepDown,stepUp,type,validationMessage,validity,valueAsDate,valueAsNumber,willValidate;HTMLLIElement:type;HTMLLabelElement:control,htmlFor;HTMLLinkElement:disabled,href,hreflang,referrerPolicy,rel,relList,sheet,sizes,target,type;HTMLMapElement:name;HTMLMetaElement:content,name;HTMLMeterElement:labels,max,min,value;HTMLObjectElement:checkValidity,contentDocument,contentWindow,name,reportValidity,setCustomValidity,type,validationMessage,validity,willValidate;HTMLOptGroupElement:disabled,label;HTMLOptionElement:disabled,label,selected,text,value;HTMLOutputElement:checkValidity,htmlFor,labels,name,reportValidity,setCustomValidity,type,validationMessage,validity,value,willValidate;HTMLParamElement:name,type,value;HTMLProgressElement:labels,max,value;HTMLScriptElement:htmlFor,referrerPolicy,src,text,type;HTMLSelectElement:add,checkValidity,disabled,labels,name,options,reportValidity,selectedIndex,setCustomValidity,type,validationMessage,validity,value,willValidate;HTMLSourceElement:sizes,src,type;HTMLStyleElement:disabled,sheet,type;HTMLTemplateElement:content;HTMLTextAreaElement:checkValidity,disabled,labels,name,placeholder,reportValidity,select,selectionDirection,selectionEnd,selectionStart,setCustomValidity,setRangeText,setSelectionRange,type,validationMessage,validity,value,willValidate;HTMLTitleElement:text;HTMLUListElement:type;Image:name,referrerPolicy;SVGElement:autofocus,blur,className,dataset,focus,onabort,onanimationend,onanimationiteration,onanimationstart,onauxclick,onbeforeinput,onbeforematch,onbeforetoggle,onbeforexrselect,onblur,oncancel,oncanplay,oncanplaythrough,onchange,onclick,onclose,oncontentvisibilityautostatechange,oncontextlost,oncontextmenu,oncontextrestored,oncopy,oncuechange,oncut,ondblclick,ondrag,ondragend,ondragenter,ondragleave,ondragover,ondragstart,ondrop,ondurationchange,onemptied,onended,onerror,onfocus,onformdata,ongotpointercapture,oninput,oninvalid,onkeydown,onkeypress,onkeyup,onload,onloadeddata,onloadedmetadata,onloadstart,onlostpointercapture,onmousedown,onmouseenter,onmouseleave,onmousemove,onmouseout,onmouseover,onmouseup,onmousewheel,onpaste,onpause,onplay,onplaying,onpointercancel,onpointerdown,onpointerenter,onpointerleave,onpointermove,onpointerout,onpointerover,onpointerrawupdate,onpointerup,onprogress,onratechange,onreset,onresize,onscroll,onscrollend,onsecuritypolicyviolation,onseeked,onseeking,onselect,onselectionchange,onselectstart,onslotchange,onstalled,onsubmit,onsuspend,ontimeupdate,ontoggle,ontransitioncancel,ontransitionend,ontransitionrun,ontransitionstart,onvolumechange,onwaiting,onwebkitanimationend,onwebkitanimationiteration,onwebkitanimationstart,onwebkittransitionend,onwheel,style,tabIndex;SVGGraphicsElement:getBBox;ShadowRoot:innerHTML";
+  for (const entry of table.split(';')) {
+    const [name, props] = entry.split(':');
+    const C = globalThis[name];
+    if (typeof C !== 'function' || !C.prototype) continue;
+    for (const p of props.split(',')) {
+      if (Object.prototype.hasOwnProperty.call(C.prototype, p)) continue;
+      for (let o = Object.getPrototypeOf(C.prototype); o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
+        const d = Object.getOwnPropertyDescriptor(o, p);
+        if (d) { Object.defineProperty(C.prototype, p, d); break; }
+      }
+    }
+  }
+})();
+
+// rbrowser: navigator's members are accessors and methods of Navigator.prototype, as in Chrome
+// (Object.keys(navigator) is empty there and getOwnPropertyDescriptor(Navigator.prototype,
+// 'userAgent') is defined; scripts that wrap them threw on undefined).
+(function _navigatorMembersOnPrototype() {
+  const nav = globalThis.navigator, NP = globalThis.Navigator && Navigator.prototype;
+  if (!nav || !NP) return;
+  const thin = Object.getPrototypeOf(nav);
+  for (const from of [thin, nav]) {
+    if (!from || from === NP || from === Object.prototype) continue;
+    for (const key of Reflect.ownKeys(from)) {
+      if (key === 'constructor') continue;
+      const d = Object.getOwnPropertyDescriptor(from, key);
+      if ('value' in d && typeof d.value !== 'function') {
+        const value = d.value;
+        const get = Object.getOwnPropertyDescriptor({ get [key]() { return value; } }, key).get;
+        _markNative(get);
+        Object.defineProperty(NP, key, { get, set: undefined, enumerable: true, configurable: true });
+      } else {
+        Object.defineProperty(NP, key, { ...d, enumerable: d.enumerable !== false, configurable: true });
+      }
+      if (from === nav) delete nav[key];
+    }
+  }
+  Object.setPrototypeOf(nav, NP);
+})();
+
 // Compile common bodies at snapshot build time without invoking them.
 if (typeof globalThis.__obscura_snapshot_compile === 'function') {
   const compile = globalThis.__obscura_snapshot_compile;
