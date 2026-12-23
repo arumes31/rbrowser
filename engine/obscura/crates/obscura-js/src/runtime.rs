@@ -1358,6 +1358,14 @@ impl ObscuraJsRuntime {
     }
 
     #[doc(hidden)]
+    /// rbrowser: frame work the page can act on now; with `frames_wait` the
+    /// frames queued for adoption are left out (the page is busy with one).
+    fn has_frame_work(&self, frames_wait: bool) -> bool {
+        if !frames_wait { return self.has_pending_frame_tasks(); }
+        !self.state.borrow().pending_frame_messages.is_empty()
+            || self.realm_states().borrow().has_pending_navigation()
+    }
+
     pub fn has_pending_frame_tasks(&self) -> bool {
         let state = self.state.borrow();
         !state.pending_frames.is_empty() || !state.pending_frame_messages.is_empty()
@@ -4324,6 +4332,19 @@ impl ObscuraJsRuntime {
     /// asleep waiting for it.
     #[doc(hidden)]
     pub async fn run_autonomous_event_loop_turn(&mut self) -> Result<bool, String> {
+        self.run_autonomous_turn(false).await
+    }
+
+    /// rbrowser: the same turn while the page is still fetching an earlier
+    /// frame's scripts. Frames queued behind it cannot be adopted yet, so they
+    /// must not stop page timers and fetch callbacks (YouTube stalled for up to
+    /// a minute when BotGuard added an iframe behind Google's sign-in frame).
+    #[doc(hidden)]
+    pub async fn run_autonomous_event_loop_turn_while_frames_load(&mut self) -> Result<bool, String> {
+        self.run_autonomous_turn(true).await
+    }
+
+    async fn run_autonomous_turn(&mut self, frames_wait: bool) -> Result<bool, String> {
         const AUTONOMOUS_TASK_WATCHDOG_MS: u64 =
             SYNCHRONOUS_TASK_FLOOR_MS + WATCHDOG_SCHEDULING_MARGIN_MS;
 
@@ -4344,7 +4365,7 @@ impl ObscuraJsRuntime {
         }
 
         // Let the page adopt frame documents and deliver messages before parking.
-        if self.has_ready_cdp_evaluations() || self.has_pending_frame_tasks() { return Ok(false); }
+        if self.has_ready_cdp_evaluations() || self.has_frame_work(frames_wait) { return Ok(false); }
 
         let mut waiting_for_wake = false;
         let result = std::future::poll_fn(|cx| {
@@ -4362,7 +4383,7 @@ impl ObscuraJsRuntime {
                     "autonomous browser task was terminated".into(),
                 ));
             }
-            if self.has_ready_cdp_evaluations() || self.has_pending_frame_tasks() {
+            if self.has_ready_cdp_evaluations() || self.has_frame_work(frames_wait) {
                 return std::task::Poll::Ready(Ok(false));
             }
             match tick {
