@@ -50,3 +50,5 @@ Every change is marked with an `rbrowser:` comment.
   `navigator.serviceWorker.getRegistration` exists. Found by the 10,000-site crawl.
 - **customElements.define** (`bootstrap.js`): the "definition is running" guard covers only
   reading the class, so an upgrade's `connectedCallback` may define further elements.
+- **new on a custom element class** (`bootstrap.js`): `new C()` for a defined element creates
+  that element; it was a node without a name, so `attachInternals` threw (colab.research.google.com).

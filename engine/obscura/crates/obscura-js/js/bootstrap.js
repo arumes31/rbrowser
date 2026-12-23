@@ -4466,7 +4466,21 @@ class Element extends Node {
     const entry = _customElementConstructionStack[_customElementConstructionStack.length - 1];
     const matchesUpgrade = entry && new.target === entry.constructor;
     const upgrading = matchesUpgrade && !entry.constructed ? entry.element : null;
-    super(upgrading ? upgrading._nid : nid);
+    // rbrowser: `new C()` for a defined custom element creates that element (HTML's
+    // [HTMLConstructor]); it was a node without a name, so attachInternals and localName failed.
+    const definedName = !upgrading && nid === undefined && new.target !== Element
+      ? globalThis.customElements?._byCtor?.get(new.target) : undefined;
+    super(upgrading ? upgrading._nid : definedName ? +_dom("create_element", definedName) : nid);
+    if (definedName) {
+      this._tagName = definedName.toUpperCase();
+      this._lname = definedName;
+      this._ns = "http://www.w3.org/1999/xhtml";
+      this._nullNamespaceAttrs = new Map();
+      this.__customUpgraded = true;
+      _seedDetachedTreeState(this);
+      _cache.set(this._nid, this);
+      if (globalThis.document) _stampNodeDocument(this, globalThis.document);
+    }
     if (matchesUpgrade && entry.constructed) {
       throw new TypeError("Custom element is already being constructed");
     }

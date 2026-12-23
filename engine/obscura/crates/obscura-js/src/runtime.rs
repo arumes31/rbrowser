@@ -5437,6 +5437,20 @@ mod tests {
     }
 
     #[test]
+    fn constructing_a_defined_custom_element_creates_it() {
+        let mut rt = setup_runtime("<div id='host'></div>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const out = [];
+            class A extends HTMLElement { constructor() { super(); out.push('in ctor ' + this.localName); this.i = this.attachInternals(); } }
+            customElements.define('x-feature-a', A);
+            const a = new A();
+            document.getElementById('host').appendChild(a);
+            out.push(a.localName, a.tagName, 'form' in a.i, document.querySelector('x-feature-a') === a, a.outerHTML);
+            return out.join();
+        })()"#).unwrap(), serde_json::json!("in ctor x-feature-a,x-feature-a,X-FEATURE-A,true,true,<x-feature-a></x-feature-a>"));
+    }
+
+    #[test]
     fn custom_element_upgrade_may_define_more_elements() {
         let mut rt = setup_runtime("<x-outer></x-outer>");
         assert_eq!(rt.evaluate(r#"(() => {
