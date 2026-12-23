@@ -52,7 +52,7 @@ Every change is marked with an `rbrowser:` comment.
   Chrome does (ncert.nic.in, njp.gov.pk failed with `UnknownIssuer`). Same provider, versions,
   roots and ALPN as reqwest's own config; not used when `SSL_CERT_FILE`/`SSL_CERT_DIR` are set.
 - **Close-delimited bodies without close_notify** (`client.rs` `read_reqwest_body_into`): an
-  HTTP/1.x body with no length that ends with the connection is complete even when the server
+  HTTP/1.0 or `Connection: close` body with no length that ends with the connection is complete even when the server
   skips TLS close_notify, as in Chrome (cmjornal.pt failed with "error decoding response body").
 - **reqwest `http2` feature** in the engine workspace, as in the rBrowser build (the engine's own
   `obscura-net` tests did not compile without it).

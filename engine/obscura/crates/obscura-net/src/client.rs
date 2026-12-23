@@ -935,12 +935,16 @@ async fn read_reqwest_body_into(
         .unwrap_or(0)
         .min(limit);
     body.reserve_exact(capacity);
-    // rbrowser: a body that ends when the connection closes (HTTP/1.x, no length, not chunked)
-    // is complete even if the server skips TLS close_notify, as in Chrome (cmjornal.pt failed).
-    // shortcut: reqwest drops Content-Length of a body it decompresses, so a truncated
-    // compressed body with a length also passes; read the raw headers if that matters.
-    let close_delimited = response.version() <= reqwest::Version::HTTP_11
-        && !response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
+    // rbrowser: a body that ends when the connection closes (HTTP/1.0 or `Connection: close`, no
+    // length, not chunked) is complete even if the server skips TLS close_notify, as in Chrome
+    // (cmjornal.pt failed). shortcut: reqwest drops Content-Length of a body it decompresses, so
+    // a compressed `Connection: close` body cut short of its length also passes; reading the raw
+    // headers would need a hook below reqwest's decoder.
+    let headers = response.headers();
+    let close_delimited = (response.version() <= reqwest::Version::HTTP_10
+            || headers.get_all(reqwest::header::CONNECTION).iter()
+                .any(|v| v.to_str().is_ok_and(|v| v.to_ascii_lowercase().contains("close"))))
+        && !headers.contains_key(reqwest::header::CONTENT_LENGTH)
         && !response.headers().get_all(reqwest::header::TRANSFER_ENCODING).iter()
             .any(|v| v.to_str().is_ok_and(|v| v.to_ascii_lowercase().contains("chunked")));
     loop {
@@ -979,7 +983,7 @@ mod unclean_tls_eof_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// HTTPS server that sends `response` and then drops the TCP connection without close_notify.
-    async fn serve_then_drop(response: &'static str) -> u16 {
+    async fn serve_then_drop(response: &'static [u8]) -> u16 {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap().self_signed(&key).unwrap();
         let config = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth()
@@ -992,7 +996,7 @@ mod unclean_tls_eof_tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(stream).await.unwrap();
             let _ = tls.read(&mut [0u8; 4096]).await;
-            tls.write_all(response.as_bytes()).await.unwrap();
+            tls.write_all(response).await.unwrap();
             tls.flush().await.unwrap();
             let (tcp, _) = tls.into_inner();
             drop(tcp); // no close_notify
@@ -1000,7 +1004,7 @@ mod unclean_tls_eof_tests {
         port
     }
 
-    async fn read(response: &'static str) -> Result<Vec<u8>, ObscuraNetError> {
+    async fn read(response: &'static [u8]) -> Result<Vec<u8>, ObscuraNetError> {
         let port = serve_then_drop(response).await;
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
         let client = reqwest::Client::builder().danger_accept_invalid_certs(true).http1_only().build().unwrap();
@@ -1010,13 +1014,20 @@ mod unclean_tls_eof_tests {
 
     #[tokio::test]
     async fn a_body_delimited_by_close_survives_a_missing_close_notify() {
-        let body = read("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<p>hello</p>").await.unwrap();
+        let body = read(b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<p>hello</p>").await.unwrap();
         assert_eq!(body, b"<p>hello</p>");
     }
 
     #[tokio::test]
     async fn a_body_cut_short_of_its_length_still_fails() {
-        let error = read("HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n<p>hello</p>").await.unwrap_err();
+        let error = read(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n<p>hello</p>").await.unwrap_err();
+        assert!(error.to_string().contains("Failed to read body"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_compressed_keep_alive_body_cut_short_still_fails() {
+        // A gzip header and no more; reqwest drops the Content-Length when it decodes.
+        let error = read(b"HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: 100\r\n\r\n\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03").await.unwrap_err();
         assert!(error.to_string().contains("Failed to read body"), "{error}");
     }
 }
@@ -2067,7 +2078,8 @@ pub fn net_error_code(text: &str) -> &str {
         let name = &text[start..];
         return &name[..name[9..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(name.len(), |end| end + 9)];
     }
-    let t = text.to_ascii_lowercase();
+    // Words only: a URL in the text ("outlets.example", "deadline.com") must not match.
+    let t = text.split_whitespace().filter(|w| !w.contains("://")).collect::<Vec<_>>().join(" ").to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
     if t.starts_with("request blocked") { "net::ERR_BLOCKED_BY_CLIENT" }
     else if t.starts_with("too many redirects") { "net::ERR_TOO_MANY_REDIRECTS" }
@@ -2108,6 +2120,7 @@ mod net_error_code_tests {
             ("Network error: net::ERR_HTTP_RESPONSE_CODE_FAILURE: HTTP 406 with an empty body for https://a/", "net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
             ("Network error: navigation exceeded 30000ms deadline", "net::ERR_TIMED_OUT"),
             ("net::ERR_ABORTED", "net::ERR_ABORTED"),
+            ("Network error: https://tls.deadline.example/: error sending request for url (https://tls.deadline.example/): boom", "net::ERR_FAILED"),
             ("something else", "net::ERR_FAILED"),
         ];
         for (text, code) in cases {
