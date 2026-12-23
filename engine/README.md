@@ -44,8 +44,8 @@ Every change is marked with an `rbrowser:` comment.
   original implementation. Pages that keep or wrap these methods (YouTube's ShadyDOM threw
   `this.node.__shady_dispatchEvent is not a function` on window) reach every target.
 - **Network runtime for page HTTP** (`obscura-net` `client.rs` `net_runtime`, `runtime.rs`
-  render loads): requests, body reads and image/font loads run on the `obscura-net` threads,
-  not the page thread. A 2 s layout or script no longer stalls every request of the page, and
+  render loads): connections and image/font loads run on the `obscura-net` threads, not the
+  page thread (a document body is still read by the navigation, so a cancelled one keeps it). A 2 s layout or script no longer stalls every request of the page, and
   a finished load gives back its concurrency permit at once. The engine workspace enables
   reqwest `http2`, which `http2_max_header_list_size` needs (only the app enabled it).
 - **Render-resource permits** (`ops.rs` `RenderResourceFetcher::fetch`): the 16 transfer

@@ -3647,10 +3647,9 @@ mod tests {
         .await
         .expect("navigate capture fixture");
 
-        for (index, method) in ["captureScreenshot", "startScreencast", "printToPDF"]
-            .into_iter()
-            .enumerate()
-        {
+        // rbrowser: one script adds every box. A later script would start the loads the
+        // previous capture missed, and loads now run off this thread at once.
+        for index in 0..3 {
             let asset = format!("http://{address}/capture-{index}.svg");
             let script = format!(
                 "(function(){{const box=document.createElement('div');box.setAttribute('style','width:10px;height:10px;background-image:url('+{}+')');document.body.appendChild(box);}})()",
@@ -3659,6 +3658,8 @@ mod tests {
             ctx.get_session_page_mut(&session)
                 .expect("page")
                 .evaluate(&script);
+        }
+        for method in ["captureScreenshot", "startScreencast", "printToPDF"] {
             handle(method, &json!({}), &mut ctx, &session)
                 .await
                 .unwrap_or_else(|error| panic!("{method} failed: {error}"));

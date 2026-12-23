@@ -902,9 +902,9 @@ fn reject_oversized_content_length(
     Ok(())
 }
 
-/// rbrowser: page HTTP runs here, not on the page thread. That thread also runs V8, style,
-/// layout and paint, and hyper drives a connection on the runtime that opened it, so a 2 s
-/// layout stalled every request of the page, images included, until it ended.
+/// rbrowser: page connections run here, not on the page thread. That thread also runs V8,
+/// style, layout and paint, and hyper drives a connection on the runtime that opened it, so a
+/// 2 s layout stalled every request of the page, images included, until it ended.
 pub fn net_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -1934,19 +1934,11 @@ impl ObscuraHttpClient {
                 redirected_from: redirects,
             };
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
+            // The body stays on this task: a cancelled navigation keeps what arrived (partial
+            // documents). The connection itself runs on the network runtime.
             let read = {
                 let response = captured.get_mut();
-                let (url, limit, mut body) = (response.url.clone(), request.max_response_bytes, std::mem::take(&mut response.body));
-                match on_net_runtime(async move {
-                    let read = read_reqwest_body_into(resp, &url, limit, &mut body).await;
-                    (read, body)
-                }).await {
-                    Ok((read, body)) => {
-                        response.body = body;
-                        read
-                    }
-                    Err(e) => Err(BodyReadFailure::failed(ObscuraNetError::Network(format!("body task failed: {e}")))),
-                }
+                read_reqwest_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
             };
             if let Err(failure) = read {
                 captured.failed(failure.timeout);
