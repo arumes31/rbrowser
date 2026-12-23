@@ -482,7 +482,8 @@ async function __runDynScriptTask(task) {
     // The internal dispatcher invokes both IDL handlers and registered listeners.
     try { task.fireEvent('load'); } catch(e) {}
   } catch(e) {
-    console.error('Dynamic script fetch error:', e.message);
+    // rbrowser: name the script, a bare message was often empty.
+    console.error('Dynamic script fetch error (' + task.url + '):', (e && e.message) || String(e));
     try { task.fireEvent('error'); } catch(ex) {}
   } finally {
     if (task.delaysLoad) {

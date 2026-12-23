@@ -1280,6 +1280,8 @@ impl ObscuraHttpClient {
                 // Read a folded header line (obs-fold) as browsers do instead of
                 // failing the response.
                 .http1_allow_obsolete_multiline_headers_in_responses(true)
+                // rbrowser: hyper's 16 KiB HTTP/2 header list limit resets Google's ~30 KiB responses (gemini.google.com); Chrome allows 256 KiB.
+                .http2_max_header_list_size(256 * 1024)
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
                 .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
 

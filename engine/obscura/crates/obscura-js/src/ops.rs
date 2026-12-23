@@ -4400,6 +4400,8 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(fetch_timeout())
+        // rbrowser: hyper's 16 KiB HTTP/2 header list limit resets Google's ~30 KiB responses (gemini.google.com); Chrome allows 256 KiB.
+        .http2_max_header_list_size(256 * 1024)
         // SSRF guard: also reject hostnames that resolve to a private/loopback IP.
         .dns_resolver(std::sync::Arc::new(obscura_net::SsrfGuardResolver::new(
             false,
