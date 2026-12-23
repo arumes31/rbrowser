@@ -1671,6 +1671,11 @@ impl ObscuraJsRuntime {
         self.state.borrow_mut().pending_navigation.take()
     }
 
+    /// rbrowser: new windows the page opened since the last call.
+    pub fn take_pending_popups(&self) -> Vec<String> {
+        std::mem::take(&mut self.state.borrow_mut().pending_popups)
+    }
+
     /// Session history index that accompanies the pending navigation when
     /// page script traversed to another document with `history.go()`.
     pub fn take_pending_history_traversal(&self) -> Option<usize> {
@@ -5643,6 +5648,35 @@ mod tests {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate("[document.captureEvents(1), document.releaseEvents(), window.captureEvents(), typeof window.releaseEvents].join()").unwrap(),
             serde_json::json!(",,,function"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_windows_need_user_activation_and_follow_link_targets() {
+        let mut rt = setup_runtime("<a id=blank href='/next' target=_blank>x</a><a id=self href='/here'>y</a>\
+            <iframe name=side></iframe><a id=named href='/in-frame' target=side>z</a>");
+        let activate = "__obscura_markTrusted(new MouseEvent('mousedown')),";
+        // Without activation the popup blocker refuses, and a _blank link does nothing.
+        assert_eq!(rt.evaluate("String(window.open('https://example.org/a'))").unwrap(), serde_json::json!("null"));
+        rt.evaluate("document.getElementById('blank').click()").unwrap();
+        assert!(rt.take_pending_popups().is_empty());
+        assert!(rt.take_pending_navigation_request().is_none());
+        // One activation opens one window.
+        rt.evaluate(&format!("{activate} window.open('/b'), window.open('/c')")).unwrap();
+        assert_eq!(rt.take_pending_popups(), vec!["http://example.com/b".to_string()]);
+        rt.evaluate(&format!("{activate} document.getElementById('blank').click()")).unwrap();
+        assert_eq!(rt.take_pending_popups(), vec!["http://example.com/next".to_string()]);
+        assert!(rt.take_pending_navigation_request().is_none(), "a _blank link keeps the page");
+        // Other schemes are not opened; _self navigates this page.
+        rt.evaluate(&format!("{activate} window.open('javascript:alert(1)')")).unwrap();
+        assert!(rt.take_pending_popups().is_empty());
+        assert_eq!(rt.evaluate("window.open('/self', '_self') === window").unwrap(), serde_json::json!(true));
+        assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/self".to_string()));
+        // A link naming a frame loads it there, a plain link navigates the page.
+        rt.evaluate("document.getElementById('named').click()").unwrap();
+        assert!(rt.take_pending_popups().is_empty());
+        rt.evaluate("document.getElementById('self').click()").unwrap();
+        assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/here".to_string()));
+        assert_eq!(rt.evaluate("[window.open.length, window.open.name].join()").unwrap(), serde_json::json!("0,open"));
     }
 
     #[tokio::test(flavor = "current_thread")]

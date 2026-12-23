@@ -115,20 +115,20 @@ pub async fn handle(
             ctx.attach_session(session_id.clone(), page_id.clone());
 
             if let Some(page) = ctx.get_page(&page_id) {
-                ctx.pending_events.push(CdpEvent::new(
-                    "Target.targetCreated",
-                    json!({
-                        "targetInfo": {
-                            "targetId": page_id,
-                            "type": "page",
-                            "title": page.title,
-                            "url": page.url_string(),
-                            "attached": false,
-                            "canAccessOpener": false,
-                            "browserContextId": page.context.id,
-                        }
-                    }),
-                ));
+                let mut info = json!({
+                    "targetId": page_id,
+                    "type": "page",
+                    "title": page.title,
+                    "url": page.url_string(),
+                    "attached": false,
+                    "canAccessOpener": false,
+                    "browserContextId": page.context.id,
+                });
+                // rbrowser: a window a page opened (see server.rs take_live_pending_popups).
+                if let Some(opener) = params.get("__openerId").and_then(|v| v.as_str()) {
+                    info["openerId"] = json!(opener);
+                }
+                ctx.pending_events.push(CdpEvent::new("Target.targetCreated", json!({ "targetInfo": info })));
             }
 
             if let Some(page) = ctx.get_page(&page_id) {

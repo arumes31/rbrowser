@@ -1502,6 +1502,14 @@ async fn cdp_processor(
                         idle_pages.clear();
                         runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
                     }
+                    if let Some(reply_tx) = connection_reply_tx.as_ref() {
+                        for create in take_live_pending_popups(&ctx) {
+                            process_with_interception(&create, &mut ctx, reply_tx, &mut rx, &mut intercept_rx,
+                                &mut intercepted_paused, &mut deferred, false).await;
+                            idle_pages.clear();
+                            runtime_pump_armed = true;
+                        }
+                    }
                     // Ready page tasks must not keep this root future running
                     // indefinitely while Tokio's network tasks wait to run.
                     tokio::task::yield_now().await;
@@ -1627,6 +1635,12 @@ async fn cdp_processor(
                 &navigation, &mut ctx, reply_tx, &mut rx,
                 &mut intercept_rx, &mut intercepted_paused, &mut deferred, false,
             ).await;
+        }
+        if let Some(reply_tx) = connection_reply_tx.as_ref() {
+            for create in take_live_pending_popups(&ctx) {
+                process_with_interception(&create, &mut ctx, reply_tx, &mut rx, &mut intercept_rx,
+                    &mut intercepted_paused, &mut deferred, false).await;
+            }
         }
 
         // Dispatch may have created pages or scheduled work on an idle page.
@@ -1945,6 +1959,22 @@ fn take_live_pending_navigation(
         }
     }
     None
+}
+
+/// rbrowser: `Target.createTarget` messages for the new windows live pages opened, each naming its
+/// opener, so the client sees `Target.targetCreated` with an `openerId` (as Chrome reports popups).
+fn take_live_pending_popups(ctx: &CdpContext) -> Vec<String> {
+    let mut out = Vec::new();
+    for page in ctx.pages.iter().filter(|page| page.has_js()) {
+        for url in page.take_pending_popups() {
+            let mut params = json!({ "url": url, "__openerId": page.id });
+            if page.context.id != ctx.default_context.id {
+                params["browserContextId"] = json!(page.context.id);
+            }
+            out.push(json!({ "id": 0, "method": "Target.createTarget", "params": params }).to_string());
+        }
+    }
+    out
 }
 
 fn forward_pending_events(

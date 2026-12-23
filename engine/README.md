@@ -122,6 +122,13 @@ Every change is marked with an `rbrowser:` comment.
   localStorage, IndexedDB) instead of a copy merged back when the connection closes.
   `save_shared_profile()` writes that profile at once; rBrowser calls it on exit, since a process
   that ends does not close its open tabs' connections (before, only a closed connection saved).
+- **New windows** (`bootstrap.js`, `ops.rs` `op_open_window`, `server.rs`, `target.rs`):
+  `window.open` returned `null` and did nothing, and `target=_blank` links navigated the page
+  itself. Both now queue a new window, which the server opens as a target whose
+  `Target.targetCreated` names the page as `openerId` (as Chrome reports popups). A window needs
+  transient user activation (5 s after a trusted click or key press) and consumes it, so scripts
+  cannot open windows on their own; only http(s) and about:blank open. Links naming a child frame
+  load in that frame. shortcut: new windows are always noopener, so `window.open` returns `null`.
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
   page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
   constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,

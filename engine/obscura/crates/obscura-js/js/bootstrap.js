@@ -29,7 +29,7 @@ const _builtinGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     '__obscura_stealth', '__obscura_markTrusted', '__obscura_dispatchDomEvent', '__obscura_fireBeforeUnload', '__obscura_core_handoff',
     // Created by later evaluation, input and emulation paths. Register them
     // before the snapshot hide list is captured, just like the other internals.
-    '__obscura_await_rejected', '__obscura_click_target',
+    '__obscura_await_rejected', '__obscura_click_target', '__obscura_followHyperlink',
     '__obscura_webdriverClear', '__obscura_webdriverClearEligibility',
     '__obscura_webdriverLinkTextMatches', '__obscura_webdriverElementInfo',
     '__obscura_wrapNode',
@@ -5104,7 +5104,7 @@ class Element extends Node {
       if (link) {
         const href = link.getAttribute('href');
         if (href && !href.startsWith('javascript:')) {
-          location.assign(href);
+          globalThis.__obscura_followHyperlink(link, href);
           return;
         }
       }
@@ -13135,6 +13135,9 @@ const _eventSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
 const _eventSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
 globalThis.__obscura_dispatchDomEvent = _dispatchDomEvent;
 let _hasStickyActivation = false;
+// rbrowser: when the last activation-triggering input event arrived (transient activation).
+let _lastActivationAt = -Infinity;
+const _activationClock = Date.now;
 globalThis.__obscura_markTrusted = function(ev) {
   try {
     if (ev) {
@@ -13143,10 +13146,44 @@ globalThis.__obscura_markTrusted = function(ev) {
           || (ev.type === 'pointerdown' && ev.pointerType === 'mouse')
           || (ev.type === 'pointerup' && ev.pointerType !== 'mouse') || ev.type === 'touchend') {
         _hasStickyActivation = true;
+        _lastActivationAt = _activationClock();
       }
     }
   } catch (_e) {}
   return ev;
+};
+
+// rbrowser: opens a new window (always noopener) for http(s) or about:blank. Like Chrome's popup
+// blocker it needs transient user activation, 5 s after a click or key press, and consumes it.
+function _openWindow(url) {
+  if (!(_activationClock() - _lastActivationAt < 5000)) return false;
+  const href = _resolveUrl(url === undefined || url === null || String(url) === '' ? 'about:blank' : url);
+  if (!/^(https?:\/\/|about:blank$)/i.test(href)) return false;
+  _lastActivationAt = -Infinity;
+  __obscuraCore.ops.op_open_window(href);
+  return true;
+}
+
+// rbrowser: follows an activated link to its target: a new window for `_blank` or a name no frame
+// has, a child frame of that name, or this document. A `_blank` link without user activation does
+// nothing, as in Chrome.
+globalThis.__obscura_followHyperlink = function(link, href) {
+  const owner = link.ownerDocument || document;
+  const target = String(link.getAttribute('target') ?? owner.querySelector('base[target]')?.getAttribute('target') ?? '').trim();
+  const name = target.toLowerCase();
+  if (target && name !== '_self' && name !== '_top' && name !== '_parent') {
+    if (name !== '_blank') {
+      for (const frame of owner.getElementsByTagName('iframe')) {
+        if (frame.getAttribute('name') === target && frame.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+          frame._loadIframeSrc(_resolveUrl(href));
+          return;
+        }
+      }
+    }
+    _openWindow(href);
+    return;
+  }
+  location.assign(href);
 };
 
 // Write value/checked through the element's *prototype* accessor, skipping any
@@ -20219,7 +20256,18 @@ globalThis.print = function() {}; _markNative(globalThis.print);
 globalThis.alert = function() {}; _markNative(globalThis.alert);
 globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
 globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
-globalThis.open = function() { return null; }; _markNative(globalThis.open);
+// rbrowser: new windows open as new tabs (see _openWindow). shortcut: they are always noopener, so
+// this returns null as `window.open(url, '', 'noopener')` does; pages that need the new window's
+// WindowProxy (OAuth popups that post back to their opener) do not work yet.
+globalThis.open = function open() {
+  const url = arguments[0], target = arguments.length > 1 ? String(arguments[1]).trim().toLowerCase() : '';
+  if (target === '_self' || target === '_top' || target === '_parent') {
+    if (url !== undefined && url !== null && String(url) !== '') __locationNavigate(String(url), false);
+    return globalThis;
+  }
+  _openWindow(url);
+  return null;
+}; _markNative(globalThis.open);
 globalThis.close = function() {}; _markNative(globalThis.close);
 globalThis.stop = function() {}; _markNative(globalThis.stop);
 // `window.postMessage` targets this same window. It was a no-op, so a page

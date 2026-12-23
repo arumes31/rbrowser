@@ -83,4 +83,27 @@ fn engine_renders_and_takes_input() {
     wait_for(&rx, "second tab destroyed", |m| matches!(m, Incoming::Msg(v) if v["method"] == "Target.targetDestroyed" && v["params"]["targetId"] == second.as_str()));
     let id = cdp.send("Runtime.evaluate", json!({ "expression": "3", "returnByValue": true }), s);
     assert_eq!(response(&rx, id)["result"]["result"]["value"], 3.0, "the first tab outlives the second");
+
+    // A click on a target=_blank link opens a target with the page as opener, on its connection.
+    let link = "data:text/html,<title>links</title><body style='margin:0'><a href='about:blank' target=_blank \
+        style='position:absolute;left:0;top:0;width:200px;height:100px;display:block'>new</a></body>";
+    cdp.send("Page.navigate", json!({ "url": link }), s);
+    wait_for(&rx, "link page", |m| matches!(m, Incoming::Msg(v) if v["method"] == "Target.targetInfoChanged" && v["params"]["targetInfo"]["title"] == "links"));
+    for kind in ["mousePressed", "mouseReleased"] {
+        cdp.send("Input.dispatchMouseEvent", json!({ "type": kind, "x": 50, "y": 50, "button": "left", "clickCount": 1 }), s);
+    }
+    let mut popup = String::new();
+    wait_for(&rx, "popup target", |m| match m {
+        Incoming::Msg(v) if v["method"] == "Target.targetCreated" && v["params"]["targetInfo"]["openerId"] == target.as_str() => {
+            popup = v["params"]["targetInfo"]["targetId"].as_str().unwrap_or_default().to_string();
+            true
+        }
+        _ => false,
+    });
+    let id = cdp.send("Target.attachToTarget", json!({ "targetId": popup, "flatten": true }), None);
+    let popup_session = response(&rx, id)["result"]["sessionId"].as_str().unwrap().to_string();
+    let id = cdp.send("Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true }), Some(&popup_session));
+    assert_eq!(response(&rx, id)["result"]["result"]["value"], "about:blank");
+    let id = cdp.send("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true }), s);
+    assert_eq!(response(&rx, id)["result"]["result"]["value"], "links", "the opener stays on its page");
 }

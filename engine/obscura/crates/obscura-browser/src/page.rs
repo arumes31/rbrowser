@@ -6353,6 +6353,11 @@ impl Page {
         ))
     }
 
+    /// rbrowser: new windows this page opened (`window.open`, `target=_blank`) since the last call.
+    pub fn take_pending_popups(&self) -> Vec<String> {
+        self.js.as_ref().map(|js| js.take_pending_popups()).unwrap_or_default()
+    }
+
     pub fn take_pending_navigation_request(&self) -> Option<(String, String, Vec<u8>, Option<String>)> {
         let js = self.js.as_ref()?;
         let navigation = js.take_pending_navigation_request()?;

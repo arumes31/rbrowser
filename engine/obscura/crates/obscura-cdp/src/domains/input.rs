@@ -388,7 +388,7 @@ async fn handle_with_hit_source(
                                 var href = link.getAttribute('href');\
                                 if (href && !href.startsWith('javascript:')) {{\
                                     if (href.startsWith('#')) history.pushState(null, '', href);\
-                                    else location.assign(href);\
+                                    else __obscura_followHyperlink(link, href);\
                                 }}\
                             }} else if (submitButton && submitButtonType !== 'button' && submitButtonType !== 'reset' && !globalThis.__obscura_isDisabled(submitButton)) {{\
                                 var form = submitButton.form;\

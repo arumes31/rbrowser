@@ -582,6 +582,9 @@ pub struct ObscuraState {
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
     pub pending_navigation: Option<PendingNavigation>,
+    /// rbrowser: URLs of new windows the page opened (`window.open`, `target=_blank` links), for
+    /// the CDP layer to turn into targets with this page as opener.
+    pub pending_popups: Vec<String>,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -934,6 +937,7 @@ impl ObscuraState {
             #[cfg(feature = "stealth")]
             stealth_client: None,
             pending_navigation: None,
+            pending_popups: Vec::new(),
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
             intercept_tx: None,
@@ -7801,6 +7805,18 @@ fn op_navigate(
     });
 }
 
+/// rbrowser: queues a new window (noopener) for the page's top-level browsing context. The page
+/// checked user activation; frames open windows for the page too.
+#[op2(fast)]
+fn op_open_window(state: &OpState, #[string] url: &str) {
+    let gs = state.borrow::<SharedState>().clone();
+    let mut gs = gs.borrow_mut();
+    // A page that loops on window.open must not queue without bound.
+    if gs.pending_popups.len() < 16 {
+        gs.pending_popups.push(url.to_string());
+    }
+}
+
 #[op2]
 fn op_navigate_post(
     state: &OpState,
@@ -9814,6 +9830,7 @@ pub fn build_extension() -> Extension {
         op_local_storage(),
         op_session_storage(),
         op_navigate(),
+        op_open_window(),
         op_navigate_post(),
         op_session_history(),
         op_history_traverse(),

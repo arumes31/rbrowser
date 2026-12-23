@@ -60,8 +60,10 @@ registry, which only works when both are on the same drive (no symlink privilege
 | Add-ons | puzzle button, `Ctrl+Shift+A` |
 | Window | drag the empty part of the tab row, double-click it to maximize, drag the edges to resize |
 
-Pages cannot open new windows yet: a `target=_blank` link opens in the same tab and
-`window.open` returns `null`. Cookies and localStorage (`storage\`, written when a tab closes and
+Pages that open new windows (`target=_blank` links, `window.open`) open them as new tabs, only
+right after a click or key press (Chrome's popup blocker rule). The new tab has no link back to
+its opener: `window.open` returns `null`, so sign-in popups that report back to the page that
+opened them do not work yet. Cookies and localStorage (`storage\`, written when a tab closes and
 on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
@@ -134,7 +136,7 @@ Gaps the crawl found and that are fixed since: synchronous `XMLHttpRequest` ran 
 iframes were never painted and laid out at 300x150 (which also hid closed shadow roots such as
 Cloudflare Turnstile's), `document.all` was missing, faces of unused font families were fetched, and
 all tabs shared one engine thread. Still open: TLS/HTTP2 fingerprint bot walls, YouTube's stream
-refusal, `window.open` (no popups), and layout cost: layout is not incremental, so a page that
+refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
 inserts nodes one at a time (theverge.com fills its ad slots so, as in Chromium) pays a full
 layout of about 0.7 s each.
 
