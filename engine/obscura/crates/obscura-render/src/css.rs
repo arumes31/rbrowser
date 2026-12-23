@@ -4086,10 +4086,8 @@ impl Stylesheet {
                 }
             },
         );
-        let effective = if !has_own_custom_properties && !registrations_change_parent {
-            None
-        } else {
-            let mut own: Vec<(String, String)> = Vec::new();
+        let mut own: Vec<(String, String)> = Vec::new();
+        if has_own_custom_properties {
             let mut collect_custom = |css: &str| {
                 for decl in crate::style::split_declarations(css) {
                     if let Some((name, val)) = decl.split_once(':') {
@@ -4124,7 +4122,20 @@ impl Stylesheet {
             if shadow_important_flags.has_custom_properties {
                 collect_custom(&shadow_scope_declarations.important);
             }
-
+        }
+        // rbrowser: declarations that only restate inherited plain values (a reset rule matching
+        // every element under an ancestor that set the same values) leave the map as it is.
+        // Share the parent map instead of cloning it for each such element.
+        let restates_parent = own.iter().all(|(name, value)| {
+            !value.contains("var(")
+                && !matches!(value.to_ascii_lowercase().as_str(),
+                    "initial" | "inherit" | "unset" | "revert" | "revert-layer")
+                && !self.registered_custom_properties.contains_key(name)
+                && parent_props.get(name) == Some(value)
+        });
+        let effective = if (!has_own_custom_properties || restates_parent) && !registrations_change_parent {
+            None
+        } else {
             let mut resolved_props = parent_props.clone();
             for (name, registration) in &self.registered_custom_properties {
                 if registration.inherits && resolved_props.contains_key(name) {
@@ -8558,6 +8569,37 @@ mod tests {
             effective.is_none(),
             "an inherited var() use and `--` inside a value must not allocate a new property map"
         );
+    }
+
+    #[test]
+    fn restated_custom_properties_reuse_parent_map() {
+        let tree = obscura_dom::parse_html(r#"<div id="target" class="target"></div>"#);
+        let target = tree.get_element_by_id("target").unwrap();
+        let apply = |css: &str| {
+            let sheet = Stylesheet::parse(&tree, &[css.to_string()]);
+            let parent_props = HashMap::from([
+                ("--gap".to_string(), "0px".to_string()),
+                ("--size".to_string(), "37px".to_string()),
+            ]);
+            let mut matcher = tree.matcher();
+            let mut style = LayoutStyle::default();
+            let effective = sheet.apply(
+                &tree, &mut matcher, target, Some("target"), &["target".to_string()], "div",
+                &mut style, &parent_props, None,
+            );
+            (style, effective)
+        };
+
+        let (style, effective) = apply("* { --gap: 0px } .target { width: var(--size); margin-left: var(--gap) }");
+        assert_eq!(style.width, crate::Dimension::Px(37.0));
+        assert!(effective.is_none(), "a restated inherited value must not copy the property map");
+
+        let (style, effective) = apply("* { --gap: 0px } .target { --size: 5px; width: var(--size) }");
+        assert_eq!(style.width, crate::Dimension::Px(5.0));
+        assert_eq!(effective.unwrap().get("--size").map(String::as_str), Some("5px"));
+
+        let (_, effective) = apply(".target { --gap: initial }");
+        assert!(!effective.unwrap().contains_key("--gap"), "a CSS-wide keyword still resets the value");
     }
 
     #[test]
