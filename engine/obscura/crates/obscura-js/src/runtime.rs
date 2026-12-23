@@ -5528,6 +5528,13 @@ mod tests {
     }
 
     #[test]
+    fn legacy_capture_events_are_no_ops() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate("[document.captureEvents(1), document.releaseEvents(), window.captureEvents(), typeof window.releaseEvents].join()").unwrap(),
+            serde_json::json!(",,,function"));
+    }
+
+    #[test]
     fn document_forms_has_named_access() {
         let mut rt = setup_runtime("<form id=form1></form><form name=login></form><img id=logo><script id=s></script>");
         assert_eq!(rt.evaluate(r#"[document.forms['form1'] === document.getElementById('form1'), document.forms.login.getAttribute('name'),

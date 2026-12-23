@@ -22960,6 +22960,16 @@ if (!('crossOriginIsolated' in globalThis)) {
   Object.defineProperty(globalThis, 'crossOriginIsolated', { get() { return false; }, enumerable: true, configurable: true });
 }
 
+// rbrowser: legacy no-ops that browsers keep (Netscape event capture).
+for (const target of [Document.prototype, globalThis]) {
+  for (const name of ['captureEvents', 'releaseEvents']) {
+    if (typeof target[name] === 'function') continue;
+    const fn = ({ [name]() {} })[name];
+    _markNative(fn);
+    Object.defineProperty(target, name, { value: fn, writable: true, configurable: true, enumerable: true });
+  }
+}
+
 (function _captureEngineAttrMethods() {
   for (const name of Object.getOwnPropertyNames(globalThis)) {
     const C = Object.getOwnPropertyDescriptor(globalThis, name)?.value;
