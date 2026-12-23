@@ -5567,6 +5567,20 @@ mod tests {
     }
 
     #[test]
+    fn document_all_is_an_undetectable_collection() {
+        let mut rt = setup_runtime("<p id=a>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const all = document.all;
+            const before = all.length;
+            document.body.appendChild(document.createElement('div'));
+            return [typeof all, !all, all == null, all === undefined, before, all.length, all[3].id, all.a.id,
+                all.item(0).tagName, all.namedItem('a').id, Object.prototype.toString.call(all),
+                all instanceof HTMLAllCollection, all === document.all].join();
+        })()"#).unwrap(),
+            serde_json::json!("undefined,true,true,false,4,5,a,a,HTML,a,[object HTMLAllCollection],true,true"));
+    }
+
+    #[test]
     fn document_forms_has_named_access() {
         let mut rt = setup_runtime("<form id=form1></form><form name=login></form><img id=logo><script id=s></script>");
         assert_eq!(rt.evaluate(r#"[document.forms['form1'] === document.getElementById('form1'), document.forms.login.getAttribute('name'),

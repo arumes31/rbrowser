@@ -2894,6 +2894,40 @@ fn op_form_cache_buffer<'s, 'i>(
     }
 }
 
+// rbrowser: document.all must be undetectable (typeof "undefined", falsy), which only V8 can make.
+// The v8 crate binds neither MarkAsUndetectable nor SetCallAsFunctionHandler (V8 requires the latter
+// for undetectable instances); its static library exports both, and these member functions take
+// `this` like a C function's first argument, and the 8-byte Local by value, on x86_64 and aarch64.
+unsafe extern "C" {
+    #[cfg_attr(target_env = "msvc", link_name = "?MarkAsUndetectable@ObjectTemplate@v8@@QEAAXXZ")]
+    #[cfg_attr(not(target_env = "msvc"), link_name = "_ZN2v814ObjectTemplate18MarkAsUndetectableEv")]
+    fn v8_object_template_mark_as_undetectable(this: *const v8::ObjectTemplate);
+    #[cfg_attr(target_env = "msvc",
+        link_name = "?SetCallAsFunctionHandler@ObjectTemplate@v8@@QEAAXP6AXAEBV?$FunctionCallbackInfo@VValue@v8@@@2@@ZV?$Local@VValue@v8@@@2@@Z")]
+    #[cfg_attr(not(target_env = "msvc"),
+        link_name = "_ZN2v814ObjectTemplate24SetCallAsFunctionHandlerEPFvRKNS_20FunctionCallbackInfoINS_5ValueEEEENS_5LocalIS2_EE")]
+    fn v8_object_template_set_call_as_function_handler(
+        this: *const v8::ObjectTemplate, callback: unsafe extern "C" fn(*const v8::FunctionCallbackInfo),
+        data: *const v8::Value);
+}
+
+// shortcut: document.all(name) returns undefined instead of the named element; it is rarely called.
+unsafe extern "C" fn undetectable_call(_info: *const v8::FunctionCallbackInfo) {}
+
+#[op2]
+fn op_undetectable_object<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>) -> v8::Local<'s, v8::Value> {
+    let template = v8::ObjectTemplate::new(scope);
+    // SAFETY: `template` is a live handle; the calls set a flag and a callback on the template.
+    unsafe {
+        v8_object_template_set_call_as_function_handler(&*template, undetectable_call, std::ptr::null());
+        v8_object_template_mark_as_undetectable(&*template);
+    }
+    match template.new_instance(scope) {
+        Some(object) => object.into(),
+        None => v8::undefined(scope).into(),
+    }
+}
+
 #[op2(fast)]
 fn op_dom_mutation_generation(state: &OpState, frame_id: u32) -> f64 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -9627,6 +9661,7 @@ pub fn build_extension() -> Extension {
     let mut ops = vec![
         op_dom(),
         op_dom_mutation_generation(),
+        op_undetectable_object(),
         op_dom_link(),
         op_dom_text_content(),
         op_dom_contains(),

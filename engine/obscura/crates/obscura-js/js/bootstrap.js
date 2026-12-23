@@ -7470,6 +7470,12 @@ class Document extends Node {
   get images() { return HTMLCollection._from(this.querySelectorAll("img")); }
   get links() { return HTMLCollection._from(this.querySelectorAll("a[href], area[href]")); }
   get scripts() { return HTMLCollection._from(this.querySelectorAll("script")); }
+  // rbrowser: undetectable like every browser's, so if (document.all) still takes the standards path.
+  get all() {
+    // The collection is falsy, so the cache test compares with undefined.
+    if (this._allCollection === undefined) this._allCollection = _makeAllCollection(this);
+    return this._allCollection;
+  }
   get cookie() {
     // A document without a browsing context is cookie-averse.
     if (this._detached) return "";
@@ -16795,6 +16801,52 @@ const _htmlCollectionProxy = {
     return typeof k === "string" && !!(t.namedItem && t.namedItem(k));
   },
 };
+// rbrowser: HTMLAllCollection. The instance is a V8 undetectable object whose prototype is a Proxy,
+// so indexed and named reads reach the document's elements; the list is rebuilt per DOM mutation.
+// shortcut: document.all(name) is not callable and `name in document.all` only sees the prototype.
+const _allCollectionLists = new WeakMap();
+const _allCollectionMembers = class HTMLAllCollection {
+  get length() { const list = _allCollectionLists.get(this); return list ? list().length : 0; }
+  item(nameOrIndex) {
+    const list = _allCollectionLists.get(this);
+    if (!list || nameOrIndex === undefined) return null;
+    const c = list();
+    return _childListIndex(String(nameOrIndex)) ? c.item(+nameOrIndex) : c.namedItem(nameOrIndex);
+  }
+  namedItem(name) {
+    const list = _allCollectionLists.get(this);
+    return list ? list().namedItem(name) : null;
+  }
+  get [Symbol.toStringTag]() { return "HTMLAllCollection"; }
+};
+// The Proxy is HTMLAllCollection.prototype itself, so instanceof holds.
+globalThis.HTMLAllCollection = function HTMLAllCollection() { throw new TypeError("Illegal constructor"); };
+_markNative(HTMLAllCollection);
+Object.defineProperty(_allCollectionMembers.prototype, "constructor", { value: HTMLAllCollection, writable: true, configurable: true });
+_markNative(_allCollectionMembers.prototype.item);
+_markNative(_allCollectionMembers.prototype.namedItem);
+const _allCollectionPrototype = new Proxy(_allCollectionMembers.prototype, {
+  get(t, k, r) {
+    if (typeof k === "string" && !(k in t)) {
+      const list = _allCollectionLists.get(r);
+      if (list) return list()[k];
+    }
+    return Reflect.get(t, k, r);
+  },
+});
+function _makeAllCollection(doc) {
+  const all = __obscuraCore.ops.op_undetectable_object();
+  if (all === undefined) return undefined;
+  let generation, list = null;
+  _allCollectionLists.set(all, () => {
+    const g = __obscuraCore.ops.op_dom_mutation_generation(_realmFrameId);
+    if (!list || g !== generation || g !== g) { list = HTMLCollection._from(doc.querySelectorAll("*")); generation = g; }
+    return list;
+  });
+  Object.setPrototypeOf(all, _allCollectionPrototype);
+  return all;
+}
+Object.defineProperty(HTMLAllCollection, "prototype", { value: _allCollectionPrototype, writable: false });
 const _tableRowCollections = new WeakMap();
 const _tableRealmMembers = Object.create(null);
 function _tableRowsGetter() {

@@ -115,6 +115,11 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **document.all** (`ops.rs` `op_undetectable_object`, `bootstrap.js` `HTMLAllCollection`): a V8
+  undetectable object (`typeof` is `"undefined"`, falsy) whose prototype Proxy serves indexes, names,
+  `length`, `item` and `namedItem`. The v8 crate binds neither `MarkAsUndetectable` nor
+  `SetCallAsFunctionHandler`, so both are linked by their mangled names. Calling `document.all(name)`
+  returns undefined.
 - **Network runtime for page HTTP** (`obscura-net` `client.rs` `net_runtime`, `runtime.rs`
   render loads): connections and image/font loads run on the `obscura-net` threads, not the
   page thread (a document body is still read by the navigation, so a cancelled one keeps it). A 2 s layout or script no longer stalls every request of the page, and
