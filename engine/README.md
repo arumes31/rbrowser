@@ -77,3 +77,8 @@ Every change is marked with an `rbrowser:` comment.
 - **More event interfaces** (`bootstrap.js`): `NavigateEvent`, `NavigationDestination` and
   `NavigationCurrentEntryChangeEvent` next to `window.navigation`; `SecurityPolicyViolationEvent`,
   `CloseEvent`, `PageTransitionEvent`, `FormDataEvent` and `DragEvent` with their init fields.
+- **Engine attribute methods** (`bootstrap.js`): reflected properties and other internal paths
+  call the engine's own `setAttribute`/`getAttribute`/`removeAttribute`/`hasAttribute`, captured
+  at the end of the bootstrap, not the page's patched `Element.prototype` methods. Consent
+  managers (Osano) patch `setAttribute` to assign `el.src`, which recursed through the engine's
+  `src` setter (comfrt.com, flickr.com, slideshare.net: "Maximum call stack size exceeded").

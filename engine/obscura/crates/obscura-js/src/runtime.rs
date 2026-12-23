@@ -5478,6 +5478,24 @@ mod tests {
     }
 
     #[test]
+    fn reflected_setters_do_not_call_a_patched_set_attribute() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            // Osano's pattern: setAttribute('src') assigns the property, the property setter is the original.
+            const set = Element.prototype.setAttribute;
+            const src = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'src');
+            let calls = 0;
+            Element.prototype.setAttribute = function (n, v) { calls++; if (this.localName === 'script' && n === 'src') { this.src = v; return; } return set.call(this, n, v); };
+            Object.defineProperty(HTMLScriptElement.prototype, 'src', { get: src.get, set(v) { src.set.call(this, v); }, configurable: true });
+            const s = document.createElement('script');
+            s.setAttribute('src', 'https://example.com/a.js');
+            const img = document.createElement('img');
+            img.src = 'https://example.com/i.png';
+            return [s.getAttribute('src'), calls, img.getAttribute('src')].join();
+        })()"#).unwrap(), serde_json::json!("https://example.com/a.js,1,https://example.com/i.png"));
+    }
+
+    #[test]
     fn navigation_api_event_interfaces_exist() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {
