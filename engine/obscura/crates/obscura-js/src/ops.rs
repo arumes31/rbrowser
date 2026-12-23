@@ -4412,6 +4412,9 @@ fn build_request_client(proxy_url: Option<&str>) -> Result<reqwest::Client, Stri
         // a navigation. Keep connections warm longer.
         .pool_idle_timeout(std::time::Duration::from_secs(300))
         .tcp_keepalive(std::time::Duration::from_secs(60));
+    if let Some(tls) = obscura_net::tls::client_config() {
+        builder = builder.use_preconfigured_tls(tls); // rbrowser: also servers without their intermediate
+    }
     if let Some(proxy) = proxy_url {
         let p = obscura_net::reqwest_proxy(proxy).map_err(|e| e.to_string())?;
         builder = builder.proxy(p);

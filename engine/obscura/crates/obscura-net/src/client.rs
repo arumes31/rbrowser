@@ -935,18 +935,90 @@ async fn read_reqwest_body_into(
         .unwrap_or(0)
         .min(limit);
     body.reserve_exact(capacity);
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        BodyReadFailure {
-            timeout: error.is_timeout(),
-            error: ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error))),
-        }
-    })? {
+    // rbrowser: a body that ends when the connection closes (HTTP/1.x, no length, not chunked)
+    // is complete even if the server skips TLS close_notify, as in Chrome (cmjornal.pt failed).
+    // shortcut: reqwest drops Content-Length of a body it decompresses, so a truncated
+    // compressed body with a length also passes; read the raw headers if that matters.
+    let close_delimited = response.version() <= reqwest::Version::HTTP_11
+        && !response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
+        && !response.headers().get_all(reqwest::header::TRANSFER_ENCODING).iter()
+            .any(|v| v.to_str().is_ok_and(|v| v.to_ascii_lowercase().contains("chunked")));
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) if close_delimited && is_unclean_tls_eof(&error) => break,
+            Err(error) => return Err(BodyReadFailure {
+                timeout: error.is_timeout(),
+                error: ObscuraNetError::Network(format!("Failed to read body: {}", error_chain(&error))),
+            }),
+        };
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(BodyReadFailure::failed(response_too_large(url, limit)));
         }
         body.extend_from_slice(&chunk);
     }
     Ok(())
+}
+
+/// rustls' "peer closed connection without sending TLS close_notify" somewhere in the chain.
+fn is_unclean_tls_eof(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof && io.to_string().contains("close_notify")) {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+#[cfg(test)]
+mod unclean_tls_eof_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// HTTPS server that sends `response` and then drops the TCP connection without close_notify.
+    async fn serve_then_drop(response: &'static str) -> u16 {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap().self_signed(&key).unwrap();
+        let config = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let _ = tls.read(&mut [0u8; 4096]).await;
+            tls.write_all(response.as_bytes()).await.unwrap();
+            tls.flush().await.unwrap();
+            let (tcp, _) = tls.into_inner();
+            drop(tcp); // no close_notify
+        });
+        port
+    }
+
+    async fn read(response: &'static str) -> Result<Vec<u8>, ObscuraNetError> {
+        let port = serve_then_drop(response).await;
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let client = reqwest::Client::builder().danger_accept_invalid_certs(true).http1_only().build().unwrap();
+        let resp = client.get(url.as_str()).send().await.unwrap();
+        read_reqwest_body_limited(resp, &url, 1 << 20).await
+    }
+
+    #[tokio::test]
+    async fn a_body_delimited_by_close_survives_a_missing_close_notify() {
+        let body = read("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n<p>hello</p>").await.unwrap();
+        assert_eq!(body, b"<p>hello</p>");
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_short_of_its_length_still_fails() {
+        let error = read("HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n<p>hello</p>").await.unwrap_err();
+        assert!(error.to_string().contains("Failed to read body"), "{error}");
+    }
 }
 
 pub struct ObscuraHttpClient {
@@ -1291,6 +1363,9 @@ impl ObscuraHttpClient {
                 for certificate in configured_root_certificates() {
                     builder = builder.add_root_certificate(certificate.clone());
                 }
+            } else if let Some(tls) = crate::tls::client_config() {
+                // rbrowser: also accept servers that leave out their intermediate (tls.rs).
+                builder = builder.use_preconfigured_tls(tls);
             }
 
             if let Some(proxy) = proxy {
@@ -1982,6 +2057,62 @@ pub(crate) fn request_error(url: &Url, error: &(dyn std::error::Error + 'static)
         cause = error.source();
     }
     ObscuraNetError::Network(text)
+}
+
+/// rbrowser: Chrome's `net::ERR_*` name for a failed request, from its error text (an
+/// `ObscuraNetError` with its cause chain). Everything used to become `net::ERR_FAILED`.
+pub fn net_error_code(text: &str) -> &str {
+    // Already named: just the name, without the detail text after it.
+    if let Some(start) = text.find("net::ERR_") {
+        let name = &text[start..];
+        return &name[..name[9..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).map_or(name.len(), |end| end + 9)];
+    }
+    let t = text.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| t.contains(n));
+    if t.starts_with("request blocked") { "net::ERR_BLOCKED_BY_CLIENT" }
+    else if t.starts_with("too many redirects") { "net::ERR_TOO_MANY_REDIRECTS" }
+    else if has(&["dns error", "no such host", "failed to lookup address", "name or service not known"]) { "net::ERR_NAME_NOT_RESOLVED" }
+    else if has(&["unknownissuer", "badsignature", "unknown issuer"]) { "net::ERR_CERT_AUTHORITY_INVALID" }
+    else if has(&["certificate expired", "expired", "notvalidyet"]) && t.contains("certificate") { "net::ERR_CERT_DATE_INVALID" }
+    else if has(&["notvalidforname", "not valid for name"]) { "net::ERR_CERT_COMMON_NAME_INVALID" }
+    else if t.contains("invalid peer certificate") { "net::ERR_CERT_INVALID" }
+    else if has(&["os error 10061", "connection refused", "no connection could be made"]) { "net::ERR_CONNECTION_REFUSED" }
+    else if t.contains("tcp connect error") && has(&["os error 10060", "timed out"]) { "net::ERR_CONNECTION_TIMED_OUT" }
+    else if has(&["os error 10054", "forcibly closed", "connection reset"]) { "net::ERR_CONNECTION_RESET" }
+    else if t.contains("http2 error") { "net::ERR_HTTP2_PROTOCOL_ERROR" }
+    else if has(&["close_notify", "connection closed", "unexpected eof", "incomplete message"]) { "net::ERR_CONNECTION_CLOSED" }
+    else if has(&["operation timed out", "timed out", "timedout"]) { "net::ERR_TIMED_OUT" }
+    else if has(&["error decoding response body"]) { "net::ERR_CONTENT_DECODING_FAILED" }
+    else if has(&["handshake", "tls", "alert"]) { "net::ERR_SSL_PROTOCOL_ERROR" }
+    else { "net::ERR_FAILED" }
+}
+
+#[cfg(test)]
+mod net_error_code_tests {
+    use super::net_error_code;
+
+    #[test]
+    fn maps_transport_errors_to_chrome_names() {
+        let cases = [
+            ("Network error: https://a/: error sending request for url (https://a/): client error (Connect): tcp connect error: A connection attempt failed because the connected party did not properly respond after a period of time (os error 10060)", "net::ERR_CONNECTION_TIMED_OUT"),
+            ("Network error: u: client error (Connect): An existing connection was forcibly closed by the remote host. (os error 10054)", "net::ERR_CONNECTION_RESET"),
+            ("Network error: u: client error (Connect): dns error: No such host is known. (os error 11001)", "net::ERR_NAME_NOT_RESOLVED"),
+            ("Network error: u: client error (Connect): invalid peer certificate: UnknownIssuer", "net::ERR_CERT_AUTHORITY_INVALID"),
+            ("Network error: u: client error (Connect): invalid peer certificate: Expired", "net::ERR_CERT_DATE_INVALID"),
+            ("Network error: u: client error (SendRequest): http2 error: stream error received: unexpected internal error encountered", "net::ERR_HTTP2_PROTOCOL_ERROR"),
+            ("Network error: u: client error (SendRequest): connection error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls", "net::ERR_CONNECTION_CLOSED"),
+            ("Network error: u: error sending request for url (u): operation timed out", "net::ERR_TIMED_OUT"),
+            ("Network error: u: client error (Connect): tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)", "net::ERR_CONNECTION_REFUSED"),
+            ("Request blocked: https://ads/", "net::ERR_BLOCKED_BY_CLIENT"),
+            ("Too many redirects: https://a/", "net::ERR_TOO_MANY_REDIRECTS"),
+            ("Network error: net::ERR_HTTP_RESPONSE_CODE_FAILURE: HTTP 406 with an empty body for https://a/", "net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
+            ("net::ERR_ABORTED", "net::ERR_ABORTED"),
+            ("something else", "net::ERR_FAILED"),
+        ];
+        for (text, code) in cases {
+            assert_eq!(net_error_code(text), code, "{text}");
+        }
+    }
 }
 
 #[derive(Clone, Debug, thiserror::Error)]

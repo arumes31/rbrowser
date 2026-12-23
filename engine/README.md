@@ -43,3 +43,16 @@ Every change is marked with an `rbrowser:` comment.
   holder of `addEventListener`/`removeEventListener`/`dispatchEvent`, which pick each target's
   original implementation. Pages that keep or wrap these methods (YouTube's ShadyDOM threw
   `this.node.__shady_dispatchEvent is not a function` on window) reach every target.
+- **Net error names** (`obscura-net` `net_error_code`, `obscura-cdp`): `Network.loadingFailed`
+  carries Chrome's `net::ERR_*` name of the cause (`ERR_NAME_NOT_RESOLVED`,
+  `ERR_CONNECTION_TIMED_OUT`, `ERR_CERT_AUTHORITY_INVALID`, `ERR_HTTP2_PROTOCOL_ERROR`, ...);
+  every failure used to be `net::ERR_FAILED`.
+- **Missing intermediate certificates** (`obscura-net/src/tls.rs`, Windows): when webpki finds
+  no issuer, the Windows verifier decides, which fetches the intermediate from the AIA URL as
+  Chrome does (ncert.nic.in, njp.gov.pk failed with `UnknownIssuer`). Same provider, versions,
+  roots and ALPN as reqwest's own config; not used when `SSL_CERT_FILE`/`SSL_CERT_DIR` are set.
+- **Close-delimited bodies without close_notify** (`client.rs` `read_reqwest_body_into`): an
+  HTTP/1.x body with no length that ends with the connection is complete even when the server
+  skips TLS close_notify, as in Chrome (cmjornal.pt failed with "error decoding response body").
+- **reqwest `http2` feature** in the engine workspace, as in the rBrowser build (the engine's own
+  `obscura-net` tests did not compile without it).
