@@ -64,6 +64,33 @@ pub enum InterceptResolution {
     },
 }
 
+/// rbrowser: an embedder's synchronous answer to interception. A synchronous XMLHttpRequest
+/// blocks the page thread, which also runs the CDP loop that forwards `Fetch.requestPaused`,
+/// so with interception on it could not block. With a hook installed, such a request is given
+/// to the hook instead of the channel, and the hook must resolve it before returning.
+pub type SyncInterceptHook = Box<dyn Fn(InterceptedRequest) + Send + Sync>;
+static SYNC_INTERCEPT_HOOK: std::sync::OnceLock<SyncInterceptHook> = std::sync::OnceLock::new();
+
+/// Installs the hook once per process; false if one is already installed.
+pub fn set_sync_intercept_hook(hook: SyncInterceptHook) -> bool {
+    SYNC_INTERCEPT_HOOK.set(hook).is_ok()
+}
+
+thread_local!(static IN_SYNC_FETCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+struct SyncFetchScope;
+impl SyncFetchScope {
+    fn enter() -> Self {
+        IN_SYNC_FETCH.set(true);
+        Self
+    }
+}
+impl Drop for SyncFetchScope {
+    fn drop(&mut self) {
+        IN_SYNC_FETCH.set(false);
+    }
+}
+
 pub struct InterceptedRequest {
     pub request_id: String,
     pub page_id: String,
@@ -1397,7 +1424,9 @@ fn op_fetch_url_sync(
         let gs = state.borrow::<SharedState>().borrow();
         gs.intercept_tx.is_some() && should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url)
     };
-    if intercepted { return Ok(serde_json::json!({ "syncUnavailable": true }).to_string()); }
+    if intercepted && SYNC_INTERCEPT_HOOK.get().is_none() {
+        return Ok(serde_json::json!({ "syncUnavailable": true }).to_string());
+    }
     let request = async {
         let raw = fetch_url_inner(state.clone(), url, method, headers_json, body, origin, "cors".into(),
             credentials, "XHR".into(), None).await?;
@@ -1412,6 +1441,7 @@ fn op_fetch_url_sync(
     };
     let limit = std::time::Duration::from_millis(if timeout_ms == 0 { 120_000 } else { u64::from(timeout_ms) });
     let timer = net_runtime().spawn(tokio::time::sleep(limit));
+    let _scope = SyncFetchScope::enter();
     match block_on(select(Box::pin(request), timer)) {
         Either::Left((result, timer)) => { timer.abort(); result }
         Either::Right(_) => Err(deno_error::JsErrorBox::generic("Synchronous XMLHttpRequest timed out")),
@@ -5127,7 +5157,14 @@ async fn fetch_url_inner(
             resource_type: resource_type_name.to_string(),
             resolver: resolve_tx,
         };
-        if tx.send(intercepted).is_ok() {
+        let sent = match SYNC_INTERCEPT_HOOK.get().filter(|_| IN_SYNC_FETCH.get()) {
+            Some(hook) => {
+                hook(intercepted);
+                true
+            }
+            None => tx.send(intercepted).is_ok(),
+        };
+        if sent {
             was_intercepted = true;
             network_guard.event.as_mut().unwrap().intercepted = true;
             match resolve_rx.await {

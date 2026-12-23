@@ -740,8 +740,16 @@ impl Drop for EnteredRuntime<'_> {
     }
 }
 
+/// rbrowser: runtimes (isolates) alive in this process, for leak checks after closing tabs.
+static LIVE_RUNTIMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn live_runtimes() -> usize {
+    LIVE_RUNTIMES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for ObscuraJsRuntime {
     fn drop(&mut self) {
+        LIVE_RUNTIMES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         {
             self.state.borrow_mut().discard_native_canvases();
@@ -923,6 +931,7 @@ impl ObscuraJsRuntime {
             (runtime, isolate_handle, heap_limit_state)
         };
 
+        LIVE_RUNTIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut instance = ObscuraJsRuntime {
             state,
             object_store: HashMap::new(),
@@ -27145,6 +27154,39 @@ mod tests {
             return [xhr.status, xhr.responseText, xhr.responseURL.endsWith('/hop/0'), xhr.getResponseHeader('content-type'), events.join(' ')].join();
         })()"#).unwrap();
         assert_eq!(value, serde_json::json!("200,arrived,true,text/plain,1 4 load"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn synchronous_xhr_under_interception_asks_the_sync_hook() {
+        crate::ops::set_sync_intercept_hook(Box::new(|request| {
+            let resolution = if request.url.contains("/hooked") {
+                crate::ops::InterceptResolution::Fulfill {
+                    status: 201,
+                    headers: HashMap::from([("content-type".into(), "text/plain".into())]),
+                    body: "from hook".into(),
+                    body_base64: String::new(),
+                }
+            } else {
+                crate::ops::InterceptResolution::Continue { url: None, method: None, headers: None, body: None }
+            };
+            let _ = request.resolver.send(resolution);
+        }));
+        let rt = redirect_chain_runtime(2);
+        // The channel is never read: a request sent there would hang send() until its timeout.
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        rt.set_intercept_tx(tx);
+        rt.set_intercept_enabled(true);
+        let mut rt = rt;
+        let value = rt.evaluate(r#"(() => {
+            const hooked = new XMLHttpRequest();
+            hooked.open('GET', '/hooked', false);
+            hooked.send();
+            const passed = new XMLHttpRequest();
+            passed.open('GET', '/hop/1', false);
+            passed.send();
+            return [hooked.status, hooked.responseText, passed.status, passed.responseText].join();
+        })()"#).unwrap();
+        assert_eq!(value, serde_json::json!("201,from hook,200,arrived"));
     }
 
     #[tokio::test(flavor = "current_thread")]

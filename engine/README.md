@@ -129,8 +129,10 @@ Every change is marked with an `rbrowser:` comment.
   `open(method, url, false)` blocks `send()` until the response is complete; the page thread waits
   (`block_on`, bounded by `xhr.timeout` or two minutes) while the I/O runs on the network runtime,
   and the CORS preflight moved there too. When Fetch interception covers the URL the CDP server would
-  have to answer on the blocked thread, so the request stays asynchronous, as before. rBrowser
-  intercepts every request (add-ons, blocker), so in the app this applies to all pages for now.
+  have to answer on the blocked thread. An embedder can install `ops::set_sync_intercept_hook`:
+  such a request then goes to that hook, which must resolve it before returning; rBrowser answers it
+  with the same add-on and blocker rules as `Fetch.requestPaused`. Without a hook it stays
+  asynchronous, as before.
 - **iframes paint their documents** (`runtime.rs` `paint_child_frames`, `paint.rs`): before a page
   paints, each live child frame (fetched, srcdoc or blank, also inside shadow roots) is laid out and
   painted at its iframe's content box and drawn like a canvas bitmap, nested frames first. Before,

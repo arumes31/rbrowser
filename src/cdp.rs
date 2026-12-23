@@ -88,6 +88,10 @@ pub fn connect(
     let (out_tx, out_rx) = mpsc::channel::<String>();
     let (in_tx, in_rx) = mpsc::channel::<Incoming>();
     let ids = Arc::new(AtomicU64::new(1));
+    // shortcut: the engine keeps one hook per process, so the first connection's interceptor
+    // answers synchronous XHRs of every later one; fine with one window, per-connection if not.
+    let sync = interceptor.clone();
+    obscura_js::ops::set_sync_intercept_hook(Box::new(move |request| sync.answer_sync(request)));
     let cdp = Cdp { tx: out_tx, ids: ids.clone() };
     let acker = cdp.clone();
 
@@ -129,6 +133,17 @@ pub fn connect(
                         let (method, params) = interceptor.answer(v["sessionId"].as_str().unwrap_or_default(), &v["params"]);
                         acker.send(method, params, v["sessionId"].as_str());
                         continue;
+                    }
+                    if v["method"] == "Target.attachedToTarget" {
+                        let (target, session) = (v["params"]["targetInfo"]["targetId"].as_str(), v["params"]["sessionId"].as_str());
+                        if let (Some(target), Some(session), Ok(mut sessions)) = (target, session, interceptor.sessions.write()) {
+                            sessions.insert(target.to_string(), session.to_string());
+                        }
+                    }
+                    if v["method"] == "Target.detachedFromTarget" {
+                        if let (Some(session), Ok(mut sessions)) = (v["params"]["sessionId"].as_str(), interceptor.sessions.write()) {
+                            sessions.retain(|_, s| s != session);
+                        }
                     }
                     if v["method"] == "Page.frameNavigated" && v["params"]["frame"]["parentId"].is_null() {
                         let frame = &v["params"]["frame"];

@@ -16,6 +16,8 @@ pub struct Interceptor {
     /// Add-on origin host (`x1234…`) -> its folder.
     pub ext_dirs: RwLock<HashMap<String, PathBuf>>,
     pub blocker: Arc<Blocker>,
+    /// Target id -> CDP session, for requests the engine hands over without a session.
+    pub sessions: RwLock<HashMap<String, String>>,
 }
 
 impl Interceptor {
@@ -43,6 +45,37 @@ impl Interceptor {
             return ("Fetch.failRequest", json!({ "requestId": id, "errorReason": "BlockedByClient" }));
         }
         ("Fetch.continueRequest", json!({ "requestId": id }))
+    }
+
+    /// Answers a request the engine could not pause over CDP (a synchronous XMLHttpRequest
+    /// blocks the page thread that forwards `Fetch.requestPaused`), with the same rules.
+    pub fn answer_sync(&self, request: obscura_js::ops::InterceptedRequest) {
+        use obscura_js::ops::InterceptResolution;
+        let session = self.sessions.read().ok().and_then(|s| s.get(&request.page_id).cloned()).unwrap_or_default();
+        let params = json!({
+            "requestId": request.request_id,
+            "request": { "url": request.url, "method": request.method },
+            "resourceType": request.resource_type,
+        });
+        let (method, answer) = self.answer(&session, &params);
+        let resolution = match method {
+            "Fetch.fulfillRequest" => {
+                let body_base64 = answer["body"].as_str().unwrap_or_default().to_string();
+                let bytes = base64::engine::general_purpose::STANDARD.decode(&body_base64).unwrap_or_default();
+                let headers = answer["responseHeaders"].as_array().into_iter().flatten()
+                    .filter_map(|h| Some((h["name"].as_str()?.to_string(), h["value"].as_str()?.to_string())))
+                    .collect();
+                InterceptResolution::Fulfill {
+                    status: answer["responseCode"].as_u64().unwrap_or(200) as u16,
+                    headers,
+                    body: String::from_utf8_lossy(&bytes).into_owned(),
+                    body_base64,
+                }
+            }
+            "Fetch.failRequest" => InterceptResolution::Fail { reason: "BlockedByClient".into() },
+            _ => InterceptResolution::Continue { url: None, method: None, headers: None, body: None },
+        };
+        let _ = request.resolver.send(resolution);
     }
 
     fn extension_file(&self, url: &str) -> Option<(u16, &'static str, Vec<u8>)> {
