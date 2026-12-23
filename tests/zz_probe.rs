@@ -57,7 +57,7 @@ fn probe() {
                 // PROBE_NET=<substring>: network events of matching URLs.
                 Ok(Incoming::Msg(v)) if net.as_ref().is_some_and(|n| v["method"].as_str().is_some_and(|m| m.starts_with("Network.")) && v.to_string().contains(n.as_str())) => {
                     let p = &v["params"];
-                    println!("net {:?} {} {} {}", started.elapsed(), v["method"], p["request"]["url"].as_str().or(p["response"]["url"].as_str()).unwrap_or("").chars().take(110).collect::<String>(), p["response"]["status"].as_i64().map(|s| s.to_string()).or(p["errorText"].as_str().map(String::from)).unwrap_or_default());
+                    println!("net {:?} {} {} {} {} {}", started.elapsed(), v["method"], p["requestId"].as_str().unwrap_or(""), p["type"].as_str().unwrap_or(""), p["request"]["url"].as_str().or(p["response"]["url"].as_str()).unwrap_or("").chars().take(110).collect::<String>(), p["response"]["status"].as_i64().map(|s| s.to_string()).or(p["errorText"].as_str().map(String::from)).unwrap_or_default());
                     if let Some(body) = p["request"]["postData"].as_str() { println!("    postData {}", body.chars().take(3000).collect::<String>()); }
                 }
                 // PROBE_LOG=1: exceptions and console messages of every frame.
