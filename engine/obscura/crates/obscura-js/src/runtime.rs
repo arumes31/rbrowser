@@ -5469,6 +5469,26 @@ mod tests {
     }
 
     #[test]
+    fn security_policy_and_close_events_construct() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"[new SecurityPolicyViolationEvent('securitypolicyviolation').isTrusted,
+            new CloseEvent('close', { code: 1000 }).code, new DragEvent('drop').clientX, DragEvent.name,
+            typeof Object.getOwnPropertyDescriptor(SecurityPolicyViolationEvent.prototype, 'blockedURI').get].join()"#).unwrap(),
+            serde_json::json!("false,1000,0,DragEvent,function"));
+    }
+
+    #[test]
+    fn navigation_api_event_interfaces_exist() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const d = (C, p) => typeof Object.getOwnPropertyDescriptor(C.prototype, p).get;
+            const e = new NavigateEvent('navigate', { navigationType: 'replace' });
+            return [typeof navigation, d(NavigateEvent, 'destination'), d(NavigateEvent, 'formData'), d(NavigationDestination, 'url'),
+                'sourceElement' in NavigateEvent.prototype, e.navigationType, e instanceof Event].join();
+        })()"#).unwrap(), serde_json::json!("object,function,function,function,true,replace,true"));
+    }
+
+    #[test]
     fn interface_members_are_own_properties_of_their_interface() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {

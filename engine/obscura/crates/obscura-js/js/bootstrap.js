@@ -15090,6 +15090,57 @@ globalThis.atob = globalThis.atob || ((s) => {
   globalThis.navigation = nav;
 })();
 
+// rbrowser: the Navigation API's event interfaces. Pages that find window.navigation also read
+// NavigateEvent.prototype and NavigationDestination.prototype (Shopify's exit interstitial).
+globalThis.NavigationDestination = class NavigationDestination {
+  constructor() { throw new TypeError('Illegal constructor'); }
+  get url() { return this._url; }
+  get key() { return this._key; }
+  get id() { return this._id; }
+  get index() { return this._index; }
+  get sameDocument() { return this._sameDocument; }
+  getState() { return this._state; }
+};
+globalThis.NavigateEvent = class NavigateEvent extends Event {
+  constructor(t, o = {}) {
+    super(t, o);
+    this.navigationType = o.navigationType || 'push';
+    this.destination = o.destination || null;
+    this.canIntercept = !!o.canIntercept;
+    this.userInitiated = !!o.userInitiated;
+    this.hashChange = !!o.hashChange;
+    this.signal = o.signal || null;
+    this.formData = o.formData || null;
+    this.downloadRequest = o.downloadRequest == null ? null : String(o.downloadRequest);
+    this.info = o.info;
+    this.hasUAVisualTransition = !!o.hasUAVisualTransition;
+    this.sourceElement = o.sourceElement || null;
+  }
+  intercept() { throw new DOMException('This navigation cannot be intercepted.', 'SecurityError'); }
+  scroll() {}
+};
+globalThis.NavigationCurrentEntryChangeEvent = class NavigationCurrentEntryChangeEvent extends Event {
+  constructor(t, o = {}) { super(t, o); this.navigationType = o.navigationType || null; this.from = o.from || null; }
+};
+_markNative(NavigationDestination); _markNative(NavigateEvent); _markNative(NavigationCurrentEntryChangeEvent);
+
+// rbrowser: event interfaces Chrome has that consent and security scripts construct
+// (Transcend airgap.js: new SecurityPolicyViolationEvent(...)). Fields come from the init dictionary.
+for (const [name, Base, fields] of [
+  ['SecurityPolicyViolationEvent', Event, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 }],
+  ['CloseEvent', Event, { wasClean: false, code: 0, reason: '' }],
+  ['PageTransitionEvent', Event, { persisted: false }],
+  ['FormDataEvent', Event, { formData: null }],
+  ['DragEvent', MouseEvent, { dataTransfer: null }],
+]) {
+  if (typeof globalThis[name] === 'function') continue;
+  const C = ({ [name]: class extends Base {
+    constructor(t, o = {}) { super(t, o); for (const k in fields) this[k] = o[k] !== undefined ? o[k] : fields[k]; }
+  } })[name];
+  _markNative(C);
+  globalThis[name] = C;
+}
+
 globalThis.screenX = 0; globalThis.screenY = 0;
 globalThis.screenLeft = 0; globalThis.screenTop = 0;
 globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;

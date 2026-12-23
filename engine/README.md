@@ -74,3 +74,6 @@ Every change is marked with an `rbrowser:` comment.
   interstitial, Transcend airgap.js). `Event.prototype.cancelBubble`; `SubmitEvent.submitter`
   and `ClipboardEvent.clipboardData` from the init dictionary; `requestSubmit` fires a
   `SubmitEvent`.
+- **More event interfaces** (`bootstrap.js`): `NavigateEvent`, `NavigationDestination` and
+  `NavigationCurrentEntryChangeEvent` next to `window.navigation`; `SecurityPolicyViolationEvent`,
+  `CloseEvent`, `PageTransitionEvent`, `FormDataEvent` and `DragEvent` with their init fields.
