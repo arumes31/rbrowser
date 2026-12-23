@@ -5645,6 +5645,39 @@ mod tests {
             serde_json::json!(",,,function"));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn platform_singletons_are_instances_of_their_interfaces() {
+        let mut rt = setup_runtime("<p>x</p>");
+        let value = rt.call_function_on_for_cdp(r#"async () => {
+            const tag = o => Object.prototype.toString.call(o);
+            const status = await navigator.permissions.query({ name: 'geolocation' });
+            const quality = document.createElement('video').getVideoPlaybackQuality();
+            const unknown = await navigator.mediaCapabilities.decodingInfo({ type: 'media-source',
+                video: { contentType: 'video/x-unknown; codecs="nope"', width: 640, height: 360, bitrate: 1e6, framerate: 30 } });
+            let illegal = ''; try { new Location(); } catch (e) { illegal = e.constructor.name; }
+            return [tag(location), location instanceof Location, tag(navigator.mediaCapabilities),
+                typeof MediaCapabilities.prototype.decodingInfo, tag(navigator.permissions), tag(status),
+                status instanceof EventTarget, status.name, status.state, tag(quality), quality.totalVideoFrames,
+                unknown.supported, illegal, Object.keys(window).includes('Location')].join();
+        }"#, None, &[], true, true).await.unwrap();
+        assert_eq!(value.value, Some(serde_json::json!(
+            "[object Location],true,[object MediaCapabilities],function,[object Permissions],[object PermissionStatus],true,geolocation,prompt,[object VideoPlaybackQuality],0,false,TypeError,false")));
+    }
+
+    #[test]
+    fn interface_members_are_enumerable_and_builtins_are_not() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const keys = []; for (const k in document) keys.push(k);
+            const eventKeys = []; for (const k in new Event('x')) eventKeys.push(k);
+            const d = (o, k) => Object.getOwnPropertyDescriptor(o, k).enumerable;
+            return [keys.includes('querySelector'), keys.includes('body'), eventKeys.includes('type'),
+                d(Node.prototype, 'appendChild'), d(Node, 'ELEMENT_NODE'),
+                d(Array.prototype, 'map'), d(Object.prototype, 'toString'),
+                keys.some(k => k.startsWith("_") && !Object.prototype.hasOwnProperty.call(document, k)), Object.keys(document).length === 0 || !Object.keys(document).includes('body')].join();
+        })()"#).unwrap(), serde_json::json!("true,true,true,true,true,false,false,false,true"));
+    }
+
     #[test]
     fn document_all_is_an_undetectable_collection() {
         let mut rt = setup_runtime("<p id=a>x</p>");

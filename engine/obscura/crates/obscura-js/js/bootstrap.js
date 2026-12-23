@@ -9,6 +9,8 @@ const { Map, Set, WeakMap, WeakSet, WeakRef, Promise } = globalThis;
 // after deno_core finishes binding ops and before any page script runs. All
 // browser APIs below close over this reference.
 const __obscuraCore = globalThis.Deno.core;
+// rbrowser: the JavaScript builtins, whose members stay non-enumerable (see _enumerateInterfaceMembers).
+const _builtinGlobals = new Set(Object.getOwnPropertyNames(globalThis));
 
 // Pre-declare all internal globals as non-enumerable so they are invisible
 // to Object.keys(window) / for-in enumeration. Must run before any var
@@ -8597,7 +8599,9 @@ class HTMLVideoElement extends HTMLMediaElement {
   get playsInline() { return _attr('hasAttribute', this, 'playsinline'); }
   set playsInline(value) { value ? _attr('setAttribute', this, 'playsinline', '') : _attr('removeAttribute', this, 'playsinline'); }
   getVideoPlaybackQuality() {
-    return { creationTime: _mediaNow(), totalVideoFrames: 0, droppedVideoFrames: 0, corruptedVideoFrames: 0 };
+    // shortcut: frames are shown by the window's compositor, which does not count them back yet,
+    // so the totals stay 0; report them once the player counts presented and dropped frames.
+    return _videoPlaybackQuality(_mediaNow(), 0, 0);
   }
   requestVideoFrameCallback(callback) {
     return requestAnimationFrame((now) => callback(now, { mediaTime: this.currentTime, width: this.videoWidth, height: this.videoHeight }));
@@ -8605,6 +8609,23 @@ class HTMLVideoElement extends HTMLMediaElement {
   cancelVideoFrameCallback(handle) { cancelAnimationFrame(handle); }
 }
 class HTMLAudioElement extends HTMLMediaElement {}
+const _videoPlaybackQualityKey = Symbol('VideoPlaybackQuality');
+class VideoPlaybackQuality {
+  #creationTime; #total; #dropped;
+  constructor(key, creationTime, total, dropped) {
+    if (key !== _videoPlaybackQualityKey) throw new TypeError("Failed to construct 'VideoPlaybackQuality': Illegal constructor");
+    this.#creationTime = creationTime; this.#total = total; this.#dropped = dropped;
+  }
+  get creationTime() { return this.#creationTime; }
+  get totalVideoFrames() { return this.#total; }
+  get droppedVideoFrames() { return this.#dropped; }
+  get corruptedVideoFrames() { return 0; }
+}
+Object.defineProperty(VideoPlaybackQuality.prototype, Symbol.toStringTag, { value: 'VideoPlaybackQuality', configurable: true });
+Object.defineProperty(globalThis, 'VideoPlaybackQuality', { value: VideoPlaybackQuality, writable: true, configurable: true, enumerable: false });
+function _videoPlaybackQuality(creationTime, total, dropped) {
+  return new VideoPlaybackQuality(_videoPlaybackQualityKey, creationTime, total, dropped);
+}
 
 // on* handler attributes for the non-element event targets below.
 function _defineHandlers(proto, names) {
@@ -9058,6 +9079,30 @@ globalThis.location = {
   replace(url) { __locationNavigate(url, true); },
 };
 const _locationObj = globalThis.location;
+// rbrowser: interface objects for platform singletons that were plain objects (Location,
+// MediaCapabilities, Permissions: toString gave [object Object], `instanceof` failed).
+// `moveMembers` puts methods and accessors on the prototype, as WebIDL does; Location keeps them
+// own, because they are [LegacyUnforgeable].
+function _adoptInterface(name, obj, moveMembers = true, parent = Object.prototype) {
+  const C = { [name]: function () { throw new TypeError("Failed to construct '" + name + "': Illegal constructor"); } }[name];
+  const proto = Object.create(parent);
+  Object.defineProperty(proto, 'constructor', { value: C, writable: true, configurable: true });
+  Object.defineProperty(proto, Symbol.toStringTag, { value: name, configurable: true });
+  Object.defineProperty(C, 'prototype', { value: proto, writable: false });
+  if (moveMembers) {
+    for (const key of Object.getOwnPropertyNames(obj)) {
+      const d = Object.getOwnPropertyDescriptor(obj, key);
+      if (typeof d.value !== 'function' && !d.get && !d.set) continue;
+      Object.defineProperty(proto, key, { ...d, enumerable: true, configurable: true });
+      delete obj[key];
+    }
+  }
+  if (obj) Object.setPrototypeOf(obj, proto);
+  Object.defineProperty(globalThis, name, { value: C, writable: true, configurable: true, enumerable: false });
+  _markNative(C);
+  return C;
+}
+_adoptInterface('Location', _locationObj, false);
 Object.defineProperty(globalThis, 'location', {
   get() { return _locationObj; },
   set(url) { __locationNavigate(String(url), false); },
@@ -9475,9 +9520,10 @@ globalThis.navigator = {
     var n = params && params.name;
     // Chrome defaults privacy-sensitive permissions to "prompt", not "granted";
     // returning "granted" for camera/microphone is a bot tell.
-    if (n === 'notifications') return Promise.resolve({state: (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt', onchange: null});
-    if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') return Promise.resolve({state: 'prompt', onchange: null});
-    return Promise.resolve({state: 'granted', onchange: null});
+    var state = 'granted';
+    if (n === 'notifications') state = (globalThis.Notification && Notification.permission === 'granted') ? 'granted' : 'prompt';
+    else if (n === 'geolocation' || n === 'camera' || n === 'microphone' || n === 'midi') state = 'prompt';
+    return Promise.resolve(_permissionStatus(String(n), state));
   } },
   getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
   getGamepads() { return []; },
@@ -19742,14 +19788,43 @@ if (typeof navigator.credentials === 'undefined') {
   navigator.credentials = { get(){return Promise.resolve(null);}, create(){return Promise.resolve(null);}, store(){return Promise.resolve();}, preventSilentAccess(){return Promise.resolve();} };
 }
 
+// rbrowser: answers from the decoder, as MediaSource.isTypeSupported and canPlayType do. It used
+// to report every configuration supported, so players picked codecs the decoder cannot play.
 navigator.mediaCapabilities = {
   decodingInfo(cfg) {
-    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, keySystemAccess: null, configuration: cfg });
+    if (!cfg || typeof cfg !== 'object' || !cfg.type || (!cfg.video && !cfg.audio)) {
+      return Promise.reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The configuration needs a type and an audio or video configuration."));
+    }
+    const types = [cfg.video && cfg.video.contentType, cfg.audio && cfg.audio.contentType].filter(Boolean);
+    const playable = (type) => cfg.type === 'media-source' ? MediaSource.isTypeSupported(type)
+      : cfg.type === 'file' ? HTMLMediaElement.prototype.canPlayType.call(document.createElement('video'), type) !== ''
+      : false;
+    const supported = types.length > 0 && types.every(playable);
+    // Media Foundation decodes in hardware where it can.
+    return Promise.resolve({ supported, smooth: supported, powerEfficient: supported, keySystemAccess: null, configuration: cfg });
   },
   encodingInfo(cfg) {
-    return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, configuration: cfg });
+    // No encoder: MediaRecorder and WebRTC sending are not implemented.
+    return Promise.resolve({ supported: false, smooth: false, powerEfficient: false, configuration: cfg });
   },
 };
+_adoptInterface('MediaCapabilities', navigator.mediaCapabilities);
+_adoptInterface('Permissions', navigator.permissions);
+const _permissionStatusKey = Symbol('PermissionStatus');
+const _PermissionStatus = class PermissionStatus extends EventTarget {
+  #name; #state;
+  constructor(key, name, state) {
+    if (key !== _permissionStatusKey) throw new TypeError("Failed to construct 'PermissionStatus': Illegal constructor");
+    super();
+    this.#name = name; this.#state = state;
+  }
+  get name() { return this.#name; }
+  get state() { return this.#state; }
+};
+_defineHandlers(_PermissionStatus.prototype, ['change']);
+Object.defineProperty(_PermissionStatus.prototype, Symbol.toStringTag, { value: 'PermissionStatus', configurable: true });
+Object.defineProperty(globalThis, 'PermissionStatus', { value: _PermissionStatus, writable: true, configurable: true, enumerable: false });
+function _permissionStatus(name, state) { return new _PermissionStatus(_permissionStatusKey, name, state); }
 navigator.locks = {
   request(name, opts, cb) {
     if (typeof opts === 'function') { cb = opts; opts = {}; }
@@ -23128,6 +23203,26 @@ for (const target of [Document.prototype, globalThis]) {
     }
   }
   Object.setPrototypeOf(nav, NP);
+})();
+
+// rbrowser: WebIDL operations, attributes and constants are enumerable on interface prototypes and
+// constructors. Class syntax made ours non-enumerable, so `for (k in document)` or an event-copying
+// loop saw nothing. JavaScript builtins keep their non-enumerable members; `_` helpers stay hidden.
+(function _enumerateInterfaceMembers() {
+  const skip = new Set(['constructor', 'prototype', 'length', 'name', 'arguments', 'caller']);
+  for (const name of Object.getOwnPropertyNames(globalThis)) {
+    if (_builtinGlobals.has(name) || !/^[A-Z]/.test(name)) continue;
+    const C = Object.getOwnPropertyDescriptor(globalThis, name).value;
+    if (typeof C !== 'function' || !C.prototype || typeof C.prototype !== 'object') continue;
+    for (const target of [C.prototype, C]) {
+      for (const key of Object.getOwnPropertyNames(target)) {
+        if (skip.has(key) || key.startsWith('_')) continue;
+        const d = Object.getOwnPropertyDescriptor(target, key);
+        if (d.enumerable || !d.configurable) continue;
+        Object.defineProperty(target, key, { ...d, enumerable: true });
+      }
+    }
+  }
 })();
 
 // Compile common bodies at snapshot build time without invoking them.
