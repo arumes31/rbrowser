@@ -66,3 +66,4 @@ Every change is marked with an `rbrowser:` comment.
 - **Own intrinsics** (`bootstrap.js`): the bootstrap scope keeps the original `Map`, `Set`,
   `WeakMap`, `WeakSet`, `WeakRef` and `Promise`, so a page replacing them with polyfills does not
   break attributes, events and animation frames (work24.go.kr).
+- **Globals** (`bootstrap.js`): `SVGAnimatedString`, `WebKitCSSMatrix` and `WebKitMutationObserver`.

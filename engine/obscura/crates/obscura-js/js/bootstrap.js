@@ -22804,6 +22804,11 @@ if (typeof Response !== 'undefined' && Response.prototype && !Response.prototype
   }
 })();
 
+// rbrowser: interfaces the engine already has under another name or only internally.
+if (typeof globalThis.SVGAnimatedString !== 'function') globalThis.SVGAnimatedString = SVGAnimatedString;
+if (typeof globalThis.WebKitCSSMatrix !== 'function' && typeof globalThis.DOMMatrix === 'function') globalThis.WebKitCSSMatrix = globalThis.DOMMatrix;
+if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMutationObserver = globalThis.MutationObserver;
+
 // rbrowser: Chrome keeps these members on the interface named here; the engine inherits them from a
 // shared prototype (often Element), so Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype,
 // 'src') was undefined and page code patching it threw. Mirror the inherited descriptor onto the

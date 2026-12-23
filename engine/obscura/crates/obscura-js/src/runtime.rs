@@ -5467,6 +5467,13 @@ mod tests {
     }
 
     #[test]
+    fn svg_animated_string_and_webkit_aliases_are_global() {
+        let mut rt = setup_runtime("<svg><a href='#x' class='c'></a></svg>");
+        assert_eq!(rt.evaluate(r#"[document.querySelector('a').className instanceof SVGAnimatedString,
+            WebKitCSSMatrix === DOMMatrix, WebKitMutationObserver === MutationObserver].join()"#).unwrap(), serde_json::json!("true,true,true"));
+    }
+
+    #[test]
     fn page_polyfills_of_map_and_set_do_not_break_the_dom() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {
