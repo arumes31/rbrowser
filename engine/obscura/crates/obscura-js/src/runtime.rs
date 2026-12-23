@@ -2769,7 +2769,9 @@ impl ObscuraJsRuntime {
             let image_generation = profile.and_then(|profile| state.render_resources.begin_html_image_request(&url, profile));
             (url, profile, is_font, image_generation)
         }).collect();
-        let task = tokio::spawn(async move {
+        // rbrowser: on the network runtime, so a long layout or script on the page thread
+        // neither stalls the loads nor keeps their concurrency permits after they finish.
+        let task = obscura_net::client::net_runtime().spawn(async move {
             use deno_core::futures::StreamExt as _;
             let loads = deno_core::futures::stream::iter(requests.into_iter().map(
                 |(raw, profile, is_font, image_request_generation)| {

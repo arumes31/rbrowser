@@ -902,6 +902,35 @@ fn reject_oversized_content_length(
     Ok(())
 }
 
+/// rbrowser: page HTTP runs here, not on the page thread. That thread also runs V8, style,
+/// layout and paint, and hyper drives a connection on the runtime that opened it, so a 2 s
+/// layout stalled every request of the page, images included, until it ended.
+pub fn net_runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("obscura-net")
+            .enable_all()
+            .build()
+            .expect("network runtime")
+    })
+}
+
+/// rbrowser: runs `future` on [`net_runtime`]; dropping the returned future aborts it there.
+pub async fn on_net_runtime<T: Send + 'static>(
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut handle = AbortOnDrop(net_runtime().spawn(future));
+    (&mut handle.0).await
+}
+
 /// Read a response with a cap on both advertised and decoded body bytes.
 pub async fn read_reqwest_body_limited(
     response: reqwest::Response,
@@ -1832,9 +1861,10 @@ impl ObscuraHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = req_builder.send().await.map_err(|e| {
-                request_error(&current_url, &e)
-            })?;
+            // rbrowser: on the network runtime (see `net_runtime`).
+            let resp = on_net_runtime(req_builder.send()).await
+                .map_err(|e| ObscuraNetError::Network(format!("request task failed: {e}")))?
+                .map_err(|e| request_error(&current_url, &e))?;
 
             let status = resp.status();
             validate_reqwest_cors_response(
@@ -1906,7 +1936,17 @@ impl ObscuraHttpClient {
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
             let read = {
                 let response = captured.get_mut();
-                read_reqwest_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
+                let (url, limit, mut body) = (response.url.clone(), request.max_response_bytes, std::mem::take(&mut response.body));
+                match on_net_runtime(async move {
+                    let read = read_reqwest_body_into(resp, &url, limit, &mut body).await;
+                    (read, body)
+                }).await {
+                    Ok((read, body)) => {
+                        response.body = body;
+                        read
+                    }
+                    Err(e) => Err(BodyReadFailure::failed(ObscuraNetError::Network(format!("body task failed: {e}")))),
+                }
             };
             if let Err(failure) = read {
                 captured.failed(failure.timeout);

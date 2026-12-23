@@ -11994,6 +11994,8 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         std::thread::spawn(move || {
+                            // Accepted sockets inherit non-blocking mode on Windows.
+                            stream.set_nonblocking(false).unwrap();
                             stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
                             let mut request = [0u8; 2048];
                             let read = stream.read(&mut request).unwrap_or(0);
@@ -12054,6 +12056,67 @@ mod tests {
             "load returned before the image: {:?}", started.elapsed());
         assert_eq!(load_page.evaluate_script("document.readyState + ':' + window.__loaded").unwrap(),
             serde_json::json!("complete:true"));
+    }
+
+    /// rbrowser: render-resource loads run off the page thread. A script that keeps the page
+    /// thread busy must not hold back an image request started before it: the connection, the
+    /// server's delay and the body read all happen while the script runs.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_loads_progress_while_the_page_thread_is_busy() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let served_thread = served.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let Ok(mut stream) = stream else { break };
+                let served = served_thread.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0u8; 2048];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let is_image = String::from_utf8_lossy(&request[..read]).starts_with("GET /slow.svg ");
+                    let (content_type, body): (&str, &[u8]) = if is_image {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        ("image/svg+xml", br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"/>"#)
+                    } else {
+                        ("text/html", b"<body></body>")
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                    if is_image {
+                        served.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "busy-image".into(), None, false, None, None, true,
+        ));
+        let mut page = super::Page::new("busy-image".into(), context);
+        page.navigate_with_wait(&format!("http://{address}/page"), crate::lifecycle::WaitUntil::DomContentLoaded)
+            .await
+            .unwrap();
+        page.evaluate_script("document.body.innerHTML = '<img src=\"/slow.svg\">'").unwrap();
+        // Started without an await before the busy script, so this thread never polls it.
+        assert_eq!(page.spawn_pending_render_resources(), 1);
+        page.evaluate_script("const end = Date.now() + 1500; while (Date.now() < end) {}").unwrap();
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst),
+            "the image request waited for the busy script");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while page.has_pending_render_resources() {
+                page.run_autonomous_event_loop_turn().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
     }
 
     /// A page with a transport and one `<img>`, wired the way `init_js` does

@@ -1271,15 +1271,7 @@ async fn read_body_capped(
 /// rbrowser: script fetches run on their own threads. The page thread also runs V8, layout
 /// and paint; while a long task runs it polls no sockets, and a 0.3 s request took 5 s.
 fn net_runtime() -> &'static tokio::runtime::Runtime {
-    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("obscura-net")
-            .enable_all()
-            .build()
-            .expect("network runtime")
-    })
+    obscura_net::client::net_runtime()
 }
 
 /// Runs `future` on the network runtime; dropping the returned future (a cancelled fetch)
