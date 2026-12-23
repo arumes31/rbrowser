@@ -5517,6 +5517,17 @@ mod tests {
     }
 
     #[test]
+    fn window_prototype_chain_and_secure_context() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const chain = [];
+            for (let p = Object.getPrototypeOf(window); p; p = Object.getPrototypeOf(p)) chain.push(Object.prototype.toString.call(p));
+            return [Object.prototype.toString.call(window), Object.getPrototypeOf(window) === Window.prototype, window instanceof Window,
+                window instanceof EventTarget, chain.join('/'), typeof isSecureContext, crossOriginIsolated].join();
+        })()"#).unwrap(), serde_json::json!("[object Window],true,true,true,[object Window]/[object WindowProperties]/[object Object]/[object Object],boolean,false"));
+    }
+
+    #[test]
     fn navigation_api_event_interfaces_exist() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => {

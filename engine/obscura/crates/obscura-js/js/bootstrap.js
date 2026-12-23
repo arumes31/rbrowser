@@ -22923,6 +22923,38 @@ if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMu
   }
 })();
 
+// rbrowser: window's prototype chain as in browsers: Window.prototype, WindowProperties,
+// EventTarget.prototype. The global's own first prototype was an anonymous object, so
+// Object.prototype.toString.call(window) said [object Object].
+(function _windowPrototypeChain() {
+  const proto = Object.getPrototypeOf(globalThis);
+  if (!proto || proto === Object.prototype || proto === Window.prototype) return;
+  Window.prototype = proto;
+  Object.defineProperty(proto, 'constructor', { value: Window, writable: true, configurable: true, enumerable: false });
+  Object.defineProperty(proto, Symbol.toStringTag, { value: 'Window', configurable: true });
+  const properties = Object.create(Object.getPrototypeOf(proto));
+  Object.defineProperty(properties, Symbol.toStringTag, { value: 'WindowProperties', configurable: true });
+  Object.setPrototypeOf(proto, properties);
+})();
+
+// rbrowser: isSecureContext (pages gate clipboard, service workers and WebCrypto on it) and
+// crossOriginIsolated (no COOP/COEP isolation here).
+if (!('isSecureContext' in globalThis)) {
+  Object.defineProperty(globalThis, 'isSecureContext', {
+    get() {
+      let url;
+      try { url = new URL(__currentUrl()); } catch (_) { return false; }
+      if (url.protocol === 'https:' || url.protocol === 'wss:' || url.protocol === 'file:' || url.protocol === 'about:') return true;
+      const host = url.hostname;
+      return host === 'localhost' || host.endsWith('.localhost') || /^127\./.test(host) || host === '[::1]';
+    },
+    enumerable: true, configurable: true,
+  });
+}
+if (!('crossOriginIsolated' in globalThis)) {
+  Object.defineProperty(globalThis, 'crossOriginIsolated', { get() { return false; }, enumerable: true, configurable: true });
+}
+
 (function _captureEngineAttrMethods() {
   for (const name of Object.getOwnPropertyNames(globalThis)) {
     const C = Object.getOwnPropertyDescriptor(globalThis, name)?.value;

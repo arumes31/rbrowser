@@ -106,3 +106,6 @@ Every change is marked with an `rbrowser:` comment.
   it loads, frames queued behind it do not stop the page's timers and fetch callbacks, and the
   pump parks on the fetch instead of spinning. On YouTube the page froze for 15 s to over a
   minute behind Google's sign-in iframe; the later stream refusal has another cause.
+- **Window prototype chain, isSecureContext** (`bootstrap.js`): `window`'s first prototype is
+  `Window.prototype` (`[object Window]`), then `WindowProperties`, then `EventTarget.prototype`.
+  `isSecureContext` (https, wss, file, about and localhost) and `crossOriginIsolated` (false) exist.
