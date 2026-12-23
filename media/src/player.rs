@@ -215,7 +215,7 @@ impl Player {
         video.wake.notify_all();
         let p = st.queue.front()?.clone();
         // Up to one frame early is fine (see frame_into).
-        if p.pts_us > time_us + early_us(&st) {
+        if p.pts_us > time_us + early_us(&st, time_us) {
             return None;
         }
         st.shown_pts = Some(p.pts_us);
@@ -239,7 +239,7 @@ impl Player {
             return if st.exhausted { done } else { FrameResult::Waiting };
         }
         // Up to one frame early is fine: the clock and the frame rate never line up exactly.
-        if p.pts_us > time_us + early_us(&st) {
+        if p.pts_us > time_us + early_us(&st, time_us) {
             return if st.shown_pts.is_some() { FrameResult::NoChange } else { FrameResult::Waiting };
         }
         if st.shown_pts == Some(p.pts_us) {
@@ -318,11 +318,11 @@ impl Drop for Player {
 }
 
 /// How early a picture may be shown: one frame, as the clock and the frame rate never line up.
-/// The first picture (after opening or a seek) up to a second early: streams whose first
-/// picture comes after 0 (B-frames without an edit list) start with it, as in Chromium
-/// (`kSeekToStartFudgeRoom`), instead of waiting at 0 forever.
-fn early_us(st: &State) -> i64 {
-    if st.shown_pts.is_none() { 1_000_000 } else { 20_000 }
+/// At the start (opening, or a seek into the first second) the first picture up to a second
+/// early: streams whose first picture comes after 0 (B-frames without an edit list) start with
+/// it, as Chromium does (`kSeekToStartFudgeRoom`), instead of waiting at 0 forever.
+fn early_us(st: &State, time_us: i64) -> i64 {
+    if st.shown_pts.is_none() && time_us < 1_000_000 { 1_000_000 } else { 20_000 }
 }
 
 /// Drops pictures whose time has passed, keeping the latest one that is due.

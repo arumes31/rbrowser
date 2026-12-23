@@ -150,6 +150,22 @@ pub fn output() -> Option<Arc<Mixer>> {
                             std::thread::park();
                         }
                     }
+                    // RBROWSER_NULL_AUDIO=1: without a device (a disconnected remote session), a
+                    // silent sink paced by the wall clock, so soak tests exercise the sound path.
+                    None if std::env::var_os("RBROWSER_NULL_AUDIO").is_some() => {
+                        let mixer = Mixer::new(48_000, 2);
+                        let _ = tx.send(Some(mixer.clone()));
+                        let start = std::time::Instant::now();
+                        let mut played = 0u64;
+                        let mut buf = Vec::new();
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            let due = (start.elapsed().as_secs_f64() * 48_000.0) as u64;
+                            buf.resize((due - played) as usize * 2, 0.0);
+                            mixer.mix(&mut buf);
+                            played = due;
+                        }
+                    }
                     None => {
                         let _ = tx.send(None);
                     }
