@@ -2982,7 +2982,12 @@ impl ObscuraJsRuntime {
                     state.render_resources.seed_font_shared(load.url, bytes);
                     crate::ops::invalidate_render_resource_geometry(state);
                 }
-                (None, None) if is_font => state.render_resources.seed_font_missing(load.url),
+                (None, None) if is_font => {
+                    state.render_resources.seed_font_missing(load.url);
+                    // rbrowser: a new layout (the screencast's) requests the face's next src format.
+                    crate::ops::invalidate_render_resource_geometry(state);
+                    state.activity_generation = state.activity_generation.wrapping_add(1);
+                }
                 (Some(profile), bytes) => Self::seed_shared_render_image_resource_for_request(state, load.url, profile, bytes, load.image_request_generation),
                 (None, bytes) => Self::seed_shared_render_resource(state, load.url, bytes),
             }

@@ -716,7 +716,9 @@ fn css_resource_urls_with_relevance(
         // consumed, the same shape as the `@import` skip above.
         if let Some((length, family, sources)) = css_font_face_rule(rest, base) {
             if family.is_none_or(&mut font_face_used) {
-                urls.extend(sources);
+                // rbrowser: only the first source the renderer will try; it requests the
+                // next one itself if this one fails (Chrome fetches one format per face).
+                urls.extend(sources.into_iter().take(1));
             }
             index += length;
             rule_start = true;
@@ -7217,11 +7219,7 @@ mod tests {
         "#;
         assert_eq!(
             css_resource_urls(css, &base),
-            vec![
-                "https://example.test/font/probe.woff2".to_string(),
-                "https://example.test/font/probe.woff".to_string(),
-                "https://example.test/font/probe.ttf".to_string(),
-            ]
+            vec!["https://example.test/font/probe.woff2".to_string()]
         );
     }
 

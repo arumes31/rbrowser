@@ -129,3 +129,8 @@ Every change is marked with an `rbrowser:` comment.
 - **Primary session** (`dispatch.rs` `primary_session`): a navigation the page starts itself,
   its background events and intercepted requests go to a screencasting or explicitly attached
   session, not to whichever of it and the managed `{id}-session` the HashMap gave first.
+- **One font format at a time** (`obscura-render` `paint.rs` `load_font_sources`, `obscura-browser`
+  `page.rs` CSS warmup, `runtime.rs`): an `@font-face` `src` list is tried in order; the next
+  format is requested only after the current one fails, as in Chrome. The warmup and the renderer
+  used to fetch every listed format at once (woff2, woff and ttf of the same font). A failed font
+  load now triggers a new layout so the next format is found.

@@ -914,6 +914,12 @@ impl RenderResourceCache {
         }
     }
 
+    /// rbrowser: an async network load that has neither bytes nor a failure yet.
+    fn awaits_response(&self, url: &str) -> bool {
+        let url = network_resource_url(url);
+        !self.sync_loading_enabled && !self.stopped.contains(&url) && !self.entries.contains_key(&url)
+    }
+
     fn get_or_load(&mut self, url: &str, is_font: bool) -> Option<Arc<[u8]>> {
         let url = network_resource_url(url);
         if self.stopped.contains(&url) { return None; }
@@ -8423,6 +8429,11 @@ fn load_font_sources(
                     italic: rule.italic,
                 }, index));
                 break;
+            }
+            // rbrowser: the next src format is requested only after this one fails, as in
+            // Chrome; requesting every listed format at once tripled font traffic.
+            if let FontSource::Url(url) = source {
+                if !url.starts_with("data:") && cache.awaits_response(url) { break; }
             }
         }
     }
@@ -19314,6 +19325,20 @@ mod tests {
             assert!(fetch_and_decode_font(url, None, &mut cache).is_none());
             assert_eq!(cache.retained_byte_len(), 7);
         }
+    }
+
+    #[test]
+    fn next_font_format_is_requested_only_after_a_failure() {
+        let tree = parse_html(r#"<style>@font-face{font-family:F;src:url(f.woff2) format("woff2"),url(f.woff) format("woff")}</style><p>x</p>"#);
+        let mut cache = RenderResourceCache::with_loader(|_: &str| None);
+        cache.set_sync_loading_enabled(false);
+        let base = Some("https://example.test/");
+        collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen, base, &mut cache, &[]);
+        let urls = |cache: &mut RenderResourceCache| cache.take_sync_misses().into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+        assert_eq!(urls(&mut cache), ["https://example.test/f.woff2"]);
+        cache.seed_font_missing("https://example.test/f.woff2".into());
+        collect_web_fonts(&tree, (800.0, 600.0), crate::CssMediaType::Screen, base, &mut cache, &[]);
+        assert_eq!(urls(&mut cache), ["https://example.test/f.woff"]);
     }
 
     #[test]
