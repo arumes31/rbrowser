@@ -212,6 +212,12 @@ async fn send_on_net_runtime(request: wreq::RequestBuilder, url: &Url, retry_res
 #[cfg(feature = "stealth")]
 static FETCHED_INTERMEDIATES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 #[cfg(feature = "stealth")]
+static CHAIN_REPAIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(feature = "stealth")]
+fn fetched_generation() -> usize {
+    FETCHED_INTERMEDIATES.lock().map(|list| list.len()).unwrap_or(0)
+}
+#[cfg(feature = "stealth")]
 static CHAIN_REPAIR_TRIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(feature = "stealth")]
@@ -266,7 +272,8 @@ fn ca_issuers_url(der: &[u8]) -> Option<Url> {
         }
         let len = rest[1] as usize;
         let url = rest.get(2..2 + len).and_then(|bytes| std::str::from_utf8(bytes).ok()).and_then(|text| Url::parse(text).ok());
-        if let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) {
+        // Plain http only, as Chrome fetches them: an https URL could need the chain being repaired.
+        if let Some(url) = url.filter(|url| url.scheme() == "http") {
             return Some(url);
         }
     }
@@ -279,7 +286,9 @@ fn ca_issuers_url(der: &[u8]) -> Option<Url> {
 /// which still has to end at a trusted root, so it can never make an untrusted chain pass.
 /// Returns whether a new intermediate was added. Runs at most once per host and process.
 #[cfg(feature = "stealth")]
-async fn fetch_missing_intermediates(url: &Url, proxy_url: Option<&str>, allow_private_network: bool) -> bool {
+async fn fetch_missing_intermediates(
+    url: &Url, proxy_url: Option<&str>, allow_private_network: bool, platform: StealthPlatform,
+) -> bool {
     use btls::x509::X509;
     let Some(host) = url.host_str() else { return false };
     let key = format!("{host}:{}", url.port_or_known_default().unwrap_or(443));
@@ -291,7 +300,9 @@ async fn fetch_missing_intermediates(url: &Url, proxy_url: Option<&str>, allow_p
         tried.push(key);
     }
     // Only to read the certificate the server presents: no cookies, no body, nothing but HEAD /.
+    // Same Chrome handshake as the page's requests, so the origin sees no other ClientHello.
     let mut builder = wreq::Client::builder()
+        .emulation(wreq_util::Emulation::builder().profile(wreq_util::Profile::Chrome145).platform(platform.wreq()).build())
         .tls_cert_verification(false)
         .tls_info(true)
         .timeout(Duration::from_secs(10))
@@ -339,8 +350,9 @@ async fn fetch_missing_intermediates(url: &Url, proxy_url: Option<&str>, allow_p
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
-    /// rbrowser: `client` rebuilt with intermediates fetched for a server's incomplete chain.
-    rebuilt: std::sync::Mutex<Option<wreq::Client>>,
+    /// rbrowser: `client` rebuilt with intermediates fetched for a server's incomplete chain, and
+    /// how many fetched intermediates the current client (rebuilt or not) was built with.
+    rebuilt: std::sync::Mutex<(Option<wreq::Client>, usize)>,
     proxy_url: Option<String>,
     allow_private_network: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
@@ -389,9 +401,10 @@ impl StealthHttpClient {
         allow_private_network: bool,
         platform: StealthPlatform,
     ) -> Self {
+        let generation = fetched_generation();
         Self {
             client: Self::build_client(proxy_url, allow_private_network, platform),
-            rebuilt: std::sync::Mutex::new(None),
+            rebuilt: std::sync::Mutex::new((None, generation)),
             proxy_url: proxy_url.map(str::to_owned),
             allow_private_network,
             allow_file_access: false,
@@ -455,10 +468,14 @@ impl StealthHttpClient {
     }
 
     fn client(&self) -> Result<wreq::Client, ObscuraNetError> {
-        if let Some(client) = self.rebuilt.lock().ok().and_then(|rebuilt| rebuilt.clone()) {
+        if let Some(client) = self.rebuilt.lock().ok().and_then(|rebuilt| rebuilt.0.clone()) {
             return Ok(client);
         }
         self.client.clone()
+    }
+
+    fn generation(&self) -> usize {
+        self.rebuilt.lock().map(|rebuilt| rebuilt.1).unwrap_or(0)
     }
 
     /// Sends on the network runtime. A handshake that fails for want of an issuer is retried
@@ -468,21 +485,32 @@ impl StealthHttpClient {
         -> Result<wreq::Response, ObscuraNetError>
     {
         let copy = request.try_clone();
+        let sent_with = self.generation();
         match send_on_net_runtime(request, url, retry_reset).await? {
             Err(error) if is_unknown_issuer(&error) => {
                 let Some(copy) = copy else { return Err(request_error(url, &error)) };
-                let proxy = self.proxy_url.clone();
-                let (task_url, allow) = (url.clone(), self.allow_private_network);
-                let added = crate::client::on_net_runtime(async move {
-                    fetch_missing_intermediates(&task_url, proxy.as_deref(), allow).await
-                }).await.unwrap_or(false);
-                if !added {
-                    return Err(request_error(url, &error));
+                // One repair at a time: a request that failed while another repaired the chain,
+                // or a client built before that, retries with what was fetched meanwhile.
+                let _repair = CHAIN_REPAIR_LOCK.lock().await;
+                if fetched_generation() <= sent_with {
+                    let proxy = self.proxy_url.clone();
+                    let (task_url, allow, platform) = (url.clone(), self.allow_private_network, self.platform);
+                    let added = crate::client::on_net_runtime(async move {
+                        fetch_missing_intermediates(&task_url, proxy.as_deref(), allow, platform).await
+                    }).await.unwrap_or(false);
+                    if !added {
+                        return Err(request_error(url, &error));
+                    }
                 }
-                let client = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform)?;
-                if let Ok(mut rebuilt) = self.rebuilt.lock() {
-                    *rebuilt = Some(client.clone());
+                if self.generation() < fetched_generation() {
+                    let generation = fetched_generation();
+                    let rebuilt = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform)?;
+                    if let Ok(mut slot) = self.rebuilt.lock() {
+                        *slot = (Some(rebuilt), generation);
+                    }
                 }
+                let client = self.client()?;
+                drop(_repair);
                 let (_, request) = copy.build_split();
                 let request = request.map_err(|e| request_error(url, &e))?;
                 crate::client::on_net_runtime(async move { client.execute(request).await })
@@ -1019,6 +1047,21 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn stealth_chain_repair_serves_concurrent_requests_and_older_clients() {
+        let root = ca(None);
+        let intermediate = ca(Some((&root.0, &root.1)));
+        TEST_ROOTS.lock().unwrap().push(root.0.der().to_vec());
+        let url = incomplete_chain_server((&intermediate.0, &intermediate.1), intermediate.0.der().to_vec()).await;
+        let older = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let results = futures_util::future::join_all((0..5).map(|_| client.fetch(&url))).await;
+        for result in results {
+            assert_eq!(result.expect("every concurrent request completes the chain").body, b"ok");
+        }
+        assert_eq!(older.fetch(&url).await.expect("a client built before the repair").body, b"ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn stealth_chain_repair_never_trusts_what_it_fetched() {
         // An intermediate under an untrusted root is only a candidate issuer, not an anchor.
         let root = ca(None);
@@ -1387,7 +1430,7 @@ mod tests {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
             client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
-            rebuilt: std::sync::Mutex::new(None),
+            rebuilt: std::sync::Mutex::new((None, 0)),
             proxy_url: None,
             allow_private_network: true,
             allow_file_access: false,
