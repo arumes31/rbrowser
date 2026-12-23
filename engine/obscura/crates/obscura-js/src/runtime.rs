@@ -5437,6 +5437,19 @@ mod tests {
     }
 
     #[test]
+    fn html_document_xpath_evaluator_and_service_worker_registration_exist() {
+        let mut rt = setup_runtime("<div id='d'><b>x</b><b>y</b></div>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            HTMLDocument.prototype.rbMark = 1;
+            const ev = new XPathEvaluator();
+            const n = ev.evaluate('//b', document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null).snapshotLength;
+            const first = document.createExpression('//b').evaluate(document, XPathResult.FIRST_ORDERED_NODE_TYPE).singleNodeValue.textContent;
+            return [document instanceof HTMLDocument, document instanceof Document, document.rbMark, String(document),
+                n, first, typeof navigator.serviceWorker.getRegistration].join();
+        })()"#).unwrap(), serde_json::json!("true,true,1,[object HTMLDocument],2,x,function"));
+    }
+
+    #[test]
     fn form_ownership_tracks_explicit_ids_and_tree_order() {
         let mut rt = setup_runtime("<form id='f'><input id='a'><input id='b' form='g'><input id='empty' form=''></form><form id='g'></form><input id='c' form='f'><div id='block'></div>");
         assert_eq!(rt.evaluate(r#"(() => {

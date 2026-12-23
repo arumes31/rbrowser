@@ -9395,7 +9395,7 @@ globalThis.navigator = {
     },
     toJSON() { return {brands:this.brands,mobile:this.mobile,platform:this.platform}; },
   },
-  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
+  serviceWorker: { ready: new Promise(() => {}), register(){return Promise.resolve();}, getRegistrations(){return Promise.resolve([]);}, getRegistration(){return Promise.resolve(undefined);}, startMessages(){}, controller: null, oncontrollerchange: null, onmessage: null, addEventListener(){}, removeEventListener(){}, dispatchEvent(event){_demoteAuthorEvent(event);return true;} },
   mediaDevices: {
     enumerateDevices() {
       return Promise.resolve([
@@ -16536,6 +16536,26 @@ globalThis.DOMImplementation = DOMImplementation;
 globalThis.Node = Node;
 globalThis.Element = Element;
 globalThis.Document = Document;
+// rbrowser: HTMLDocument is the interface of HTML documents; sites patch HTMLDocument.prototype
+// and test document instanceof HTMLDocument (16 of 1,400 crawled sites threw without it).
+const _HTMLDocument = class HTMLDocument extends Document {};
+globalThis.HTMLDocument = _HTMLDocument;
+// rbrowser: XPathEvaluator and XPathExpression over document.evaluate.
+class XPathExpression {
+  constructor(expression) { this._expression = String(expression); }
+  evaluate(contextNode, type, result) { return ((contextNode && contextNode.ownerDocument) || document).evaluate(this._expression, contextNode, null, type, result); }
+}
+class XPathEvaluator {
+  createExpression(expression) { return new XPathExpression(expression); }
+  createNSResolver(node) { return node; }
+  evaluate(expression, contextNode, resolver, type, result) { return ((contextNode && contextNode.ownerDocument) || document).evaluate(expression, contextNode, resolver, type, result); }
+}
+globalThis.XPathExpression = XPathExpression;
+globalThis.XPathEvaluator = XPathEvaluator;
+if (!Document.prototype.createExpression) {
+  Document.prototype.createExpression = function createExpression(expression) { return new XPathExpression(expression); };
+  Document.prototype.createNSResolver = function createNSResolver(node) { return node; };
+}
 // CSSStyleDeclaration is the type of element.style and getComputedStyle(); it is
 // pre-declared non-enumerable in _preHideInternals, but unlike the other WebIDL
 // interfaces it had no value assignment, leaving `window.CSSStyleDeclaration`
@@ -21992,7 +22012,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
   _installWasmStreamingFallback();
 
   const documentNid = +_dom("document_node_id");
-  const document = new Document(documentNid);
+  const document = new _HTMLDocument(documentNid);
   _document = document;
   _activeFontDemandSet = null;
   if (onWrittenLoad) _documentRootState(_documentInstances, document).onWrittenLoad = onWrittenLoad;

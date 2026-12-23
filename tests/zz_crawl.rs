@@ -71,8 +71,8 @@ fn handle(v: &Value, session: &str, s: &mut Seen) {
             s.exceptions.push(first_line(d["exception"]["description"].as_str().or(d["text"].as_str()).unwrap_or("?")));
         }
         Some("Runtime.consoleAPICalled") if p["type"] == "error" => {
-            let a = &p["args"][0];
-            s.console.push(first_line(a["value"].as_str().or(a["description"].as_str()).unwrap_or("?")));
+            let args = p["args"].as_array().map(|a| a.iter().take(3).map(|a| a["value"].as_str().map(String::from).or(a["description"].as_str().map(String::from)).unwrap_or_else(|| a["value"].to_string())).collect::<Vec<_>>().join(" "));
+            s.console.push(first_line(&args.unwrap_or_default()));
         }
         Some("Network.responseReceived") if p["type"] == "Document" && s.status.is_null() => {
             s.status = p["response"]["status"].clone();

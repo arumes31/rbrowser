@@ -43,3 +43,8 @@ Every change is marked with an `rbrowser:` comment.
   holder of `addEventListener`/`removeEventListener`/`dispatchEvent`, which pick each target's
   original implementation. Pages that keep or wrap these methods (YouTube's ShadyDOM threw
   `this.node.__shady_dispatchEvent is not a function` on window) reach every target.
+- **HTTP/2 header lists** (`obscura-net/src/client.rs`, `obscura-js/src/ops.rs`): up to 256 KiB
+  like Chrome; hyper's 16 KiB default reset responses with large CSP headers (gemini.google.com).
+- **HTMLDocument, XPathEvaluator** (`bootstrap.js`): the live document is an `HTMLDocument`;
+  `XPathEvaluator`, `XPathExpression` and `document.createExpression` wrap `document.evaluate`;
+  `navigator.serviceWorker.getRegistration` exists. Found by the 10,000-site crawl.
