@@ -138,7 +138,9 @@ Cloudflare Turnstile's), `document.all` was missing, faces of unused font famili
 all tabs shared one engine thread. Still open: TLS/HTTP2 fingerprint bot walls, YouTube's stream
 refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
 inserts nodes one at a time (theverge.com fills its ad slots so, as in Chromium) pays a full
-layout of about 0.7 s each.
+layout of about 0.7 s each. On 23 slow sites, loaded by the build before these fixes and the build
+after them in turn (2 rounds, one site per process), 35 of 46 loads reached `complete` against
+31: nova.rs now completes in about 8 s (before: never), theguardian.com in 3 s instead of 10 s.
 
 ## Limits
 
