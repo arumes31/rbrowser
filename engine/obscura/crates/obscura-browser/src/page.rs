@@ -13543,6 +13543,44 @@ mod tests {
         }
     }
 
+    /// rbrowser: the transfer limit must not hold requests the client has not answered yet.
+    /// Otherwise a client that answers between long page-thread tasks sees 16 pauses per
+    /// round trip, and a page with 100 images needs seven round trips to load.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_image_pauses_before_the_client_answers_any() {
+        use obscura_js::ops::InterceptResolution;
+        let (address, peak, _open, _seen) = spawn_counting_svg_server(0, 6);
+        let body: String = (0..40).map(|i| format!(r#"<img src="http://{address}/{i}.svg">"#)).collect();
+        let mut page = page_with_transport_and_body("pause-all", &format!("http://{address}/page"), "");
+        page.js.as_ref().unwrap().set_intercept_page_id("pause-all");
+        let mut requests = page.enable_interception();
+        page.js.as_mut().unwrap().set_dom(parse_html(&format!("<html><body>{body}</body></html>")));
+        page.js.as_mut().unwrap().run_page_init();
+        let ((), paused) = tokio::join!(async {
+            page.prepare_screenshot_resources(3_000).await;
+            assert!(!page.has_pending_render_resources());
+            assert_eq!(page.evaluate("document.images[39].naturalWidth"), serde_json::json!(20.0));
+            drop(page);
+        }, async {
+            let mut held = Vec::new();
+            while held.len() < 40 {
+                match tokio::time::timeout(std::time::Duration::from_secs(1), requests.recv()).await {
+                    Ok(Some(request)) => held.push(request),
+                    _ => break,
+                }
+            }
+            let paused = held.len();
+            for request in held {
+                request.resolver.send(InterceptResolution::Continue { url: None, method: None, headers: None, body: None }).ok().unwrap();
+            }
+            paused
+        });
+        assert_eq!(paused, 40, "requests waiting for the client must not hold transfer permits");
+        assert!(peak.load(std::sync::atomic::Ordering::SeqCst) <= obscura_js::ops::RENDER_RESOURCE_CONCURRENCY,
+            "transfers stay bounded: {}", peak.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
     async fn intercepted_image_rewrites_keep_the_private_network_gate() {

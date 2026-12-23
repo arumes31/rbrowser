@@ -2780,9 +2780,6 @@ impl ObscuraJsRuntime {
                 let limiter = limiter.clone();
                 let fallback = (raw.clone(), profile, is_font);
                 let load = async move {
-                    // Every load of this page waits for the same permits, so
-                    // repeated scans cannot multiply the request rate.
-                    let _permit = limiter.acquire_owned().await.ok();
                     let parsed = match url::Url::parse(&raw) {
                         Ok(parsed) => parsed,
                         Err(_) => {
@@ -2814,7 +2811,9 @@ impl ObscuraJsRuntime {
                         }
                         _ => {}
                     }
-                    let (response, network_event) = fetcher.fetch(&parsed, request).await;
+                    // Every load of this page waits for the same permits, so
+                    // repeated scans cannot multiply the request rate.
+                    let (response, network_event) = fetcher.fetch(&parsed, request, Some(limiter)).await;
                     crate::ops::RenderResourceLoad {
                         generation,
                         url: raw,
@@ -2848,7 +2847,8 @@ impl ObscuraJsRuntime {
                     })
                 },
             ))
-            .buffer_unordered(crate::ops::RENDER_RESOURCE_CONCURRENCY);
+            // rbrowser: the limiter bounds transfers; paused interceptions wait outside it.
+            .buffer_unordered(MAX_PENDING_RENDER_RESOURCES);
             deno_core::futures::pin_mut!(loads);
             while let Some(load) = loads.next().await {
                 tracing::debug!(

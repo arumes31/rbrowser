@@ -2309,10 +2309,13 @@ impl RenderResourceFetcher {
         }
     }
 
-    pub(crate) async fn fetch(&self, url: &url::Url, request: ResourceRequest) -> (Option<obscura_net::Response>, Option<JsNetworkEvent>) {
+    /// `limiter` bounds the transfers only. rbrowser: an intercepted request holds no permit
+    /// while its client decides, so every paused load reaches the client in one round trip.
+    pub(crate) async fn fetch(&self, url: &url::Url, request: ResourceRequest, limiter: Option<Arc<tokio::sync::Semaphore>>) -> (Option<obscura_net::Response>, Option<JsNetworkEvent>) {
+        let permit = || async { match &limiter { Some(limiter) => limiter.clone().acquire_owned().await.ok(), None => None } };
         let Some(interception) = self.interception.as_ref().filter(|interception| {
             matches!(url.scheme(), "http" | "https") && should_intercept_url(true, &interception.patterns, url.as_str())
-        }) else { return (self.fetch_unintercepted(url, request).await, None); };
+        }) else { let _permit = permit().await; return (self.fetch_unintercepted(url, request).await, None); };
         let mut target = url.clone();
         let mut method = String::from("GET");
         let mut headers = None;
@@ -2386,7 +2389,7 @@ impl RenderResourceFetcher {
                         fulfilled = Some(obscura_net::Response { url: url.clone(), status, headers, body: bytes, redirected_from: Vec::new() });
                     }
                 }
-            } else { return (self.fetch_unintercepted(url, request).await, None); }
+            } else { let _permit = permit().await; return (self.fetch_unintercepted(url, request).await, None); }
         }
         let response = if let Some(response) = fulfilled {
             if let Some(callbacks) = &self.callbacks {
@@ -2396,6 +2399,7 @@ impl RenderResourceFetcher {
             }
             Some(response)
         } else {
+            let _permit = permit().await;
             // Both request-local transports validate the rewritten URL again,
             // including the private-network gate and guarded DNS resolution.
             #[cfg(feature = "stealth")]
@@ -10696,7 +10700,7 @@ async fn op_load_image_metadata(state: Rc<RefCell<OpState>>, nid: u32, frame_id:
         (None, None)
     } else {
         let parsed_url = parsed_url.as_ref().unwrap();
-        fetcher.fetch(parsed_url, resource_request).await
+        fetcher.fetch(parsed_url, resource_request, None).await
     } };
     let (response, network_event) = tokio::select! {
         response = fetch => response,

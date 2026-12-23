@@ -48,3 +48,6 @@ Every change is marked with an `rbrowser:` comment.
   not the page thread. A 2 s layout or script no longer stalls every request of the page, and
   a finished load gives back its concurrency permit at once. The engine workspace enables
   reqwest `http2`, which `http2_max_header_list_size` needs (only the app enabled it).
+- **Render-resource permits** (`ops.rs` `RenderResourceFetcher::fetch`): the 16 transfer
+  permits cover the transfer only. An intercepted image or font waits for the client's answer
+  without one, so all paused loads reach the client in one round trip, not 16 per round trip.
