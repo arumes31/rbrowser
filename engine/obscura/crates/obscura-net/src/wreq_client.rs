@@ -194,20 +194,154 @@ async fn send_get_with_connection_reset_retry(
 /// thread busy in layout, or blocked in a synchronous XHR, would stall every request on it.
 #[cfg(feature = "stealth")]
 async fn send_on_net_runtime(request: wreq::RequestBuilder, url: &Url, retry_reset: bool)
-    -> Result<wreq::Response, ObscuraNetError>
+    -> Result<Result<wreq::Response, wreq::Error>, ObscuraNetError>
 {
     let task_url = url.clone();
     crate::client::on_net_runtime(async move {
         if retry_reset { send_get_with_connection_reset_retry(request, &task_url).await } else { request.send().await }
     })
     .await
-    .map_err(|e| ObscuraNetError::Network(format!("request task failed: {e}")))?
-    .map_err(|e| request_error(url, &e))
+    .map_err(|e| ObscuraNetError::Network(format!("request task failed: {e}")))
+}
+
+/// rbrowser: certificate store of the wreq transport. Without one wreq trusts only the Mozilla
+/// roots; Chrome on Windows also trusts the Windows ROOT store (company CAs) and completes a
+/// chain the server sent without its intermediate. So: Mozilla roots, the Windows ROOT store,
+/// intermediates fetched by [`fetch_missing_intermediates`], and SSL_CERT_FILE/SSL_CERT_DIR on top
+/// (they used to replace the Mozilla roots here, which broke every public site).
+#[cfg(feature = "stealth")]
+static FETCHED_INTERMEDIATES: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "stealth")]
+static CHAIN_REPAIR_TRIED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(feature = "stealth")]
+fn windows_root_certs() -> &'static [Vec<u8>] {
+    static ROOTS: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        #[cfg(windows)]
+        { rustls_native_certs::load_native_certs().certs.into_iter().map(|cert| cert.to_vec()).collect() }
+        #[cfg(not(windows))]
+        { Vec::new() }
+    })
+}
+
+#[cfg(feature = "stealth")]
+fn stealth_cert_store(extra_roots: &[Vec<u8>]) -> Result<wreq::tls::trust::CertStore, wreq::Error> {
+    let fetched = FETCHED_INTERMEDIATES.lock().map(|list| list.clone()).unwrap_or_default();
+    let mut builder = wreq::tls::trust::CertStore::builder()
+        .add_der_certs(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|cert| cert.as_ref()))
+        .add_der_certs(windows_root_certs())
+        .add_der_certs(extra_roots)
+        .add_der_certs(&fetched);
+    #[cfg(test)]
+    { builder = builder.add_der_certs(tests::TEST_ROOTS.lock().unwrap().clone().iter()); }
+    if crate::client::custom_cert_store_requested(
+        std::env::var_os("SSL_CERT_FILE").as_deref(),
+        std::env::var_os("SSL_CERT_DIR").as_deref(),
+    ) {
+        builder = builder.set_default_paths();
+    }
+    builder.build()
+}
+
+/// A handshake that failed because no trusted issuer was found (a missing intermediate or an
+/// unknown root), not an expired or misnamed certificate.
+#[cfg(feature = "stealth")]
+fn is_unknown_issuer(error: &wreq::Error) -> bool {
+    let text = error_chain(error).to_ascii_lowercase();
+    text.contains("certificate_verify_failed")
+        && !text.contains("expired") && !text.contains("hostname") && !text.contains("not yet valid")
+}
+
+/// The caIssuers URL of a certificate's Authority Information Access extension. Found by its
+/// OID (1.3.6.1.5.5.7.48.2) followed by a URI general name, which avoids an ASN.1 parser.
+#[cfg(feature = "stealth")]
+fn ca_issuers_url(der: &[u8]) -> Option<Url> {
+    const OID: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02];
+    let mut rest = der;
+    while let Some(at) = rest.windows(OID.len()).position(|window| window == OID) {
+        rest = &rest[at + OID.len()..];
+        if rest.len() < 2 || rest[0] != 0x86 || rest[1] >= 0x80 {
+            continue;
+        }
+        let len = rest[1] as usize;
+        let url = rest.get(2..2 + len).and_then(|bytes| std::str::from_utf8(bytes).ok()).and_then(|text| Url::parse(text).ok());
+        if let Some(url) = url.filter(|url| matches!(url.scheme(), "http" | "https")) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Fetches the intermediates a server left out, the way Chrome does, by following the caIssuers
+/// URLs from the leaf upwards. A fetched certificate is kept only if it signed the one below it
+/// and is not self-signed: it is then one more candidate issuer for BoringSSL's chain building,
+/// which still has to end at a trusted root, so it can never make an untrusted chain pass.
+/// Returns whether a new intermediate was added. Runs at most once per host and process.
+#[cfg(feature = "stealth")]
+async fn fetch_missing_intermediates(url: &Url, proxy_url: Option<&str>, allow_private_network: bool) -> bool {
+    use btls::x509::X509;
+    let Some(host) = url.host_str() else { return false };
+    let key = format!("{host}:{}", url.port_or_known_default().unwrap_or(443));
+    {
+        let Ok(mut tried) = CHAIN_REPAIR_TRIED.lock() else { return false };
+        if tried.contains(&key) || tried.len() >= 4096 {
+            return false;
+        }
+        tried.push(key);
+    }
+    // Only to read the certificate the server presents: no cookies, no body, nothing but HEAD /.
+    let mut builder = wreq::Client::builder()
+        .tls_cert_verification(false)
+        .tls_info(true)
+        .timeout(Duration::from_secs(10))
+        .dns_resolver(Arc::new(SsrfGuardResolver::new(allow_private_network)))
+        .redirect(wreq::redirect::Policy::none());
+    if let Some(proxy) = proxy_url.and_then(|proxy| crate::client::stealth_proxy(proxy).ok()) {
+        builder = builder.proxy(proxy);
+    }
+    let Ok(probe) = builder.build() else { return false };
+    let mut origin = url.clone();
+    origin.set_path("/");
+    origin.set_query(None);
+    origin.set_fragment(None);
+    let leaf = match probe.head(origin.as_str()).send().await {
+        Ok(response) => response.extensions().get::<wreq::tls::TlsInfo>().and_then(|info| info.peer_certificate().map(<[u8]>::to_vec)),
+        Err(_) => None,
+    };
+    let Some(mut child) = leaf.and_then(|der| X509::from_der(&der).ok()) else { return false };
+    let mut added = false;
+    for _ in 0..3 {
+        let Some(issuer_url) = child.to_der().ok().and_then(|der| ca_issuers_url(&der)) else { break };
+        if validate_url(&issuer_url, allow_private_network).is_err() {
+            break;
+        }
+        let Ok(response) = probe.get(issuer_url.as_str()).send().await else { break };
+        let Ok(body) = read_wreq_body_limited(response, &issuer_url, 64 * 1024).await else { break };
+        let Some(parent) = X509::from_der(&body).ok().or_else(|| X509::from_pem(&body).ok()) else { break };
+        let signed_child = parent.public_key().ok().is_some_and(|key| child.verify(&key).unwrap_or(false));
+        let self_signed = parent.issued(&parent).is_ok();
+        if !signed_child || self_signed {
+            break;
+        }
+        let Ok(der) = parent.to_der() else { break };
+        if let Ok(mut list) = FETCHED_INTERMEDIATES.lock() {
+            if !list.contains(&der) && list.len() < 256 {
+                list.push(der);
+                added = true;
+            }
+        }
+        child = parent;
+    }
+    added
 }
 
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
+    /// rbrowser: `client` rebuilt with intermediates fetched for a server's incomplete chain.
+    rebuilt: std::sync::Mutex<Option<wreq::Client>>,
+    proxy_url: Option<String>,
     allow_private_network: bool,
     /// Lets `fetch_file_url` read local files. Off by default.
     pub allow_file_access: bool,
@@ -257,6 +391,8 @@ impl StealthHttpClient {
     ) -> Self {
         Self {
             client: Self::build_client(proxy_url, allow_private_network, platform),
+            rebuilt: std::sync::Mutex::new(None),
+            proxy_url: proxy_url.map(str::to_owned),
             allow_private_network,
             allow_file_access: false,
             block_trackers: tracker_blocking_enabled(
@@ -300,38 +436,13 @@ impl StealthHttpClient {
             .dns_resolver(Arc::new(SsrfGuardResolver::new(allow_private_network)))
             .redirect(wreq::redirect::Policy::none());
 
-        // Honor SSL_CERT_FILE / SSL_CERT_DIR in the stealth client too.
-        //
-        // `client.rs` (the reqwest path) already reads these via `configured_root_paths()` and
-        // feeds `add_root_certificate`, so a private CA works there. This client did not, which
-        // made the *better-fingerprinted* transport the only one unable to reach hosts behind a
-        // private/national CA (measured against a Brazilian government portal whose leaf is
-        // issued by an ICP-Brasil intermediate: `--stealth` failed with CERTIFICATE_VERIFY_FAILED
-        // while the reqwest path, with SSL_CERT_FILE set, completed the handshake).
-        //
-        // Two deliberate constraints:
-        //
-        // 1. `tls_cert_store` is used, NOT `tls_options`. `emulation()` overwrites `tls_options`
-        //    wholesale ("This will overwrite the existing configuration"), so setting TLS options
-        //    here would silently discard the Chrome fingerprint — the whole point of this client.
-        //    `tls_cert_store` is a separate field on the config and composes with emulation.
-        //
-        // 2. Opt-in only. Supplying a store REPLACES the webpki roots (see `set_cert_store` in
-        //    `tls/conn/ext.rs`), it does not add to them. Applying it unconditionally would break
-        //    every ordinary site whenever the bundle is incomplete. With neither variable set,
-        //    behaviour is byte-for-byte what it was before.
-        if crate::client::custom_cert_store_requested(
-            std::env::var_os("SSL_CERT_FILE").as_deref(),
-            std::env::var_os("SSL_CERT_DIR").as_deref(),
-        ) {
-            match wreq::tls::trust::CertStore::builder().set_default_paths().build() {
-                Ok(store) => builder = builder.tls_cert_store(store),
-                Err(error) => tracing::warn!(
-                    %error,
-                    "SSL_CERT_FILE/SSL_CERT_DIR set but the certificate store failed to build; \
-                     continuing with the default roots"
-                ),
-            }
+        // Honor SSL_CERT_FILE / SSL_CERT_DIR in the stealth client too (measured against a Brazilian
+        // government portal behind an ICP-Brasil intermediate). `tls_cert_store`, not `tls_options`:
+        // `emulation()` overwrites `tls_options` wholesale, which would discard the Chrome fingerprint.
+        // rbrowser: the store is always set, see `stealth_cert_store`.
+        match stealth_cert_store(&[]) {
+            Ok(store) => builder = builder.tls_cert_store(store),
+            Err(error) => tracing::warn!(%error, "certificate store failed to build; continuing with the default roots"),
         }
 
         if let Some(proxy) = proxy {
@@ -343,8 +454,44 @@ impl StealthHttpClient {
             .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))
     }
 
-    fn client(&self) -> Result<&wreq::Client, ObscuraNetError> {
-        self.client.as_ref().map_err(Clone::clone)
+    fn client(&self) -> Result<wreq::Client, ObscuraNetError> {
+        if let Some(client) = self.rebuilt.lock().ok().and_then(|rebuilt| rebuilt.clone()) {
+            return Ok(client);
+        }
+        self.client.clone()
+    }
+
+    /// Sends on the network runtime. A handshake that fails for want of an issuer is retried
+    /// once after fetching the intermediates the server left out (see
+    /// [`fetch_missing_intermediates`]), on a client rebuilt with them.
+    async fn send(&self, request: wreq::RequestBuilder, url: &Url, retry_reset: bool)
+        -> Result<wreq::Response, ObscuraNetError>
+    {
+        let copy = request.try_clone();
+        match send_on_net_runtime(request, url, retry_reset).await? {
+            Err(error) if is_unknown_issuer(&error) => {
+                let Some(copy) = copy else { return Err(request_error(url, &error)) };
+                let proxy = self.proxy_url.clone();
+                let (task_url, allow) = (url.clone(), self.allow_private_network);
+                let added = crate::client::on_net_runtime(async move {
+                    fetch_missing_intermediates(&task_url, proxy.as_deref(), allow).await
+                }).await.unwrap_or(false);
+                if !added {
+                    return Err(request_error(url, &error));
+                }
+                let client = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform)?;
+                if let Ok(mut rebuilt) = self.rebuilt.lock() {
+                    *rebuilt = Some(client.clone());
+                }
+                let (_, request) = copy.build_split();
+                let request = request.map_err(|e| request_error(url, &e))?;
+                crate::client::on_net_runtime(async move { client.execute(request).await })
+                    .await
+                    .map_err(|e| ObscuraNetError::Network(format!("request task failed: {e}")))?
+                    .map_err(|e| request_error(url, &e))
+            }
+            result => result.map_err(|e| request_error(url, &e)),
+        }
     }
 
     /// The OS family the emulation profile claims.
@@ -546,7 +693,7 @@ impl StealthHttpClient {
             }
 
             let in_flight = InFlightGuard::new(&self.in_flight);
-            let resp = send_on_net_runtime(req, &current_url, method == wreq::Method::GET).await?;
+            let resp = self.send(req, &current_url, method == wreq::Method::GET).await?;
 
             let status = resp.status();
             validate_wreq_cors_response(
@@ -738,7 +885,7 @@ impl StealthHttpClient {
         }
 
         let in_flight = InFlightGuard::new(&self.in_flight);
-        let resp = send_on_net_runtime(req, url, false).await?;
+        let resp = self.send(req, url, false).await?;
 
         let status = resp.status();
         if store_cookies {
@@ -779,6 +926,112 @@ impl StealthHttpClient {
 
 #[cfg(all(test, feature = "stealth"))]
 mod tests {
+    /// Roots the chain repair tests trust, in place of SSL_CERT_FILE (process-wide).
+    use super::{ca_issuers_url, FETCHED_INTERMEDIATES};
+
+    pub(super) static TEST_ROOTS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+    fn ca(issuer: Option<(&rcgen::Certificate, &rcgen::KeyPair)>) -> (rcgen::Certificate, rcgen::KeyPair) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.distinguished_name.push(rcgen::DnType::CommonName, format!("test ca {}", rand_suffix()));
+        let cert = match issuer {
+            Some((cert, issuer_key)) => params.signed_by(&key, cert, issuer_key).unwrap(),
+            None => params.self_signed(&key).unwrap(),
+        };
+        (cert, key)
+    }
+
+    fn rand_suffix() -> u64 {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u8(0);
+        hasher.finish()
+    }
+
+    /// An HTTPS server on 127.0.0.1 that sends only its leaf, whose caIssuers URL points at a
+    /// plain HTTP server handing out `issuer_der`. Returns the HTTPS URL.
+    async fn incomplete_chain_server(issuer: (&rcgen::Certificate, &rcgen::KeyPair), issuer_der: Vec<u8>) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let aia = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aia_url = format!("http://127.0.0.1:{}/ca.der", aia.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = aia.accept().await {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", issuer_der.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&issuer_der).await;
+            }
+        });
+        let url = aia_url.as_bytes();
+        let mut access = vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02, 0x86, url.len() as u8];
+        access.extend_from_slice(url);
+        let mut description = vec![0x30, access.len() as u8];
+        description.extend(access);
+        let mut extension = vec![0x30, description.len() as u8];
+        extension.extend(description);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        params.custom_extensions.push(rcgen::CustomExtension::from_oid_content(&[1, 3, 6, 1, 5, 5, 7, 1, 1], extension));
+        let leaf = params.signed_by(&key, issuer.0, issuer.1).unwrap();
+        let config = tokio_rustls::rustls::ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()))
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                    let _ = tls.read(&mut [0u8; 4096]).await;
+                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        Url::parse(&format!("https://127.0.0.1:{port}/page")).unwrap()
+    }
+
+    #[test]
+    fn ca_issuers_url_is_read_from_the_aia_extension() {
+        let mut der = vec![0x30, 0x00, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x86, 0x0e];
+        der.extend_from_slice(b"http://ocsp.x/");
+        der.extend_from_slice(&[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02, 0x86, 0x0f]);
+        der.extend_from_slice(b"http://ca.x/i.c");
+        assert_eq!(ca_issuers_url(&der).unwrap().as_str(), "http://ca.x/i.c");
+        assert!(ca_issuers_url(&der[..30]).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stealth_completes_a_chain_whose_intermediate_the_server_left_out() {
+        let root = ca(None);
+        let intermediate = ca(Some((&root.0, &root.1)));
+        TEST_ROOTS.lock().unwrap().push(root.0.der().to_vec());
+        let url = incomplete_chain_server((&intermediate.0, &intermediate.1), intermediate.0.der().to_vec()).await;
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let response = client.fetch(&url).await.expect("chain completed from the caIssuers URL");
+        assert_eq!(response.body, b"ok");
+        // Later requests use the rebuilt client and need no repair.
+        assert_eq!(client.fetch(&url).await.unwrap().body, b"ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stealth_chain_repair_never_trusts_what_it_fetched() {
+        // An intermediate under an untrusted root is only a candidate issuer, not an anchor.
+        let root = ca(None);
+        let intermediate = ca(Some((&root.0, &root.1)));
+        let url = incomplete_chain_server((&intermediate.0, &intermediate.1), intermediate.0.der().to_vec()).await;
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        assert!(client.fetch(&url).await.is_err(), "untrusted root behind a fetched intermediate");
+        // A self-signed certificate behind the caIssuers URL is never added.
+        let rogue = ca(None);
+        let url = incomplete_chain_server((&rogue.0, &rogue.1), rogue.0.der().to_vec()).await;
+        assert!(client.fetch(&url).await.is_err(), "self-signed issuer from the caIssuers URL");
+        assert!(!FETCHED_INTERMEDIATES.lock().unwrap().contains(&rogue.0.der().to_vec()));
+    }
     use std::io::{Read, Write};
     use std::sync::Arc;
     use std::time::Duration;
@@ -1134,6 +1387,8 @@ mod tests {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
             client: Ok(wreq::Client::builder().no_proxy().build().unwrap()),
+            rebuilt: std::sync::Mutex::new(None),
+            proxy_url: None,
             allow_private_network: true,
             allow_file_access: false,
             block_trackers: true,

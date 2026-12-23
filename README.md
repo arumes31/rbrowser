@@ -137,10 +137,11 @@ That crawl connected through rustls. rBrowser now connects with Chrome's TLS and
 and every kind of page request carries it, including scripts, fonts, XHR, workers and media.
 On 39 of those bot-protected sites, loaded with each transport in turn, 5 now load (among them
 zalando.no, lloydsbank.co.uk, elmueble.com) and 34 still show their block page, which then
-depends on other signals. With this transport the browser reports itself as Chrome 145 (rustls:
-143), and it trusts Mozilla's root certificates rather than the Windows certificate store, so a
-company CA installed only in Windows is not trusted (turn `chrome_like_network` off, or point
-`SSL_CERT_FILE` at the CA). The engine fixes from that
+depends on other signals. On 24 sites that loaded cleanly in that crawl, loaded twice with each
+transport in turn, both reach `complete` alike (46 and 45 of 48 loads, median 3.3 and 2.9 s, the
+same images). With this transport the browser reports itself as Chrome 145 (rustls: 143). It
+trusts Mozilla's root certificates, the Windows certificate store and `SSL_CERT_FILE`, and fetches
+an intermediate certificate a server leaves out, as Chrome does. The engine fixes from that
 run are listed in [engine/README.md](engine/README.md). On 100 sites that had thrown exceptions, old
 and new builds run side by side (6 workers each) give 603-695 exceptions before and 140 after; the
 share of pages that reach `complete` did not change (single runs vary by about 10%).

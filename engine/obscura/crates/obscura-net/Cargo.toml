@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = []
-stealth = ["wreq", "wreq-util", "futures-util"]
+stealth = ["wreq", "wreq-util", "futures-util", "webpki-root-certs", "btls"]
 
 [dependencies]
 obscura-ssrf = { workspace = true }
@@ -29,6 +29,9 @@ futures-util = { version = "0.3", optional = true }
 # rbrowser: webpki verification with the Windows verifier as fallback (src/tls.rs).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 webpki-roots = "1"
+# rbrowser: the wreq transport's own certificate store and chain repair (wreq_client.rs).
+webpki-root-certs = { version = "1", optional = true }
+btls = { version = "=0.5.6", optional = true }
 # wreq and wreq-util are pre-release crates whose API changes between rc builds
 # (CertStore moved out of `tls`, `cert_store` renamed to `tls_cert_store`, the
 # Emulation builder reshuffled). A caret requirement let a fresh resolve pull a
@@ -38,6 +41,7 @@ wreq-util = { path = "../../vendor/wreq-util", version = "=3.0.0-rc.12", optiona
 
 [target.'cfg(windows)'.dependencies]
 rustls-platform-verifier = "0.6"
+rustls-native-certs = "0.8"
 
 [dev-dependencies]
 socket2 = "0.6"

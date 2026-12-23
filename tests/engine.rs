@@ -106,4 +106,50 @@ fn engine_renders_and_takes_input() {
     assert_eq!(response(&rx, id)["result"]["result"]["value"], "about:blank");
     let id = cdp.send("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true }), s);
     assert_eq!(response(&rx, id)["result"]["result"]["value"], "links", "the opener stays on its page");
+
+    // A synchronous XHR on a pooled connection answers at once. It used to wait 30-60 s on the
+    // Chrome-like transport: the pooled connection was driven by the page thread it blocked.
+    let port = keep_alive_server();
+    cdp.send("Page.navigate", json!({ "url": format!("http://127.0.0.1:{port}/") }), s);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let title = loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let id = cdp.send("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true }), s);
+        let title = response(&rx, id)["result"]["result"]["value"].as_str().unwrap_or_default().to_string();
+        if title.starts_with("sync") || Instant::now() > deadline {
+            break title;
+        }
+    };
+    assert_eq!(title, "sync pong fast");
+}
+
+/// HTTP/1.1 server that keeps connections open: `/` runs a fetch, then a synchronous XHR.
+fn keep_alive_server() -> u16 {
+    use std::io::{Read, Write};
+    const PAGE: &str = "<title>xhr</title><script>fetch('/data').then(r => r.text()).then(() => setTimeout(() => {\
+        const t = performance.now(); const x = new XMLHttpRequest(); x.open('GET', '/data', false); x.send();\
+        document.title = 'sync ' + x.responseText + (performance.now() - t < 3000 ? ' fast' : ' slow'); }, 50));</script>";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 { return; }
+                    buf.extend_from_slice(&chunk[..n]);
+                    while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                        buf.drain(..end + 4);
+                        let (body, kind) = if head.starts_with("GET /data") { ("pong", "text/plain") } else { (PAGE, "text/html") };
+                        let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: keep-alive\r\n\r\n{body}", body.len());
+                        if stream.write_all(reply.as_bytes()).is_err() { return; }
+                    }
+                }
+            });
+        }
+    });
+    port
 }

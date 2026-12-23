@@ -136,6 +136,19 @@ Every change is marked with an `rbrowser:` comment.
   Measured: document, frames, CSS, images, fonts, classic and module scripts, fetch, sync and async
   XHR, workers and media all carry Chrome's JA4 (`t13d1516h2_8daaf6152771_d8a2da3f94cd`) and
   HTTP/2 fingerprint. WebSocket and `sendBeacon` are stubs that open no connection.
+- **Certificates on the stealth transport** (`wreq_client.rs` `stealth_cert_store`,
+  `fetch_missing_intermediates`): wreq trusted only the Mozilla roots. It failed on servers that
+  leave out their intermediate certificate (incomplete-chain.badssl.com, ncert.nic.in), which the
+  rustls client completes through the Windows verifier, and `SSL_CERT_FILE` replaced the Mozilla
+  roots instead of adding to them, so setting it broke every public site. The store now holds the
+  Mozilla roots, the Windows ROOT store and `SSL_CERT_FILE`/`SSL_CERT_DIR`. A handshake that fails
+  for want of an issuer reads the server's leaf once per host (a HEAD request without cookies on an
+  unverified connection), follows its caIssuers URLs, keeps each fetched certificate that signed
+  the one below it and is not self-signed, and retries on a client rebuilt with them, as Chrome
+  does. A fetched certificate is only a candidate issuer: chain building must still end at a
+  trusted root (tested: an intermediate under an untrusted root, and a self-signed certificate
+  behind the URL, both stay rejected). Expired, misnamed, self-signed and untrusted-root
+  certificates on badssl.com are still rejected.
 - **New windows** (`bootstrap.js`, `ops.rs` `op_open_window`, `server.rs`, `target.rs`):
   `window.open` returned `null` and did nothing, and `target=_blank` links navigated the page
   itself. Both now queue a new window, which the server opens as a target whose

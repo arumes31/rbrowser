@@ -2265,6 +2265,7 @@ name = "obscura-net"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "btls",
  "compression-codecs",
  "encoding_rs",
  "futures-util",
@@ -2274,6 +2275,7 @@ dependencies = [
  "rcgen",
  "reqwest",
  "rustls",
+ "rustls-native-certs",
  "rustls-platform-verifier",
  "serde",
  "serde_json",
@@ -2284,6 +2286,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "webpki-root-certs",
  "webpki-roots 1.0.10",
  "wreq",
  "wreq-util",
