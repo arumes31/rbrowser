@@ -56,3 +56,7 @@ Every change is marked with an `rbrowser:` comment.
   skips TLS close_notify, as in Chrome (cmjornal.pt failed with "error decoding response body").
 - **reqwest `http2` feature** in the engine workspace, as in the rBrowser build (the engine's own
   `obscura-net` tests did not compile without it).
+- **Script URL of inserted scripts** (`bootstrap.js` `_executeClassicScript`, `ops.rs`
+  `op_execute_classic_script`): a script-inserted external script compiles under its response
+  URL like a parser script, so `Error.stack` and exceptions name it (Turnstile's api.js
+  reported `<anonymous>`); inline code keeps the document base.
