@@ -754,10 +754,13 @@ pub(crate) fn queue_screencast_frame(
         let Some(state) = ctx.screencasts.get_mut(cdp_session_id) else {
             return Ok(false);
         };
+        let cast_debug = std::env::var_os("RB_CAST_DEBUG").is_some();
         if state.frames_in_flight >= MAX_SCREENCAST_FRAMES_IN_FLIGHT {
+            if cast_debug { eprintln!("cast skip: {} frames in flight", state.frames_in_flight); }
             return Ok(false);
         }
         if !force && state.not_before.is_some_and(|t| std::time::Instant::now() < t) {
+            if cast_debug { eprintln!("cast skip: not before"); }
             return Ok(false);
         }
         if !force {
@@ -857,7 +860,8 @@ pub(crate) fn queue_screencast_frame(
         (base64::engine::general_purpose::STANDARD.encode(encode_screencast_frame(&raster, &state)?), None)
     };
     if std::env::var_os("RB_CAST_DEBUG").is_some() {
-        eprintln!("cast frame: raster {:?} encode {:?}", rastered, started.elapsed() - rastered);
+        eprintln!("cast frame: raster {:?} encode {:?} generation {} url {}", rastered, started.elapsed() - rastered, activity_generation,
+            ctx.get_session_page(&attached_session).map(|page| page.url_string()).unwrap_or_default());
     }
     let Some(live) = ctx.screencasts.get_mut(cdp_session_id) else {
         return Ok(false);

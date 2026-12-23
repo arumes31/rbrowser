@@ -1702,8 +1702,8 @@ fn emit_intercepted_request(
         .map(|(_, frame_id, session_id)| (frame_id, session_id))
         .or_else(|| {
             let page = ctx.pages.iter().find(|page| page.id == intercepted.page_id)?;
-            let (session_id, _) = ctx.sessions.iter().find(|(_, page_id)| **page_id == page.id)?;
-            Some((page.frame_id.as_str(), Some(session_id.clone())))
+            let session_id = ctx.primary_session(&page.id)?;
+            Some((page.frame_id.as_str(), Some(session_id)))
         });
     let observers = route.as_ref().map_or_else(Vec::new, |(_, session_id)| {
         crate::domains::page::network_observer_sessions(ctx, &intercepted.page_id, session_id)
@@ -1865,12 +1865,7 @@ fn sync_live_page_background_events(ctx: &mut CdpContext) {
         .map(|page| page.id.clone())
         .collect();
     for page_id in live_ids {
-        let Some(session_id) = ctx
-            .sessions
-            .iter()
-            .find(|(_, pid)| *pid == &page_id)
-            .map(|(session_id, _)| Some(session_id.clone()))
-        else {
+        let Some(session_id) = ctx.primary_session(&page_id).map(Some) else {
             continue;
         };
         let (frame_id, page_url, network_events, same_document_navigation) = {
@@ -1914,12 +1909,7 @@ fn take_live_pending_navigation(
     // With several live pages, a pending navigation may belong to any of them,
     // not just the first live page — scan until one yields a navigation (#872).
     for page in ctx.pages.iter().filter(|page| page.has_js()) {
-        let Some(session_id) = ctx
-            .sessions
-            .iter()
-            .find(|(_, page_id)| *page_id == &page.id)
-            .map(|(session_id, _)| session_id.clone())
-        else {
+        let Some(session_id) = ctx.primary_session(&page.id) else {
             continue;
         };
         if let Some((url, method, body, content_type)) = page.take_pending_navigation_request() {
@@ -2584,7 +2574,7 @@ async fn process_capture_with_interception(
         let session = if Some(&page.id) == capture_page { session_id.clone() }
             else { pending_runtime.iter().find(|pending| pending.evaluation.page_id == page.id)
                 .map(|pending| pending.session_id.clone())
-                .unwrap_or_else(|| ctx.sessions.iter().find(|(_, owner)| **owner == page.id).map(|(session, _)| session.clone())) };
+                .unwrap_or_else(|| ctx.primary_session(&page.id)) };
         let observers = crate::domains::page::network_observer_sessions(ctx, &page.id, &session);
         (page.id.clone(), (page.frame_id.clone(), session, observers))
     }).collect();
@@ -5520,6 +5510,41 @@ mod tests {
             panic!("continueRequest must resolve as Continue");
         };
         assert!(body.is_none(), "an absent postData must not become an empty body");
+    }
+
+    /// rbrowser: a document that replaces another (a reload after a bot check) gets painted
+    /// even when the navigation's own frame was skipped: its activity generation must not
+    /// equal the one the screencast last saw on the previous document.
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn screencast_paints_a_replacing_document_without_new_activity() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let page_id = ctx.create_page();
+        let session_id = format!("{page_id}-session");
+        ctx.sessions.insert(session_id.clone(), page_id);
+        let session = Some(session_id.clone());
+        ctx.get_session_page_mut(&session).expect("page").set_viewport((96.0, 64.0));
+        let page = |color: &str| format!("data:text/html,<html style='margin:0'><body style='margin:0;width:96px;height:64px;background:{color}'></body></html>");
+        crate::domains::page::handle("navigate", &json!({"url": page("white"), "waitUntil": "load"}), &mut ctx, &session)
+            .await
+            .expect("first document");
+        crate::domains::page::handle("startScreencast", &json!({}), &mut ctx, &session).await.expect("start screencast");
+        let seen = ctx.screencasts[&session_id].observed_activity_generation;
+        crate::domains::page::handle("navigate", &json!({"url": page("red"), "waitUntil": "load"}), &mut ctx, &session)
+            .await
+            .expect("replacing document");
+        ctx.pending_events.clear();
+        // The navigation's own frame was skipped (pacing or a full acknowledgement window).
+        let state = ctx.screencasts.get_mut(&session_id).unwrap();
+        state.observed_activity_generation = seen;
+        state.autonomous_frame_pending = false;
+        state.frames_in_flight = 0;
+        state.not_before = None;
+        pump_and_forward_screencast_frames(&mut ctx, None).await;
+        assert!(
+            ctx.pending_events.iter().any(|event| event.method == "Page.screencastFrame"),
+            "the replacing document must get a frame"
+        );
     }
 
     #[cfg(feature = "render")]

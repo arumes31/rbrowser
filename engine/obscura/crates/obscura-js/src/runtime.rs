@@ -1492,7 +1492,11 @@ impl ObscuraJsRuntime {
         let mut gs = self.state.borrow_mut();
         gs.replace_dom(dom);
         gs.document_generation = gs.document_generation.wrapping_add(1);
-        gs.activity_generation = 0;
+        // rbrowser: each document counts from its own process-wide base. A screencast compares
+        // generations to see new paint; a reset to 0 matched the 0 it saw on the previous
+        // document, so a document loaded by script (a reload after a bot check) never painted.
+        static NEXT_DOCUMENT_ACTIVITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        gs.activity_generation = NEXT_DOCUMENT_ACTIVITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 24; // stays exact as the f64 op_stylesheet_generation returns
         gs.page_in_flight = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         gs.already_started_scripts.borrow_mut().clear();
         // A new document owns a fresh retained scene and resource cache.

@@ -349,6 +349,27 @@ impl CdpContext {
         Ok(page_ids)
     }
 
+    /// rbrowser: the session that gets a page's events when nothing names one (a navigation the
+    /// page started itself). Target.createTarget leaves the managed `{id}-session` next to the
+    /// client's attachToTarget session, and HashMap order picked either, so the client often
+    /// missed the new document's events and frames. Prefer a screencasting session, then an
+    /// explicitly attached one.
+    pub(crate) fn primary_session(&self, page_id: &str) -> Option<String> {
+        let managed = format!("{page_id}-session");
+        self.sessions
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == page_id)
+            .map(|(session, _)| session)
+            .min_by_key(|session| {
+                #[cfg(feature = "render")]
+                let casting = self.screencasts.contains_key(session.as_str());
+                #[cfg(not(feature = "render"))]
+                let casting = false;
+                (!casting, **session == managed, (*session).as_str())
+            })
+            .cloned()
+    }
+
     pub(crate) fn attach_session(&mut self, session_id: String, page_id: String) {
         self.interrupt_routes.lock().unwrap().insert(session_id.clone(), page_id.clone());
         self.sessions.insert(session_id, page_id);
@@ -659,6 +680,24 @@ impl CdpContext {
 #[cfg(test)]
 mod context_ownership_tests {
     use super::*;
+
+    /// rbrowser: a page's own navigation reports to the client's session, never to the
+    /// managed one Target.createTarget left next to it.
+    #[test]
+    fn page_events_prefer_the_client_session_over_the_managed_one() {
+        for attached in ["0-client", "zz-client"] {
+            let mut ctx = CdpContext::new();
+            let page_id = ctx.create_page();
+            ctx.attach_session(format!("{page_id}-session"), page_id.clone());
+            ctx.attach_session(attached.to_string(), page_id.clone());
+            assert_eq!(ctx.primary_session(&page_id).as_deref(), Some(attached));
+        }
+        let mut ctx = CdpContext::new();
+        let page_id = ctx.create_page();
+        ctx.attach_session(format!("{page_id}-session"), page_id.clone());
+        assert_eq!(ctx.primary_session(&page_id), Some(format!("{page_id}-session")));
+        assert_eq!(ctx.primary_session("missing"), None);
+    }
 
     #[test]
     fn repeated_page_teardown_does_not_grow_context_maps() {
