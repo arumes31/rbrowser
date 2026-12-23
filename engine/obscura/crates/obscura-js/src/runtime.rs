@@ -29571,6 +29571,45 @@ mod tests {
         );
     }
 
+    /// rbrowser: an inserted external script ran as an anonymous script, so
+    /// its stack frames had no URL where browsers show the script's response
+    /// URL. Google's BotGuard reads such stacks.
+    #[tokio::test(flavor = "current_thread")]
+    async fn inserted_external_script_stack_frames_name_the_script_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            let body = "globalThis.frames_seen = [new Error().stack.split('\\n')[1], eval('new Error().stack')];";
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(response.as_bytes());
+        });
+        let url = format!("http://{address}/page");
+        let mut rt = ObscuraJsRuntime::with_base_url(&url);
+        rt.set_dom(parse_html("<html><head></head><body></body></html>"));
+        rt.set_url(&url);
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.run_page_init();
+        let result = rt.call_function_on_for_cdp(r#"async () => {
+            const inline = document.createElement('script');
+            inline.textContent = "globalThis.inline_frame = new Error().stack.split('\\n')[1];";
+            document.head.appendChild(inline);
+            const external = document.createElement('script'); external.src = '/th/vm.js';
+            await new Promise(resolve => { external.onload = resolve; external.onerror = resolve; document.head.appendChild(external); });
+            return [globalThis.inline_frame, ...globalThis.frames_seen];
+        }"#, None, &[], true, true).await.unwrap();
+        let value = result.value.unwrap();
+        let script = format!("http://{address}/th/vm.js:1:");
+        assert!(value[1].as_str().unwrap().contains(&script), "{value}");
+        assert!(value[2].as_str().unwrap().contains(&format!("eval at <anonymous> ({script}")), "{value}");
+        assert!(!value[0].as_str().unwrap().contains("vm.js"), "{value}");
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn classic_script_url_is_dynamic_import_referrer() {
         use std::io::{Read as _, Write as _};
