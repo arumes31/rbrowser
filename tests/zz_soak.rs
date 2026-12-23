@@ -68,6 +68,83 @@ unsafe extern "system" {
     fn Thread32First(snap: isize, entry: *mut ThreadEntry) -> i32;
     fn Thread32Next(snap: isize, entry: *mut ThreadEntry) -> i32;
     fn CloseHandle(h: isize) -> i32;
+    fn OpenThread(access: u32, inherit: i32, tid: u32) -> isize;
+    fn GetThreadDescription(thread: isize, name: *mut *mut u16) -> i32;
+    fn LocalFree(mem: *mut u16) -> isize;
+    fn VirtualQuery(address: usize, info: *mut MemoryInfo, len: usize) -> usize;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct MemoryInfo {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition: u16,
+    _pad: u16,
+    size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+    _pad2: u32,
+}
+
+/// Committed private memory per reservation, largest first: "12.0MB@7ff6..(3)", for finding
+/// what holds memory after tabs close. Also the total in reservations below 1 MB.
+fn committed_reservations() -> String {
+    let mut by_base = HashMap::<usize, (usize, u32)>::new();
+    let mut address = 0usize;
+    let mut info = MemoryInfo::default();
+    // SAFETY: VirtualQuery only reads the address space map into `info`.
+    while unsafe { VirtualQuery(address, &mut info, std::mem::size_of::<MemoryInfo>()) } != 0 {
+        if info.state == 0x1000 /* MEM_COMMIT */ && info.kind == 0x20000 /* MEM_PRIVATE */ {
+            let entry = by_base.entry(info.allocation_base).or_default();
+            entry.0 += info.size;
+            entry.1 = info.protect;
+        }
+        let Some(next) = info.base.checked_add(info.size) else { break };
+        address = next;
+    }
+    let mut list: Vec<_> = by_base.into_iter().collect();
+    list.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    let small: usize = list.iter().filter(|(_, (s, _))| *s < 1 << 20).map(|(_, (s, _))| s).sum();
+    let mb = |b: usize| b as f64 / 1048576.0;
+    let top = list.iter().take(12).map(|(base, (s, p))| format!("{:.1}MB@{base:x}/p{p:x}", mb(*s))).collect::<Vec<_>>().join(" ");
+    format!("reservations {} small<1MB {:.1}MB top: {top}", list.len(), mb(small))
+}
+
+/// Names of this process's threads, counted: "name x3, ...".
+fn thread_names() -> String {
+    let mut names = std::collections::BTreeMap::<String, u32>::new();
+    // SAFETY: snapshot and thread handles are closed; the description buffer is LocalFree'd.
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(4, 0);
+        if snap == -1 {
+            return String::new();
+        }
+        let mut e = ThreadEntry { size: std::mem::size_of::<ThreadEntry>() as u32, ..Default::default() };
+        let mut ok = Thread32First(snap, &mut e);
+        while ok != 0 {
+            if e.owner_pid == pid {
+                let h = OpenThread(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, 0, e.thread_id);
+                let mut name = String::from("?");
+                if h != 0 {
+                    let mut p: *mut u16 = std::ptr::null_mut();
+                    if GetThreadDescription(h, &mut p) >= 0 && !p.is_null() {
+                        let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                        name = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                        LocalFree(p);
+                    }
+                    CloseHandle(h);
+                }
+                *names.entry(if name.is_empty() { "(unnamed)".into() } else { name }).or_default() += 1;
+            }
+            ok = Thread32Next(snap, &mut e);
+        }
+        CloseHandle(snap);
+    }
+    names.iter().map(|(n, c)| format!("{n} x{c}")).collect::<Vec<_>>().join(", ")
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -408,6 +485,8 @@ fn sample(extra: Value) -> Value {
     let c = counters();
     let mut v = json!({ "ws_mb": c.ws_mb, "commit_mb": c.commit_mb, "threads": c.threads, "handles": c.handles,
         "players": rbrowser::media_backend::live_players(),
+        "sources": rbrowser::media_backend::live_sources(),
+        "runtimes": obscura_js::runtime::live_runtimes(),
         "sounds": rbrowser_media::audio::output().map(|m| m.playing()),
         "starved_ms": rbrowser_media::audio::output().map(|m| m.starved_ms()),
         "raw_frames": obscura_cdp::raw_screencast_frames_waiting() });
@@ -713,8 +792,21 @@ fn soak_video_close() {
         for tab in tabs {
             d.close(tab);
         }
-        d.idle(Duration::from_secs(3));
+        // SOAK_CLOSE_TRACE=n: print commit memory once a second for n seconds after closing.
+        for second in 0..env("SOAK_CLOSE_TRACE", 0u32) {
+            d.idle(Duration::from_secs(1));
+            let c = counters();
+            println!("{{\"round\":{round},\"after_close_s\":{},\"commit_mb\":{},\"threads\":{},\"handles\":{}}}", second + 1, c.commit_mb, c.threads, c.handles);
+            if env("SOAK_THREAD_NAMES", 0) != 0 && (second == 0 || second == 12) {
+                println!("threads after {}s: {}", second + 1, thread_names());
+            }
+        }
+        // SOAK_CLOSE_IDLE: seconds to idle after closing before sampling (default 3).
+        d.idle(Duration::from_secs(env("SOAK_CLOSE_IDLE", 3)));
         let still_shown = layers.iter().filter(|k| rbrowser::media_backend::layer_picture(**k).is_some()).count();
+        if env("SOAK_REGIONS", 0) != 0 {
+            println!("regions r{round}: {}", committed_reservations());
+        }
         let s = sample(json!({ "round": round, "phase": "closed", "players_open": open["players"], "layers_still_shown": still_shown,
             "threads_over_base": counters().threads as i64 - base_c.threads as i64 }));
         points.push((round as f64, s["handles"].as_f64().unwrap(), s["commit_mb"].as_f64().unwrap(), s["threads"].as_f64().unwrap()));

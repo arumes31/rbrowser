@@ -8248,12 +8248,6 @@ struct FontSources {
     rules: Vec<FontRule>,
 }
 
-impl FontSources {
-    fn over_font_limit(&self) -> bool {
-        self.rules.len() + self.preloads.len() > MAX_WEB_FONTS
-    }
-}
-
 fn collect_font_sources(
     tree: &DomTree,
     viewport: (f32, f32),

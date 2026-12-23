@@ -22,7 +22,21 @@ impl MediaBackend for Backend {
         Ok(Video::new(Player::from_file(bytes, mime)?))
     }
     fn media_source(&self) -> Arc<dyn MediaSourceBuffers> {
+        LIVE_SOURCES.fetch_add(1, Ordering::Relaxed);
         Arc::new(Source::default())
+    }
+}
+
+/// MediaSources alive (for leak checks: closed tabs must release their buffers).
+static LIVE_SOURCES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn live_sources() -> usize {
+    LIVE_SOURCES.load(Ordering::Relaxed)
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        LIVE_SOURCES.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

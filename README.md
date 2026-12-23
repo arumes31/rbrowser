@@ -128,9 +128,9 @@ run are listed in [engine/README.md](engine/README.md). On 100 sites that had th
 and new builds run side by side (6 workers each) give 603-695 exceptions before and 140 after; the
 share of pages that reach `complete` did not change (single runs vary by about 10%).
 
-Known gaps from the crawl: synchronous `XMLHttpRequest` runs asynchronously (about 1% of sites use
-it), iframes lay out at 300x150 regardless of their box, content of closed shadow roots is not
-painted (Cloudflare Turnstile), and `document.all` is missing.
+Gaps the crawl found and that are fixed since: synchronous `XMLHttpRequest` ran asynchronously,
+iframes were never painted and laid out at 300x150 (which also hid closed shadow roots such as
+Cloudflare Turnstile's), `document.all` was missing, and faces of unused font families were fetched.
 
 ## Limits
 
@@ -145,9 +145,10 @@ painted (Cloudflare Turnstile), and `document.all` is missing.
   test pages with timers and a playing video, one third real sites: with 25 tabs a command to an
   idle tab took up to 3.6 s (median 37 ms); with 50 tabs the median was 160 ms and memory about
   150 MB per tab. Closing tabs releases their players, sound and threads; about 280 MB stayed
-  committed 20 s after closing 50 tabs. After closing MediaSource video tabs, committed memory
-  comes back to the start level only now and then (40 rounds of 4 tabs: back to 120-140 MB four
-  times, in between 240-300 MB and creeping); the cause is not found.
+  committed 20 s after closing 50 tabs. The program runs on the Windows segment heap
+  (`rbrowser.manifest`): with the default heap, freed video buffers stayed committed in its
+  segments, and after closing 4 MediaSource video tabs memory came back to the start level only now
+  and then (up to 300 MB). Now 16 rounds of 4 video tabs end at 111-115 MB every round, start 99 MB.
 - Debug builds abort inside V8 at startup (`table->address(index) == table->address(encoded_index)`); use `--release`.
 - Not built yet: favicons, downloads, history, the menu, find-in-page, zoom, cursor shapes
   from the page, and text selection copy.
