@@ -244,11 +244,13 @@ pub fn decode_non_html(bytes: &[u8], content_type_header: Option<&str>) -> Strin
 }
 
 /// rbrowser: a classic script's encoding per HTML: a BOM, then the Content-Type charset, then the
-/// document's encoding (scripts of a Shift_JIS page without a charset are Shift_JIS), then UTF-8.
-pub fn decode_classic_script(bytes: &[u8], content_type_header: Option<&str>, document_encoding: &str) -> String {
+/// element's charset attribute, then the document's encoding (scripts of a Shift_JIS page without a
+/// charset are Shift_JIS), then UTF-8.
+pub fn decode_classic_script(bytes: &[u8], content_type_header: Option<&str>, charset_attribute: Option<&str>, document_encoding: &str) -> String {
     let encoding = content_type_header
         .and_then(charset_from_content_type)
         .and_then(|name| Encoding::for_label(name.as_bytes()))
+        .or_else(|| charset_attribute.and_then(|name| Encoding::for_label(name.trim().as_bytes())))
         .or_else(|| Encoding::for_label(document_encoding.as_bytes()))
         .unwrap_or(UTF_8);
     let (cow, _, _) = encoding.decode(bytes);
@@ -710,11 +712,13 @@ mod tests {
     fn classic_scripts_fall_back_to_the_document_encoding() {
         // "\u{3042}" (HIRAGANA A) is 82 A0 in Shift_JIS.
         let bytes = b"var a = '\x82\xa0';";
-        assert_eq!(decode_classic_script(bytes, Some("application/javascript"), "Shift_JIS"), "var a = '\u{3042}';");
-        assert_eq!(decode_classic_script(bytes, Some("application/javascript"), "windows-31j"), "var a = '\u{3042}';");
+        assert_eq!(decode_classic_script(bytes, Some("application/javascript"), None, "Shift_JIS"), "var a = '\u{3042}';");
+        assert_eq!(decode_classic_script(bytes, Some("application/javascript"), None, "windows-31j"), "var a = '\u{3042}';");
         // The header wins over the document, a BOM over both.
-        assert_eq!(decode_classic_script("var a = 'é';".as_bytes(), Some("text/javascript; charset=utf-8"), "Shift_JIS"), "var a = 'é';");
-        assert_eq!(decode_classic_script(b"\xef\xbb\xbfvar a = '\xc3\xa9';", Some("text/javascript"), "Shift_JIS"), "var a = 'é';");
+        assert_eq!(decode_classic_script("var a = 'é';".as_bytes(), Some("text/javascript; charset=utf-8"), None, "Shift_JIS"), "var a = 'é';");
+        // The element's charset sits between the header and the document.
+        assert_eq!(decode_classic_script("var a = 'é';".as_bytes(), Some("text/javascript"), Some("UTF-8"), "Shift_JIS"), "var a = 'é';");
+        assert_eq!(decode_classic_script(b"\xef\xbb\xbfvar a = '\xc3\xa9';", Some("text/javascript"), None, "Shift_JIS"), "var a = 'é';");
     }
 
     #[test]

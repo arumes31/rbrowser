@@ -437,7 +437,7 @@ async function __fetchDynClassicScript(task) {
     // text is UTF-8); a Shift_JIS page's scripts were SyntaxErrors.
     const ct = (parsed.headers && (parsed.headers['content-type'] || parsed.headers['Content-Type'])) || '';
     const charset = /charset\s*=\s*"?([^";\s]+)/i.exec(ct);
-    const label = (charset && charset[1]) || (globalThis.document && document.characterSet) || 'UTF-8';
+    const label = (charset && charset[1]) || (task.charset && task.charset.trim()) || (globalThis.document && document.characterSet) || 'UTF-8';
     if (parsed.bodyBase64 && !/^utf-?8$/i.test(label)) {
       try { body = new TextDecoder(label).decode(_base64ToUint8Array(parsed.bodyBase64)); } catch (_) {}
     }
@@ -2464,6 +2464,7 @@ function __prepareInsertedScript(script) {
       isModule,
       nid: script._nid,
       pageOrigin,
+      charset: script.getAttribute('charset') || '',
       fireEvent: (type) => _fireResourceEvent(script, type),
     };
     // Non-parser-inserted external scripts are async by default, but scripts

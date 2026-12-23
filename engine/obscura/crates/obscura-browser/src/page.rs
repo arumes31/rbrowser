@@ -1394,6 +1394,8 @@ struct ScriptInfo {
     is_async: bool,
     kind: ScriptKind,
     nid: u32,
+    /// rbrowser: the charset attribute, used when the response names none.
+    charset: Option<String>,
     /// Document base URL at this element's parser encounter point.
     base_url: String,
 }
@@ -2947,6 +2949,7 @@ impl Page {
                                 is_async,
                                 kind,
                                 nid: sid.raw(),
+                                charset: node.get_attribute("charset").map(String::from),
                                 base_url: bases_at_script
                                     .get(&sid.raw())
                                     .cloned()
@@ -3430,7 +3433,8 @@ impl Page {
             // Script bodies: only the HTTP Content-Type charset matters
             // (no in-band meta-charset for JS).
             // rbrowser: without a charset the document's encoding applies.
-            let code = obscura_net::decode_classic_script(&resp.body, resp.content_type(), &self.encoding);
+            let charset = all_scripts.get(idx).and_then(|script| script.charset.as_deref());
+            let code = obscura_net::decode_classic_script(&resp.body, resp.content_type(), charset, &self.encoding);
             fetched.insert(idx, (url, code, resp, intercepted));
         }
 
