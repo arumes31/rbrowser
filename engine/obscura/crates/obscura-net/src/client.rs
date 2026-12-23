@@ -2081,7 +2081,7 @@ pub fn net_error_code(text: &str) -> &str {
     else if has(&["os error 10054", "forcibly closed", "connection reset"]) { "net::ERR_CONNECTION_RESET" }
     else if t.contains("http2 error") { "net::ERR_HTTP2_PROTOCOL_ERROR" }
     else if has(&["close_notify", "connection closed", "unexpected eof", "incomplete message"]) { "net::ERR_CONNECTION_CLOSED" }
-    else if has(&["operation timed out", "timed out", "timedout"]) { "net::ERR_TIMED_OUT" }
+    else if has(&["operation timed out", "timed out", "timedout", "deadline"]) { "net::ERR_TIMED_OUT" }
     else if has(&["error decoding response body"]) { "net::ERR_CONTENT_DECODING_FAILED" }
     else if has(&["handshake", "tls", "alert"]) { "net::ERR_SSL_PROTOCOL_ERROR" }
     else { "net::ERR_FAILED" }
@@ -2106,6 +2106,7 @@ mod net_error_code_tests {
             ("Request blocked: https://ads/", "net::ERR_BLOCKED_BY_CLIENT"),
             ("Too many redirects: https://a/", "net::ERR_TOO_MANY_REDIRECTS"),
             ("Network error: net::ERR_HTTP_RESPONSE_CODE_FAILURE: HTTP 406 with an empty body for https://a/", "net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
+            ("Network error: navigation exceeded 30000ms deadline", "net::ERR_TIMED_OUT"),
             ("net::ERR_ABORTED", "net::ERR_ABORTED"),
             ("something else", "net::ERR_FAILED"),
         ];

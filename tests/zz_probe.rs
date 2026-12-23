@@ -85,8 +85,11 @@ fn probe() {
     if let Ok(path) = std::env::var("PROBE_PRELOAD") {
         cdp.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": std::fs::read_to_string(path).unwrap() }), s);
     }
-    cdp.send("Page.navigate", json!({ "url": url }), s);
-    wait(0, &mut last, &mut frames, Instant::now() + Duration::from_secs(secs));
+    let nav = cdp.send("Page.navigate", json!({ "url": url }), s);
+    let until = Instant::now() + Duration::from_secs(secs);
+    let reply = wait(nav, &mut last, &mut frames, until);
+    println!("navigate reply after {:?}: {}", started.elapsed(), reply.to_string().chars().take(400).collect::<String>());
+    wait(0, &mut last, &mut frames, until);
     println!("screencast frames: {frames}");
     let (n, _, gap, _) = *shown.lock().unwrap();
     println!("video layer pictures: {n} ({:.1}/s), longest gap {gap:?}", n as f64 / secs as f64);
