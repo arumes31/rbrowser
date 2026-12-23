@@ -2,6 +2,8 @@
 // docs/ROADMAP.md). Reads "idx<TAB>url" lines from CRAWL_JOBS, appends one JSON line per site to
 // CRAWL_RESULTS, prints "@@START idx" before each site so the pool can name the site a crash or
 // hang happened on. Exits 3 when the engine stops answering (an endless script), 4 when it closes.
+mod sampler;
+
 use rbrowser::blocker::Blocker;
 use rbrowser::cdp::{self, Incoming};
 use rbrowser::intercept::Interceptor;
@@ -108,6 +110,8 @@ fn crawl() {
     let interceptor = Arc::new(Interceptor { blocker: blocker.clone(), ..Default::default() });
     let engine = rbrowser::engine::start(None).unwrap();
     let (cdp, rx) = cdp::connect(engine.port, &engine.token, interceptor.clone(), || {}).unwrap();
+    // CRAWL_SAMPLE=<file>: folded stacks of the page thread over the whole run.
+    let sampler = std::env::var_os("CRAWL_SAMPLE").and_then(|p| sampler::start("obscura-cdp-conn").map(|s| (s, p)));
     let mut write = |rec: Value| {
         writeln!(results, "{rec}").unwrap();
         results.flush().unwrap();
@@ -158,8 +162,13 @@ fn crawl() {
                         cdp.send("Runtime.enable", json!({}), s);
                         cdp.send("Network.enable", json!({}), s);
                         cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
-                        cdp.send("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }), s);
-                        cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 60 }), s);
+                        if std::env::var_os("CRAWL_NOFETCH").is_none() {
+                            cdp.send("Fetch.enable", json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] }), s);
+                        }
+                        // CRAWL_NOCAST / CRAWL_NOFETCH: experiments that leave out the screencast or interception.
+                        if std::env::var_os("CRAWL_NOCAST").is_none() {
+                            cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 60 }), s);
+                        }
                         nav_id = cdp.send("Page.navigate", json!({ "url": url }), s);
                     } else if nav_id != 0 && v["id"] == nav_id {
                         if let Some(e) = v["result"]["errorText"].as_str().or(v["error"]["message"].as_str()) {
@@ -245,5 +254,8 @@ fn crawl() {
             let target = session.trim_end_matches(|c: char| c == '-' || c.is_ascii_digit()).trim_end_matches("-session").to_string();
             cdp.send("Target.closeTarget", json!({ "targetId": target }), None);
         }
+    }
+    if let Some((s, path)) = sampler {
+        s.write(std::path::Path::new(&path));
     }
 }

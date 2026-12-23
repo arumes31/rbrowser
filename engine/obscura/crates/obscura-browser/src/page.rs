@@ -386,6 +386,31 @@ fn default_navigation_timeout() -> std::time::Duration {
     navigation_timeout_from_env_value(std::env::var("OBSCURA_NAV_TIMEOUT_MS").ok().as_deref())
 }
 
+/// rbrowser: debug (RB_NAV_DEBUG): when each navigation phase ended, and scripts that ran long.
+fn nav_debug_on() -> bool {
+    std::env::var_os("RB_NAV_DEBUG").is_some()
+}
+
+thread_local!(static NAV_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+
+fn nav_debug_start() {
+    if nav_debug_on() {
+        NAV_STARTED.set(Some(std::time::Instant::now()));
+    }
+}
+
+fn nav_debug(phase: &str) {
+    if let Some(t) = NAV_STARTED.get().filter(|_| nav_debug_on()) {
+        eprintln!("nav {:>7.2}s {phase}", t.elapsed().as_secs_f32());
+    }
+}
+
+fn nav_debug_slow(what: &str, started: std::time::Instant) {
+    if nav_debug_on() && started.elapsed() > std::time::Duration::from_millis(300) {
+        nav_debug(&format!("script {:?} ran {:?}", what.chars().take(100).collect::<String>(), started.elapsed()));
+    }
+}
+
 fn navigation_timeout_from_env_value(value: Option<&str>) -> std::time::Duration {
     let milliseconds = value
         .and_then(|value| value.parse().ok())
@@ -2752,6 +2777,18 @@ impl Page {
         pending: fn(&mut ObscuraJsRuntime) -> bool,
         label: &str,
     ) -> bool {
+        let started = std::time::Instant::now();
+        let result = Self::drive_pending_scripts_inner(js, deadline, pending, label).await;
+        nav_debug_slow(&format!("<{label} scripts>"), started);
+        result
+    }
+
+    async fn drive_pending_scripts_inner(
+        js: &mut ObscuraJsRuntime,
+        deadline: tokio::time::Instant,
+        pending: fn(&mut ObscuraJsRuntime) -> bool,
+        label: &str,
+    ) -> bool {
         while pending(js) {
             let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
             else {
@@ -3566,7 +3603,10 @@ impl Page {
                                 "<current-script>",
                                 &format!("globalThis.__currentScriptNid={};", script.nid),
                             );
-                            if let Err(error) = js.execute_script_guarded(&execution_url, &code) {
+                            let started = std::time::Instant::now();
+                            let result = js.execute_script_guarded(&execution_url, &code);
+                            nav_debug_slow(&execution_url, started);
+                            if let Err(error) = result {
                                 tracing::warn!("Script error ({}): {}", execution_url, error);
                             }
                             let _ = js.execute_script(
@@ -3581,8 +3621,10 @@ impl Page {
                             "<current-script>",
                             &format!("globalThis.__currentScriptNid={};", script.nid),
                         );
-                        if let Err(error) =
-                            js.execute_script_guarded(&script.base_url, &script.inline)
+                        let started = std::time::Instant::now();
+                        let result = js.execute_script_guarded(&script.base_url, &script.inline);
+                        nav_debug_slow("<inline>", started);
+                        if let Err(error) = result
                         {
                             tracing::warn!("Inline script error: {}", error);
                         }
@@ -3891,6 +3933,7 @@ impl Page {
     }
 
     async fn finish_load_event(&mut self, script_deadline: tokio::time::Instant) {
+        nav_debug("load event");
         let Some(js) = &mut self.js else { return; };
         let load_blockers_finished = Self::drive_load_delaying_scripts(js, script_deadline).await;
         if !load_blockers_finished {
@@ -3914,6 +3957,15 @@ impl Page {
     #[cfg(feature = "render")]
     async fn finish_deferred_load_if_ready(&mut self) -> bool {
         let Some(deadline) = self.pending_load_deadline else { return false; };
+        if std::env::var_os("RB_LOAD_DEBUG").is_some() {
+            thread_local!(static LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+            if LAST.get().is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1)) {
+                LAST.set(Some(std::time::Instant::now()));
+                let sample = self.js.as_ref().map(|js| js.pending_render_resource_sample());
+                let scripts = self.js.as_mut().map(ObscuraJsRuntime::has_pending_load_delaying_scripts);
+                eprintln!("load gate: resources {sample:?} scripts {scripts:?} deadline in {:?}", deadline.checked_duration_since(tokio::time::Instant::now()));
+            }
+        }
         if self.has_pending_render_resources() || (tokio::time::Instant::now() < deadline
             && self.js.as_mut().is_some_and(ObscuraJsRuntime::has_pending_load_delaying_scripts)) {
             return false;
@@ -4472,6 +4524,7 @@ impl Page {
         progress: &DocumentProgress,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
+        nav_debug_start();
         self.navigation_timing = NavigationTiming::default();
 
         // The previous document's background loads end with the document.
@@ -4589,6 +4642,7 @@ impl Page {
             })
         }).await;
         let (response, was_intercepted) = response?;
+        nav_debug("document response");
         self.navigation_timing.record("responseEnd");
 
         // Keep transport bytes for streams; DevTools decoding happens on read.
@@ -4689,6 +4743,7 @@ impl Page {
                 let (sheets, events) = self.fetch_stylesheets_from_plan(stylesheet_plan).await;
                 (sheets, events, None)
             };
+        nav_debug("stylesheets and script prefetch");
         for event in stylesheet_events {
             self.record_network_event_with_body(
                 &event.url,
@@ -4775,6 +4830,7 @@ impl Page {
                 .unwrap_or(1_000);
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
+        nav_debug("resource warmup");
 
         // Spec: DOMContentLoaded fires AFTER parser-blocking scripts run,
         // not before. Skipping execute_scripts() on the DCL path meant
@@ -4798,6 +4854,7 @@ impl Page {
                 "navigation exceeded {}ms deadline", duration_millis_u64(self.navigation_timeout())
             )));
         }
+        nav_debug("scripts");
         // The document's own scripts are the common source of storage writes,
         // so the profile is flushed once they have run, not before.
         self.context.save_local_storage();
@@ -4820,6 +4877,7 @@ impl Page {
             let _ = self.prepare_screenshot_resources(warmup_ms).await;
         }
 
+        nav_debug("post-script warmup");
         self.lifecycle = LifecycleState::DomContentLoaded;
 
         // Before any `wait_until` can return, because the frames belong to the
@@ -4828,6 +4886,7 @@ impl Page {
         // on the next line, so building frames further down left every real CDP
         // client seeing a page with no frames at all.
         self.build_document_frames().await;
+        nav_debug("frames");
 
         #[cfg(feature = "render")]
         self.finish_deferred_load_if_ready().await;

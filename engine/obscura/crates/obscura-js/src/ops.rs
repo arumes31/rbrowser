@@ -10007,6 +10007,39 @@ pub(crate) fn ensure_prepared_render(
     ensure_prepared_render_with_base_url(state, base_url)
 }
 
+/// rbrowser: debug (RB_LAYOUT_DEBUG): every 2 s, how many layouts ran and how long they took.
+#[cfg(feature = "render")]
+struct LayoutDebug(Option<(std::time::Instant, bool, usize)>);
+
+#[cfg(feature = "render")]
+impl LayoutDebug {
+    fn start(retained: bool, mutations: usize) -> Self {
+        Self(std::env::var_os("RB_LAYOUT_DEBUG").map(|_| (std::time::Instant::now(), retained, mutations)))
+    }
+}
+
+#[cfg(feature = "render")]
+impl Drop for LayoutDebug {
+    fn drop(&mut self) {
+        thread_local!(static STATS: std::cell::RefCell<(Option<std::time::Instant>, u32, u32, f64, f64, usize)> = const { std::cell::RefCell::new((None, 0, 0, 0.0, 0.0, 0)) });
+        let Some((started, retained, mutations)) = self.0 else { return };
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        STATS.with_borrow_mut(|(since, n, kept, total, max, muts)| {
+            let since = since.get_or_insert_with(std::time::Instant::now);
+            *n += 1;
+            *kept += retained as u32;
+            *total += ms;
+            *max = max.max(ms);
+            *muts += mutations;
+            if since.elapsed() > std::time::Duration::from_secs(2) {
+                eprintln!("layouts: {n} ({kept} retained), {total:.0} ms, max {max:.0} ms, mutations {muts}");
+                (*n, *kept, *total, *max, *muts) = (0, 0, 0.0, 0.0, 0);
+                *since = std::time::Instant::now();
+            }
+        });
+    }
+}
+
 #[cfg(feature = "render")]
 fn ensure_prepared_render_with_base_url(
     state: &mut ObscuraState,
@@ -10029,6 +10062,7 @@ fn ensure_prepared_render_with_base_url(
             .then(|| state.prepared_render.take())
             .flatten();
         let mutations = std::mem::take(&mut state.pending_style_mutations);
+        let _layout_debug = LayoutDebug::start(previous.is_some(), mutations.len());
         // Anti-panic boundary: style and layout run inside a JS op (a geometry
         // read), and deno_core's op callbacks are `extern "C"`, so a panic in
         // the layout engine would abort the process. A page whose layout

@@ -2903,6 +2903,14 @@ impl ObscuraJsRuntime {
         !self.state.borrow().render_resource_in_flight.is_empty()
     }
 
+    /// rbrowser: debug view of the loads in flight (count, a few URLs).
+    #[cfg(feature = "render")]
+    pub fn pending_render_resource_sample(&self) -> (usize, Vec<String>) {
+        let state = self.state.borrow();
+        (state.render_resource_in_flight.len(),
+            state.render_resource_in_flight.iter().take(3).map(|(url, _, _)| url.chars().take(120).collect()).collect())
+    }
+
     /// Apply every finished page-transport load without waiting. Called at
     /// the runtime's own event-loop turns and promise waits and by the page
     /// around protocol commands, so late bytes reach layout, paint and the
