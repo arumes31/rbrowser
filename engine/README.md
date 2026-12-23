@@ -56,3 +56,5 @@ Every change is marked with an `rbrowser:` comment.
   the Content-Type charset, then the document's encoding; scripts of Shift_JIS pages without a
   charset were decoded as UTF-8 and threw SyntaxErrors. The engine workspace's reqwest gets `http2`.
 - **navigator.appName/appCodeName/vendorSub** (`bootstrap.js`): "Netscape", "Mozilla", "".
+- **Token list setters** (`bootstrap.js`): `link.sizes`, `relList` and `output.htmlFor` forward an
+  assignment to their attribute, `source.sizes` is a string; strict-mode code threw (24tv.ua).

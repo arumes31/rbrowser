@@ -5437,6 +5437,20 @@ mod tests {
     }
 
     #[test]
+    fn token_list_properties_take_assignment() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => { 'use strict';
+            const out = [];
+            for (const [tag, prop, attr, val] of [['link','sizes','sizes','16x16'], ['source','sizes','sizes','100vw'], ['a','relList','rel','noopener'], ['output','htmlFor','for','a b'], ['div','sizes','sizes','q']]) {
+                const e = document.createElement(tag);
+                e[prop] = val;
+                out.push(tag + ':' + String(e[prop]) + ':' + e.getAttribute(attr));
+            }
+            return out.join(' ');
+        })()"#).unwrap(), serde_json::json!("link:16x16:16x16 source:100vw:100vw a:noopener:noopener output:a b:a b div:q:null"));
+    }
+
+    #[test]
     fn navigator_has_the_legacy_app_constants() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate(r#"(() => { let r; with (navigator) { r = [appName, appCodeName, vendorSub === ''].join(); } return r; })()"#).unwrap(),

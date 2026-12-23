@@ -4468,6 +4468,12 @@ function _offsetReference(element, horizontal) {
   return document.body || null;
 }
 
+function _setReflectedOrOwn(el, prop, attr, value, localNames, svgA) {
+  const html = el.namespaceURI === "http://www.w3.org/1999/xhtml" && localNames.includes(el.localName);
+  if (html || (svgA && el.namespaceURI === "http://www.w3.org/2000/svg" && el.localName === "a")) el.setAttribute(attr, String(value));
+  else Object.defineProperty(el, prop, { value, writable: true, enumerable: true, configurable: true });
+}
+
 class Element extends Node {
   get assignedSlot() { return _assignedSlot(this, 'element', 'elementAssignedSlot'); }
   constructor(nid) {
@@ -4678,10 +4684,16 @@ class Element extends Node {
     return this._sandboxList;
   }
   get sizes() {
-    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml" || this.localName !== "link") return undefined;
+    if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
+    if (this.localName === "source") return this.getAttribute("sizes") || "";
+    if (this.localName !== "link") return undefined;
     if (!this._sizesList) this._sizesList = new DOMTokenList(this, "sizes");
     return this._sizesList;
   }
+  // rbrowser: token lists forward assignment to their attribute ([PutForwards=value]); on other
+  // elements the name is an ordinary property. Strict-mode code threw on the missing setters.
+  set sizes(v) { _setReflectedOrOwn(this, "sizes", "sizes", v, ["link", "source"]); }
+  set relList(v) { _setReflectedOrOwn(this, "relList", "rel", v, ["a", "area", "link"], true); }
   get htmlFor() {
     if (this.namespaceURI !== "http://www.w3.org/1999/xhtml") return undefined;
     const ln = this.localName;
@@ -4693,7 +4705,7 @@ class Element extends Node {
     return undefined;
   }
   set htmlFor(v) {
-    if (this.namespaceURI === "http://www.w3.org/1999/xhtml" && this.localName === "label") {
+    if (this.namespaceURI === "http://www.w3.org/1999/xhtml" && (this.localName === "label" || this.localName === "output")) {
       this.setAttribute("for", String(v));
     }
   }
