@@ -63,7 +63,8 @@ registry, which only works when both are on the same drive (no symlink privilege
 Pages that open new windows (`target=_blank` links, `window.open`) open them as new tabs, only
 right after a click or key press (Chrome's popup blocker rule). The new tab has no link back to
 its opener: `window.open` returns `null`, so sign-in popups that report back to the page that
-opened them do not work yet. Cookies and localStorage (`storage\`, written when a tab closes and
+opened them do not work yet. A new tab runs on its opener's engine thread, so a busy page in
+one of the two slows the other. Forms with `target=_blank` still submit in the same tab. Cookies and localStorage (`storage\`, written when a tab closes and
 on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 
@@ -139,8 +140,10 @@ all tabs shared one engine thread. Still open: TLS/HTTP2 fingerprint bot walls, 
 refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
 inserts nodes one at a time (theverge.com fills its ad slots so, as in Chromium) pays a full
 layout of about 0.7 s each. On 23 slow sites, loaded by the build before these fixes and the build
-after them in turn (2 rounds, one site per process), 35 of 46 loads reached `complete` against
-31: nova.rs now completes in about 8 s (before: never), theguardian.com in 3 s instead of 10 s.
+after them in turn (2 rounds, one site per process, with other builds running on the machine),
+the clear changes are per site: nova.rs completes in about 8 s in both rounds (before: never) and
+theguardian.com in 3 s instead of 10 s. The overall count, 35 of 46 loads reaching `complete`
+against 31, is within the run-to-run noise.
 
 ## Limits
 
@@ -148,7 +151,8 @@ after them in turn (2 rounds, one site per process), 35 of 46 loads reached `com
   font rasterisation differ from Chromium, and heavy sites may render incompletely.
 - Printable keys reach the page as text input (`Input.insertText`), so pages that listen for
   `keydown` on letters (games, some editors) won't see them.
-- Each tab runs on its own engine thread (its own CDP connection; all share one live profile),
+- Each tab runs on its own engine thread (its own CDP connection; all share one live profile;
+  a tab a page opened shares its opener's),
   so a page that computes for long holds up only its own tab: with one tab running an endless
   loop, or a timer that computes 90% of the time, another tab answers in 4-9 ms. Background tabs
   are not throttled (timers and animation frames run at full rate). With 25 tabs (one third plain

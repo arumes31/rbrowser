@@ -543,6 +543,11 @@ impl BrowserApp {
         self.navigate(url);
     }
 
+    /// For tests: whether the selected tab has shown a page picture.
+    pub fn active_has_picture(&self) -> bool {
+        self.tabs.get(self.active).is_some_and(|t| t.texture.is_some())
+    }
+
     /// For tests: (url, unloaded) of every tab.
     pub fn tab_summary(&self) -> Vec<(String, bool)> {
         self.tabs.iter().map(|t| (t.url.clone(), t.discarded)).collect()

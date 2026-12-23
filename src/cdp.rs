@@ -236,6 +236,8 @@ impl Link {
                         let created = match v["method"].as_str() {
                             None => v["result"]["targetId"].as_str(),
                             // Every connection also announces the browser itself; that is no tab.
+                            // shortcut: a page's popups are created on its connection, so they share
+                            // its engine thread; give them their own connection if that shows up.
                             Some("Target.targetCreated" | "Target.attachedToTarget") if v["params"]["targetInfo"]["type"] != "browser" => {
                                 v["params"]["targetInfo"]["targetId"].as_str()
                             }
