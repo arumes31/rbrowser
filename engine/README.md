@@ -70,7 +70,7 @@ Every change is marked with an `rbrowser:` comment.
 - **Globals** (`bootstrap.js`): `SVGAnimatedString`, `WebKitCSSMatrix` and `WebKitMutationObserver`.
 - **Event, File, Request and Response fields as prototype accessors** (`bootstrap.js`): the
   fields stay own data properties of each instance, but `Event.prototype`, `MouseEvent.prototype`,
-  `File.prototype`, `Request.prototype` etc. also carry accessors for them, so code that takes
+  `File.prototype`, `Request.prototype`, `Attr.prototype` etc. also carry accessors for them, so code that takes
   `Object.getOwnPropertyDescriptor(Event.prototype, 'type').get` works (Shopify's exit
   interstitial, Transcend airgap.js). `Event.prototype.cancelBubble`; `SubmitEvent.submitter`
   and `ClipboardEvent.clipboardData` from the init dictionary; `requestSubmit` fires a

@@ -22923,6 +22923,7 @@ if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMu
     // Field lists, not samples: a Request or Response cannot live in the snapshot.
     expose(Request, { url: 0, method: 0, headers: 0, body: 0, mode: 0, credentials: 0, redirect: 0, referrer: 0, signal: 0, cache: 0 });
     expose(Response, { status: 0, statusText: 0, ok: 0, headers: 0, type: 0, url: 0, redirected: 0 });
+    expose(Attr, { name: 0, localName: 0, namespaceURI: 0, prefix: 0, ownerElement: 0, specified: 0 });
   } finally {
     if (perf) Object.defineProperty(globalThis, 'performance', perf); else delete globalThis.performance;
   }

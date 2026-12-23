@@ -5542,6 +5542,19 @@ mod tests {
     }
 
     #[test]
+    fn attr_fields_have_prototype_accessors() {
+        let mut rt = setup_runtime("<p id=a class=b>x</p>");
+        assert_eq!(rt.evaluate(r#"(() => {
+            const owner = Object.getOwnPropertyDescriptor(Attr.prototype, 'ownerElement').get;
+            const name = Object.getOwnPropertyDescriptor(Attr.prototype, 'name').get;
+            const p = document.querySelector('p');
+            const made = document.createAttribute('data-x');
+            p.setAttributeNode(made);
+            return [owner.call(p.attributes[0]) === p, name.call(p.attributes[1]), p.attributes[0].name, made.ownerElement === p, name.call(made)].join();
+        })()"#).unwrap(), serde_json::json!("true,class,id,true,data-x"));
+    }
+
+    #[test]
     fn legacy_capture_events_are_no_ops() {
         let mut rt = setup_runtime("<p>x</p>");
         assert_eq!(rt.evaluate("[document.captureEvents(1), document.releaseEvents(), window.captureEvents(), typeof window.releaseEvents].join()").unwrap(),
