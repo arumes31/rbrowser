@@ -10162,31 +10162,33 @@ pub(crate) fn ensure_prepared_render(
 
 /// rbrowser: debug (RB_LAYOUT_DEBUG): every 2 s, how many layouts ran and how long they took.
 #[cfg(feature = "render")]
-struct LayoutDebug(Option<(std::time::Instant, bool, usize)>);
+struct LayoutDebug(Option<(std::time::Instant, bool, usize, bool)>);
 
 #[cfg(feature = "render")]
 impl LayoutDebug {
-    fn start(retained: bool, mutations: usize) -> Self {
-        Self(std::env::var_os("RB_LAYOUT_DEBUG").map(|_| (std::time::Instant::now(), retained, mutations)))
+    /// `animation_only`: nothing but the animation sample changed since the last layout.
+    fn start(retained: bool, mutations: usize, animation_only: bool) -> Self {
+        Self(std::env::var_os("RB_LAYOUT_DEBUG").map(|_| (std::time::Instant::now(), retained, mutations, animation_only)))
     }
 }
 
 #[cfg(feature = "render")]
 impl Drop for LayoutDebug {
     fn drop(&mut self) {
-        thread_local!(static STATS: std::cell::RefCell<(Option<std::time::Instant>, u32, u32, f64, f64, usize)> = const { std::cell::RefCell::new((None, 0, 0, 0.0, 0.0, 0)) });
-        let Some((started, retained, mutations)) = self.0 else { return };
+        thread_local!(static STATS: std::cell::RefCell<(Option<std::time::Instant>, u32, u32, f64, f64, usize, u32)> = const { std::cell::RefCell::new((None, 0, 0, 0.0, 0.0, 0, 0)) });
+        let Some((started, retained, mutations, animation_only)) = self.0 else { return };
         let ms = started.elapsed().as_secs_f64() * 1000.0;
-        STATS.with_borrow_mut(|(since, n, kept, total, max, muts)| {
+        STATS.with_borrow_mut(|(since, n, kept, total, max, muts, animated)| {
             let since = since.get_or_insert_with(std::time::Instant::now);
             *n += 1;
             *kept += retained as u32;
             *total += ms;
             *max = max.max(ms);
             *muts += mutations;
+            *animated += animation_only as u32;
             if since.elapsed() > std::time::Duration::from_secs(2) {
-                eprintln!("layouts: {n} ({kept} retained), {total:.0} ms, max {max:.0} ms, mutations {muts}");
-                (*n, *kept, *total, *max, *muts) = (0, 0, 0.0, 0.0, 0);
+                eprintln!("layouts: {n} ({kept} retained, {animated} animation only), {total:.0} ms, max {max:.0} ms, mutations {muts}");
+                (*n, *kept, *total, *max, *muts, *animated) = (0, 0, 0.0, 0.0, 0, 0);
                 *since = std::time::Instant::now();
             }
         });
@@ -10215,7 +10217,30 @@ fn ensure_prepared_render_with_base_url(
             .then(|| state.prepared_render.take())
             .flatten();
         let mutations = std::mem::take(&mut state.pending_style_mutations);
-        let _layout_debug = LayoutDebug::start(previous.is_some(), mutations.len());
+        if std::env::var_os("RB_LAYOUT_DEBUG").is_some_and(|v| v == "2") && !mutations.is_empty() {
+            let kinds = mutations.iter().take(6).map(|m| match m {
+                obscura_render::RetainedStyleMutation::Attribute(a) => format!("attr {}", a.name),
+                obscura_render::RetainedStyleMutation::Tree(t) => {
+                    use obscura_render::TreeStyleMutation as T;
+                    let name = |id: Option<NodeId>| id.and_then(|id| state.dom.as_ref()?.with_node(id, |n| n.as_element().map(|e| e.local.to_string()).unwrap_or_else(|| "#text".into()))).unwrap_or_else(|| "-".into());
+                    match t {
+                        T::Insert { node, new_parent, old_parent } => {
+                            let attrs = state.dom.as_ref().and_then(|dom| dom.with_node(*node, |n| n.attrs().map(|a| a.iter()
+                                .map(|at| format!("{}={}", at.name.local, at.value.chars().take(60).collect::<String>())).collect::<Vec<_>>().join(" ")))).flatten().unwrap_or_default();
+                            format!("insert {}>{} #{node:?} from {old_parent:?} {{{attrs}}}", name(Some(*new_parent)), name(Some(*node)))
+                        }
+                        T::Remove { node, old_parent } => format!("remove {}>{}", name(Some(*old_parent)), name(Some(*node))),
+                        T::Text { parent, .. } => format!("text in {}", name(*parent)),
+                    }
+                }
+                obscura_render::RetainedStyleMutation::Animation { .. } => "animation".into(),
+                obscura_render::RetainedStyleMutation::WaapiAnimation { .. } => "waapi".into(),
+                obscura_render::RetainedStyleMutation::Resource => "resource".into(),
+            }).collect::<Vec<_>>();
+            eprintln!("layout mutations: {} [{}]", mutations.len(), kinds.join(", "));
+        }
+        let _layout_debug = LayoutDebug::start(previous.is_some(), mutations.len(),
+            mutations.is_empty() && previous.as_ref().is_some_and(|p| p.animation_sample() != animation_sample));
         // Anti-panic boundary: style and layout run inside a JS op (a geometry
         // read), and deno_core's op callbacks are `extern "C"`, so a panic in
         // the layout engine would abort the process. A page whose layout

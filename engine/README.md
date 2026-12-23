@@ -115,6 +115,11 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **Layout diagnostics** (`ops.rs` `LayoutDebug`): `RB_LAYOUT_DEBUG=1` prints every 2 s how many
+  layouts ran, how many were retained or caused only by the animation clock, and their time;
+  `RB_LAYOUT_DEBUG=2` also names each layout's style mutations (attribute, inserted node with its
+  attributes, text). On theverge.com most layouts follow one inserted node (ad slots filled one by
+  one) and each costs a full layout of about 0.7 s, since layout is not incremental.
 - **Cheaper cascade** (`style.rs` `split_declarations`, `css.rs` `apply_internal`): declaration
   blocks split over bytes into a lazy iterator, lowercase names skip an allocation, and an element
   whose own custom properties equal its parent's (Tailwind's `*,::before,::after{--tw-*}`) shares
