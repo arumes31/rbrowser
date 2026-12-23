@@ -433,6 +433,7 @@ async function __fetchDynClassicScript(task) {
       throw new Error('HTTP ' + (parsed.status || 0));
     }
     body = parsed.body;
+    task.responseUrl = parsed.url; // rbrowser: the script's URL after redirects
   }
   return body;
 }
@@ -445,8 +446,9 @@ function __startDynClassicFetch(task) {
     error => ({ error }),
   );
 }
-function _executeClassicScript(source) {
-  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source);
+// rbrowser: an external script runs under its URL, so stacks and errors name it as in Chrome.
+function _executeClassicScript(source, url) {
+  __obscuraCore.ops.op_execute_classic_script(_executeClassicScript, source, url || '');
 }
 async function __runDynScriptTask(task) {
   try {
@@ -470,7 +472,7 @@ async function __runDynScriptTask(task) {
           const execute = () => {
             const previousNid = globalThis.__currentScriptNid;
             globalThis.__currentScriptNid = task.nid;
-            try { _executeClassicScript(body); }
+            try { _executeClassicScript(body, task.inlineCode === undefined ? task.responseUrl || task.url : ''); }
             catch(e) { console.error('Dynamic script error (' + task.url + '):', e.message); }
             finally { globalThis.__currentScriptNid = previousNid || 0; }
             resolve();

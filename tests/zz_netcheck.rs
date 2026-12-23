@@ -11,7 +11,8 @@ fn netcheck() {
         let url = url::Url::parse(line.trim()).unwrap();
         rt.block_on(async {
             let client = ObscuraHttpClient::new();
-            client.set_user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36").await;
+            let ua = std::env::var("NETCHECK_UA").unwrap_or_else(|_| "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36".into());
+            client.set_user_agent(&ua).await;
             let t = std::time::Instant::now();
             match client.fetch_navigation_request(&url, "GET", None, None, None).await {
                 Ok(r) => println!("{url} -> {} {} bytes final={} {:.1}s", r.status, r.body.len(), r.url, t.elapsed().as_secs_f32()),
