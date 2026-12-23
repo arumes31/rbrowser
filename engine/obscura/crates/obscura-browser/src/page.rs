@@ -9727,7 +9727,7 @@ mod tests {
     /// A frame script fetch awaited inside the turn was dropped and restarted
     /// on every preemption, and while it was pending the runtime returned
     /// before polling its event loop, so page timers stopped until it arrived
-    /// (YouTube's player stalled for up to a minute and lost its stream).
+    /// (YouTube's page stalled for up to a minute behind its sign-in iframe).
     #[tokio::test(flavor = "current_thread")]
     async fn slow_frame_script_survives_preempted_turns_and_page_timers_run() {
         use std::io::{Read as _, Write as _};

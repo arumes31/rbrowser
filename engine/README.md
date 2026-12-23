@@ -47,5 +47,5 @@ Every change is marked with an `rbrowser:` comment.
   a child frame's external script is fetched by a task the page owns, so a CDP command that
   preempts the turn (a screencast ack, many per second) no longer drops and restarts it. While
   it loads, frames queued behind it do not stop the page's timers and fetch callbacks, and the
-  pump parks on the fetch instead of spinning. YouTube's sign-in iframe and BotGuard's iframe
-  had frozen the page for 15 s to over a minute, until the stream was refused.
+  pump parks on the fetch instead of spinning. On YouTube the page froze for 15 s to over a
+  minute behind Google's sign-in iframe; the later stream refusal has another cause.
