@@ -139,7 +139,12 @@ fn decode_speed() {
     let start = std::time::Instant::now();
     let mut n = 0;
     let mut first = None;
-    while let Ok(Some(_)) = d.next_video() {
+    while let Ok(Some(f)) = d.next_video() {
+        if first.is_none() {
+            // Mean of the last rows: padding rows (1080p decodes as 1088) would show up here.
+            let row = |y: u32| f.bgra[(y * f.width * 4) as usize..((y + 1) * f.width * 4) as usize].iter().map(|b| *b as u64).sum::<u64>() / (f.width as u64 * 4);
+            eprintln!("{}x{}, row means top {} bottom-1 {} bottom {}", f.width, f.height, row(0), row(f.height - 2), row(f.height - 1));
+        }
         first.get_or_insert(start.elapsed());
         n += 1;
     }

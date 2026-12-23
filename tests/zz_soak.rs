@@ -689,6 +689,7 @@ fn soak_video_close() {
     let base = serve();
     let rounds: u32 = env("SOAK_ROUNDS", 20);
     let k: usize = env("SOAK_K", 4);
+    let kind: String = env("SOAK_KIND", String::new());
     let mut d = Driver::start();
     // The engine's own threads (pools, audio output) exist before the first round.
     let warm = d.open(&format!("{base}/loop"), true);
@@ -699,7 +700,9 @@ fn soak_video_close() {
     sample(json!({ "round": 0 }));
     let mut points = Vec::new();
     for round in 1..=rounds {
-        let tabs: Vec<Tab> = (0..k).map(|i| d.open(&format!("{base}/{}?{round}-{i}", if i % 2 == 0 { "mse" } else { "loop" }), true)).collect();
+        // SOAK_KIND=mse or loop: only that page; otherwise both, alternating.
+        let page = |i: usize| match kind.as_str() { "mse" | "loop" => kind.as_str(), _ if i % 2 == 0 => "mse", _ => "loop" };
+        let tabs: Vec<Tab> = (0..k).map(|i| d.open(&format!("{base}/{}?{round}-{i}", page(i)), true)).collect();
         let mut playing = 0;
         for tab in &tabs {
             playing += d.wait_true(tab, "!!document.querySelector('video') && document.querySelector('video').currentTime > 0.5", Duration::from_secs(20)) as u32;
