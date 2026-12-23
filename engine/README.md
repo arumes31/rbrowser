@@ -115,6 +115,10 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **Only used font families load** (`paint.rs` `load_font_sources`): with the cascade at hand the
+  renderer fetches faces only for families an element, its `::before` or its `::after` uses, plus
+  every face script added to `document.fonts`. Before, unused faces were fetched after the used ones
+  (an unused icon font with a redirect loop held huid.manakonline.in's load event).
 - **Synchronous XMLHttpRequest** (`ops.rs` `op_fetch_url_sync`, `bootstrap.js` `#sendSync`):
   `open(method, url, false)` blocks `send()` until the response is complete; the page thread waits
   (`block_on`, bounded by `xhr.timeout` or two minutes) while the I/O runs on the network runtime,

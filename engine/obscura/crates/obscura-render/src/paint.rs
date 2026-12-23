@@ -8235,6 +8235,8 @@ struct FontRule {
     family: Option<String>,
     weight: Option<(u16, u16)>,
     italic: Option<bool>,
+    /// rbrowser: a document.fonts face script added; it loads whether or not CSS uses it.
+    explicit: bool,
 }
 
 struct FontSources {
@@ -8274,6 +8276,7 @@ fn collect_font_sources(
                 family: font_face_family(face),
                 weight: font_face_weight(face),
                 italic: font_face_italic(face),
+                explicit: false,
             });
         }
     };
@@ -8342,6 +8345,7 @@ fn collect_font_sources(
             family: (!face.family.is_empty()).then(|| face.family.clone()),
             weight: font_face_weight(&descriptor_block),
             italic: font_face_italic(&descriptor_block),
+            explicit: true,
         });
     }
 
@@ -8382,13 +8386,17 @@ fn load_font_sources(
     let mut loaded_sources = HashSet::new();
     let mut fonts = Vec::new();
     let rules = &sources.rules;
-    let used = styles.filter(|_| sources.over_font_limit()).map(|styles| {
+    // rbrowser: with the cascade at hand, only faces of families an element or its ::before or
+    // ::after uses load, as in Chrome; unused icon and fallback faces used to be fetched too.
+    let used = styles.map(|styles| {
         // Inherited family stacks repeat across many nodes. Split each distinct stack once.
-        let stacks: HashSet<_> = styles.values().filter_map(|style| style.font_family.as_deref()).collect();
+        let stacks: HashSet<_> = styles.values()
+            .flat_map(|style| [Some(style), style.before_pseudo.as_deref(), style.after_pseudo.as_deref()])
+            .flatten().filter_map(|style| style.font_family.as_deref()).collect();
         stacks.into_iter().flat_map(|stack| stack.split(','))
             .map(|name| name.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase()).collect::<HashSet<_>>()
     });
-    let needed = |rule: &FontRule| used.as_ref().is_some_and(|used| {
+    let needed = |rule: &FontRule| rule.explicit || used.as_ref().is_some_and(|used| {
         rule.family.as_ref().is_some_and(|family| used.contains(&family.to_ascii_lowercase()))
     });
     for src in sources.preloads.iter().take(MAX_WEB_FONTS) {
@@ -8419,7 +8427,8 @@ fn load_font_sources(
     // Preserve document order between unrelated families. Within the same
     // descriptor group, the later authored rule is the first to be matched.
     let active = used.as_ref().into_iter().flat_map(|_| rules.iter().enumerate().filter(|(_, r)| needed(r)));
-    for (index, rule) in active.chain(rules.iter().enumerate().filter(|(_, r)| !needed(r))) {
+    let rest = used.is_none().then(|| rules.iter().enumerate()).into_iter().flatten();
+    for (index, rule) in active.chain(rest) {
         if fonts.len() >= MAX_WEB_FONT_REGISTRATIONS {
             break;
         }
@@ -19405,7 +19414,21 @@ mod tests {
         let mut cache = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
         prepare_dom(&tree, (180.0, 100.0), Some("https://example.test/"), &mut cache).unwrap();
         assert!(cache.entries.contains_key("https://example.test/used.ttf"));
-        assert_eq!(cache.entries.len(), MAX_WEB_FONTS);
+        // rbrowser: faces no element uses are not fetched at all.
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn faces_load_for_families_elements_or_pseudo_elements_use() {
+        let tree = parse_html(r#"<style>@font-face{font-family:Icons;src:url(icons.woff2)}
+            @font-face{font-family:Unused;src:url(unused.woff2)}
+            @font-face{font-family:Body;src:url(body.woff2)}
+            body{font-family:Body,serif} i::before{font-family:"Icons";content:"x"}</style><i></i>"#);
+        let mut cache = RenderResourceCache::with_loader(|_: &str| Some(SERIF_FONT_BYTES.to_vec()));
+        prepare_dom(&tree, (180.0, 100.0), Some("https://example.test/"), &mut cache).unwrap();
+        let mut fetched = cache.entries.keys().cloned().collect::<Vec<_>>();
+        fetched.sort();
+        assert_eq!(fetched, ["https://example.test/body.woff2", "https://example.test/icons.woff2"]);
     }
 
     #[test]
