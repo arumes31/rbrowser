@@ -594,7 +594,8 @@ const r = (b) => { const o = []; for (let i = 0; i < b.length; i++) o.push([+b.s
 const q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
 return { t: v.currentTime, paused: v.paused, ended: v.ended, rs: v.readyState, err: v.error && (v.error.code + ' ' + v.error.message), buf: r(v.buffered),
   rate: v.playbackRate, w: v.videoWidth, h: v.videoHeight, st: window.st || null, dropped: q.droppedVideoFrames, total: q.totalVideoFrames,
-  title: document.title.slice(0, 60), videos: document.querySelectorAll('video').length }; })()";
+  title: document.title.slice(0, 60), videos: document.querySelectorAll('video').length,
+  text: v.readyState ? undefined : (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300) }; })()";
 
 #[test]
 #[ignore]
@@ -627,6 +628,11 @@ fn soak_video() {
         });
     }
     let started = Instant::now();
+    // SOAK_SETUP: script run until it returns true (e.g. to accept a cookie banner).
+    if let Ok(setup) = std::env::var("SOAK_SETUP") {
+        let ok = d.wait_true(&tab, &format!("(() => {{ try {{ return !!({setup}); }} catch (e) {{ return false; }} }})()"), Duration::from_secs(30));
+        sample(json!({ "setup": ok }));
+    }
     let playing = d.wait_true(&tab, "(() => { const v = document.querySelector('video'); return !!v && v.currentTime > 0.5 && !v.paused; })()", Duration::from_secs(60));
     sample(json!({ "url": url, "playing": playing, "after_s": started.elapsed().as_secs() }));
     let t0 = Instant::now();
