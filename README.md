@@ -121,12 +121,12 @@ button for such sites.
 
 `tests/zz_crawl.rs` loads one site per process and records the load state, JavaScript exceptions,
 images and how much of the first screen is painted. In December 2026 it ran against 10,299 popular
-sites with no crash and no hang. About a quarter of the sites end at a network error or a
-bot-protection page. Most bot walls (Cloudflare, Akamai) key on the TLS/HTTP2 fingerprint of the
+sites with no crash and no hang: 26% loaded cleanly, a third ended at a network error (14%) or a
+bot-protection page (18%), and a third did not reach `complete` within the crawl's time limit. Most bot walls (Cloudflare, Akamai) key on the TLS/HTTP2 fingerprint of the
 rustls+hyper stack; the engine does not imitate Chrome's fingerprint. The engine fixes from that
-run are listed in [engine/README.md](engine/README.md). A second run over 1,631 of the failing and
-working sites, with those fixes, raised the share that reach `complete` from 57% to 65% and halved
-their JavaScript exceptions.
+run are listed in [engine/README.md](engine/README.md). On 100 sites that had thrown exceptions, old
+and new builds run side by side (6 workers each) give 603-695 exceptions before and 140 after; the
+share of pages that reach `complete` did not change (single runs vary by about 10%).
 
 Known gaps from the crawl: synchronous `XMLHttpRequest` runs asynchronously (about 1% of sites use
 it), iframes lay out at 300x150 regardless of their box, content of closed shadow roots is not
