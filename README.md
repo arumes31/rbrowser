@@ -117,6 +117,21 @@ within a second (they all load in the end). This narrows down to blocking Google
 the cause inside the page or Obscura is not known yet. Use *Off for this site* on the shield
 button for such sites.
 
+## Website compatibility
+
+`tests/zz_crawl.rs` loads one site per process and records the load state, JavaScript exceptions,
+images and how much of the first screen is painted. In December 2026 it ran against 10,299 popular
+sites with no crash and no hang. About a quarter of the sites end at a network error or a
+bot-protection page. Most bot walls (Cloudflare, Akamai) key on the TLS/HTTP2 fingerprint of the
+rustls+hyper stack; the engine does not imitate Chrome's fingerprint. The engine fixes from that
+run are listed in [engine/README.md](engine/README.md). A second run over 1,631 of the failing and
+working sites, with those fixes, raised the share that reach `complete` from 57% to 65% and halved
+their JavaScript exceptions.
+
+Known gaps from the crawl: synchronous `XMLHttpRequest` runs asynchronously (about 1% of sites use
+it), iframes lay out at 300x150 regardless of their box, content of closed shadow roots is not
+painted (Cloudflare Turnstile), and `document.all` is missing.
+
 ## Limits
 
 - Obscura is a young, independent engine: long-tail CSS, some Web APIs, and
