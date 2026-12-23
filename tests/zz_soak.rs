@@ -163,11 +163,12 @@ ms.addEventListener('sourceopen', async () => {
   const get = (u) => fetch(u).then((r) => r.arrayBuffer());
   const data = { v: await Promise.all(M.video.map(get)), a: await Promise.all(M.audio.map(get)) };
   const vb = ms.addSourceBuffer('video/mp4; codecs="avc1.4D401F"');
-  const ab = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+  const ab = M.audio.length ? ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"') : null;
+  const both = ab ? [vb, ab] : [vb];
   const wait = (sb, start) => new Promise((ok, bad) => { sb.addEventListener('updateend', ok, { once: true }); sb.addEventListener('error', bad, { once: true }); start(); });
   let copy = 0, busy = false, L = M.duration;
   const feed = async () => {
-    for (const [sb, list] of [[vb, data.v], [ab, data.a]]) {
+    for (const [sb, list] of [[vb, data.v], [ab, data.a]].filter(([sb]) => sb)) {
       sb.timestampOffset = copy * L;
       for (const d of list) await wait(sb, () => sb.appendBuffer(d));
     }
@@ -175,7 +176,7 @@ ms.addEventListener('sourceopen', async () => {
   };
   await feed();
   // A copy is as long as its longest track: shorter offsets would overlap the previous copy.
-  st.copy = [vb.buffered.end(0), ab.buffered.end(0)]; L = Math.max(...st.copy);
+  st.copy = both.map((sb) => sb.buffered.end(0)); L = Math.max(...st.copy);
   await feed();
   v.play().catch((e) => st.errors.push('play: ' + e));
   setInterval(async () => {
@@ -184,7 +185,7 @@ ms.addEventListener('sourceopen', async () => {
       const end = vb.buffered.length ? vb.buffered.end(vb.buffered.length - 1) : 0;
       if (end - v.currentTime < L * 1.5) await feed();
       if (REMOVE && v.currentTime > 30) {
-        for (const sb of [vb, ab]) if (sb.buffered.length && sb.buffered.start(0) < v.currentTime - 25) await wait(sb, () => sb.remove(0, v.currentTime - 20));
+        for (const sb of both) if (sb.buffered.length && sb.buffered.start(0) < v.currentTime - 25) await wait(sb, () => sb.remove(0, v.currentTime - 20));
         st.removes++;
       }
     } catch (e) { if (st.errors.length < 20) st.errors.push(String(e)); }
@@ -213,6 +214,11 @@ fn serve() -> String {
         None => json!({ "video": ["/dash/init-0.m4s", "/dash/seg-0-1.m4s", "/dash/seg-0-2.m4s"], "audio": ["/dash/init-1.m4s", "/dash/seg-1-1.m4s", "/dash/seg-1-2.m4s"], "duration": 2.0 }),
     };
     let remove = env("SOAK_REMOVE", 1) != 0;
+    // SOAK_NO_AUDIO=1: pictures only, so the clock is the wall clock and not the sound device's.
+    let mut manifest = manifest;
+    if env("SOAK_NO_AUDIO", 0) != 0 {
+        manifest["audio"] = json!([]);
+    }
     let mse = format!("<script>const M = {manifest}; const REMOVE = {remove};</script>{MSE}");
     let mut files: HashMap<String, (&'static str, Arc<Vec<u8>>)> = HashMap::new();
     let mut put = |p: &str, kind: &'static str, body: Vec<u8>| files.insert(p.to_string(), (kind, Arc::new(body)));
@@ -403,6 +409,7 @@ fn sample(extra: Value) -> Value {
     let mut v = json!({ "ws_mb": c.ws_mb, "commit_mb": c.commit_mb, "threads": c.threads, "handles": c.handles,
         "players": rbrowser::media_backend::live_players(),
         "sounds": rbrowser_media::audio::output().map(|m| m.playing()),
+        "starved_ms": rbrowser_media::audio::output().map(|m| m.starved_ms()),
         "raw_frames": obscura_cdp::raw_screencast_frames_waiting() });
     if let (Some(o), Value::Object(e)) = (v.as_object_mut(), extra) {
         o.extend(e);
@@ -554,9 +561,12 @@ fn soak_tabs() {
     for tab in tabs {
         not_closed += !d.close(tab) as u32;
     }
-    d.idle(Duration::from_secs(5));
-    let c = counters();
-    sample(json!({ "phase": "closed", "closed": n, "not_closed": not_closed, "commit_over_base_mb": ((c.commit_mb - base_c.commit_mb) * 10.0).round() / 10.0, "threads_over_base": c.threads as i64 - base_c.threads as i64, "handles_over_base": c.handles as i64 - base_c.handles as i64 }));
+    // Blocking-pool threads idle out after 10 s: look again later.
+    for settle in [5, 20] {
+        d.idle(Duration::from_secs(if settle == 5 { 5 } else { 15 }));
+        let c = counters();
+        sample(json!({ "phase": "closed", "settle_s": settle, "closed": n, "not_closed": not_closed, "commit_over_base_mb": ((c.commit_mb - base_c.commit_mb) * 10.0).round() / 10.0, "threads_over_base": c.threads as i64 - base_c.threads as i64, "handles_over_base": c.handles as i64 - base_c.handles as i64 }));
+    }
     // An endless loop in one tab: does every tab stop answering, and does the loop get stopped?
     let looping = d.send("Runtime.evaluate", json!({ "expression": "while (true) {}" }), Some(&busy_tab.session));
     d.wanted.insert(looping);

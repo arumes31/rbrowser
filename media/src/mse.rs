@@ -172,6 +172,23 @@ impl TrackBuffer {
         self.offsets.retain(|_| *k.next().unwrap());
     }
 
+    /// Bytes of media held (fragments, not the init segment).
+    pub fn bytes(&self) -> usize {
+        self.fragments.iter().map(|f| f.bytes.len()).sum()
+    }
+
+    /// Coded frame eviction: while more than `max_bytes` are held, drops the oldest fragments
+    /// that end before `before` (seconds). Browsers do this on append (Chromium keeps 150 MB of
+    /// video and 12 MB of sound), and players that never call `remove()` rely on it; hls.js
+    /// keeps its whole back buffer by default. Without it a long stream grows without bound.
+    pub fn evict(&mut self, max_bytes: usize, before: f64) {
+        let mut held = self.bytes();
+        while held > max_bytes && !self.fragments.is_empty() && self.seconds_at(&self.fragments[0], self.offsets[0]).end <= before {
+            held -= self.fragments.remove(0).bytes.len();
+            self.offsets.remove(0);
+        }
+    }
+
     /// Bytes to decode from `time` on: the init segment and the contiguous fragments from the
     /// one holding `time`, up to `max_seconds` of them. Also returns what to add to the
     /// decoder's timestamps (in microseconds) to get presentation time, and where the
@@ -434,6 +451,24 @@ mod tests {
         let b = sb.buffered();
         assert!((b[0].0 - 1.0).abs() < 0.01, "first second removed: {b:?}");
         assert!(sb.media_from(0.5, 10.0).is_none(), "nothing buffered at 0.5 s");
+    }
+
+    /// An endless stream that is never `remove()`d stays bounded: played data goes first.
+    #[test]
+    fn eviction_drops_played_fragments_over_the_limit() {
+        let mut sb = TrackBuffer::default();
+        sb.append(&fixture("init-0.m4s")).unwrap();
+        for copy in 0..50 {
+            sb.timestamp_offset = copy as f64 * 2.0;
+            sb.append(&[fixture("seg-0-1.m4s"), fixture("seg-0-2.m4s")].concat()).unwrap();
+        }
+        let all = sb.bytes();
+        sb.evict(all / 5, 90.0);
+        assert!(sb.bytes() <= all / 5 && sb.bytes() > all / 5 - all / 50, "down to the limit: {} of {all}", sb.bytes());
+        let b = sb.buffered();
+        assert!((b[0].0 - 80.0).abs() < 1.01 && (b[0].1 - 100.0).abs() < 0.05, "about the newest 20 s are kept: {b:?}");
+        sb.evict(0, 85.5);
+        assert!((sb.buffered()[0].0 - 85.0).abs() < 0.01, "what plays after the given time stays: {:?}", sb.buffered());
     }
 
     #[test]

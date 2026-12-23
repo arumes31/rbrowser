@@ -126,9 +126,16 @@ impl MediaSourceBuffers for Source {
     }
     fn append(&self, buffer: u32, data: &[u8]) -> Result<Vec<(f64, f64)>, String> {
         let (_, b) = self.buffer(buffer)?;
+        // Played data may go once the buffer is over Chromium's limits; keep a few seconds for
+        // small seeks back.
+        let playhead = self.player.lock().ok().and_then(|p| p.as_ref().map(|p| p.0.clock_us() as f64 / 1e6));
         let ranges = {
             let mut b = b.lock().map_err(|e| e.to_string())?;
             b.append(data)?;
+            if let Some(t) = playhead {
+                let video = b.init.as_ref().is_some_and(|i| i.tracks.iter().any(|t| t.video));
+                b.evict(if video { 150 << 20 } else { 12 << 20 }, t - 10.0);
+            }
             b.buffered()
         };
         self.changed(false);
