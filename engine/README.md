@@ -116,12 +116,15 @@ Every change is marked with an `rbrowser:` comment.
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
-  page found spec deviations, now fixed. Interface operations, attributes and constants are
-  enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,
+  page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
+  constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,
   `Permissions`, `PermissionStatus` and `VideoPlaybackQuality` are real interfaces.
   `mediaCapabilities.decodingInfo` asks the decoder (as `MediaSource.isTypeSupported` does)
   instead of reporting every codec supported, and `encodingInfo` says unsupported, as there is no
-  encoder.
+  encoder. Still open: about 330 globals Chromium has (Web Audio nodes, CSS Typed OM, WebCodecs,
+  Navigation API, TouchEvent and others), members that live on instances instead of prototypes
+  (CanvasRenderingContext2D, WebSocket, DOMRect, Blob, `performance.now`), and every node's own
+  enumerable `_nid` property, so `Object.keys(element)` is `["_nid"]` where Chromium gives `[]`.
 - **Layout diagnostics** (`ops.rs` `LayoutDebug`): `RB_LAYOUT_DEBUG=1` prints every 2 s how many
   layouts ran, how many were retained or caused only by the animation clock, and their time;
   `RB_LAYOUT_DEBUG=2` also names each layout's style mutations (attribute, inserted node with its
