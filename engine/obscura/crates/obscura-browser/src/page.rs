@@ -215,6 +215,33 @@ struct DeviceMetricsBaseline {
     device_scale_factor: f32,
 }
 
+/// rbrowser: a frame script fetch is a task the page owns. A CDP command
+/// (a screencast frame ack) preempts the page turn many times a second; an
+/// awaited fetch was dropped with the turn and started over, so a script that
+/// took longer than the gap between commands never arrived.
+struct FrameScriptFetch {
+    frame_id: u32,
+    url: String,
+    task: tokio::task::JoinHandle<Result<Response, ObscuraNetError>>,
+    done: Option<Result<Response, String>>,
+}
+
+impl FrameScriptFetch {
+    fn in_flight(slot: &Option<Self>) -> bool {
+        slot.as_ref().is_some_and(|fetch| fetch.done.is_none())
+    }
+
+    /// Waits for the fetch and keeps its result. Cancel-safe: the task runs on.
+    async fn finish(slot: &mut Option<Self>) {
+        let Some(fetch) = slot.as_mut().filter(|fetch| fetch.done.is_none()) else { return };
+        let result = (&mut fetch.task).await;
+        fetch.done = Some(match result {
+            Ok(response) => response.map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        });
+    }
+}
+
 enum PendingFrameWork {
     Unattached(obscura_js::ops::PendingFrame),
     Attached {
@@ -348,6 +375,7 @@ pub struct Page {
     runtime_events_enabled: std::cell::Cell<bool>,
     console_messages_enabled: std::cell::Cell<bool>,
     pending_frame_work: std::collections::VecDeque<PendingFrameWork>,
+    frame_script_fetch: Option<FrameScriptFetch>,
     /// Document-owned HTML script preparation flags saved while the V8 realm
     /// is suspended for CDP/MCP tab switching.  These are restored only when
     /// the same surviving DomTree is resumed; navigation clears them.
@@ -1504,6 +1532,7 @@ impl Page {
             runtime_events_enabled: std::cell::Cell::new(false),
             console_messages_enabled: std::cell::Cell::new(false),
             pending_frame_work: std::collections::VecDeque::new(),
+            frame_script_fetch: None,
             suspended_started_script_ids: Vec::new(),
             suspended_cdp_object_state: obscura_js::runtime::CdpObjectState::default(),
             suspended_console_messages: Vec::new(),
@@ -1572,7 +1601,7 @@ impl Page {
     /// Creates, fetches, and runs the front frame. The record remains Page-
     /// owned at each await, so cancellation resumes the current URL and leaves
     /// every untouched sibling in order.
-    async fn run_next_pending_frame(&mut self) -> bool {
+    async fn run_next_pending_frame(&mut self, wait: bool) -> bool {
         if matches!(self.pending_frame_work.front(), Some(PendingFrameWork::Unattached(_))) {
             let Some(PendingFrameWork::Unattached(frame)) = self.pending_frame_work.pop_front()
             else {
@@ -1665,9 +1694,10 @@ impl Page {
             let source = if self.should_block_url(&url) {
                 None
             } else if let Ok(parsed) = Url::parse(&url) {
-                match self.do_fetch(&parsed).await {
-                    Ok(response) => Some(String::from_utf8_lossy(&response.body).into_owned()),
-                    Err(error) => {
+                match self.frame_script(frame_id, &url, parsed, wait).await {
+                    None => return false,
+                    Some(Ok(response)) => Some(String::from_utf8_lossy(&response.body).into_owned()),
+                    Some(Err(error)) => {
                         tracing::warn!("frame script {} failed: {}", url, error);
                         None
                     }
@@ -1936,6 +1966,9 @@ impl Page {
         if discarded_ids.is_empty() {
             return;
         }
+        if self.frame_script_fetch.as_ref().is_some_and(|fetch| discarded_ids.contains(&fetch.frame_id)) {
+            if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
+        }
 
         let discarded: Vec<(u32, u32)> = self
             .frames
@@ -1974,6 +2007,12 @@ impl Page {
     /// frame runs scripts that can post, and a message usually causes a reply,
     /// so neither queue is finished until both are quiet.
     async fn advance_frames(&mut self) -> bool {
+        self.advance_frames_with(true).await
+    }
+
+    /// rbrowser: without `wait`, a frame whose scripts are still loading is
+    /// left for a later turn instead of holding this one.
+    async fn advance_frames_with(&mut self, wait: bool) -> bool {
         if self.js.as_ref().map_or_else(
             || self.dom.as_ref().is_some_and(DomTree::is_document_incomplete),
             ObscuraJsRuntime::document_is_incomplete,
@@ -1987,7 +2026,7 @@ impl Page {
         let queued = self.pending_frame_work.len();
         let mut scripts_ran = false;
         for _ in 0..queued {
-            scripts_ran |= self.run_next_pending_frame().await;
+            scripts_ran |= self.run_next_pending_frame(wait).await;
         }
         let navigated = self.advance_frame_navigations();
         let delivered = self.deliver_frame_messages();
@@ -2329,6 +2368,35 @@ impl Page {
             .fetch_with_callbacks(url, Some(&self.callbacks))
             .await
     }
+    /// rbrowser: one frame script, fetched by a task that outlives this turn.
+    /// Without `wait` it returns None while the script is still loading.
+    async fn frame_script(&mut self, frame_id: u32, url: &str, parsed: Url, wait: bool)
+        -> Option<Result<Response, String>>
+    {
+        if !self.frame_script_fetch.as_ref().is_some_and(|fetch| fetch.frame_id == frame_id && fetch.url == url) {
+            if let Some(stale) = self.frame_script_fetch.take() { stale.task.abort(); }
+            let client = self.http_client.clone();
+            let callbacks = self.callbacks.clone();
+            #[cfg(feature = "stealth")]
+            let stealth = self.stealth_client.clone();
+            let task = tokio::spawn(async move {
+                #[cfg(feature = "stealth")]
+                if let Some(stealth) = stealth {
+                    return stealth.fetch_with_callbacks(&parsed, Some(&callbacks)).await;
+                }
+                client.fetch_with_callbacks(&parsed, Some(&callbacks)).await
+            });
+            self.frame_script_fetch = Some(FrameScriptFetch { frame_id, url: url.to_string(), task, done: None });
+        }
+        if !wait && FrameScriptFetch::in_flight(&self.frame_script_fetch)
+            && !self.frame_script_fetch.as_ref().is_some_and(|fetch| fetch.task.is_finished())
+        {
+            return None;
+        }
+        FrameScriptFetch::finish(&mut self.frame_script_fetch).await;
+        self.frame_script_fetch.take().and_then(|fetch| fetch.done)
+    }
+
     fn init_js(&mut self) {
         let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
         // init_js is also the new-document path.  Only resume_js explicitly
@@ -2345,6 +2413,7 @@ impl Page {
         // attacker-controlled state, trigger a navigation, and then
         // run code in the next document's context.
         self.pending_frame_work.clear();
+        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
         if self.js.is_some() {
             // Every frame realm holds a V8 handle into this isolate, so the
             // frames of the outgoing document must go before the runtime does.
@@ -4018,6 +4087,7 @@ impl Page {
         // frame handles before their isolate and create fresh globals lazily.
         self.retire_render_resources();
         self.pending_frame_work.clear();
+        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
         self.frames.clear();
         self.js = None;
         self.suspended_started_script_ids.clear();
@@ -4161,6 +4231,7 @@ impl Page {
         if self.finish_deferred_load_if_ready().await {
             return Ok(false);
         }
+        let fetching = FrameScriptFetch::in_flight(&self.frame_script_fetch);
         let reached_idle = match self.js.as_mut() {
             Some(js) => {
                 #[cfg(feature = "render")]
@@ -4179,20 +4250,37 @@ impl Page {
                     let loads_pending = js.has_pending_render_resources();
                     tokio::select! {
                         biased;
-                        turn = js.run_autonomous_event_loop_turn() => turn?,
+                        turn = async {
+                            if fetching { js.run_autonomous_event_loop_turn_while_frames_load().await }
+                            else { js.run_autonomous_event_loop_turn().await }
+                        } => turn?,
                         _ = &mut notified, if loads_pending => false,
+                        _ = FrameScriptFetch::finish(&mut self.frame_script_fetch), if fetching => false,
                     }
                 }
                 #[cfg(not(feature = "render"))]
-                js.run_autonomous_event_loop_turn().await?
+                tokio::select! {
+                    biased;
+                    turn = async {
+                        if fetching { js.run_autonomous_event_loop_turn_while_frames_load().await }
+                        else { js.run_autonomous_event_loop_turn().await }
+                    } => turn?,
+                    _ = FrameScriptFetch::finish(&mut self.frame_script_fetch), if fetching => false,
+                }
             }
             None => true,
         };
+        // rbrowser: an idle runtime ends its turn at once; wait for the frame
+        // script here instead of spinning the pump.
+        if reached_idle && fetching {
+            FrameScriptFetch::finish(&mut self.frame_script_fetch).await;
+        }
         // Dynamic iframe fetches finish on the page event loop, but their
         // realms must be built by Page between turns. Keep the autonomous CDP
         // pump on the same generic frame path as settle(), so a client that
         // stays attached can observe and run child documents as they arrive.
-        let frame_work = self.advance_frames().await;
+        let frame_work = self.advance_frames_with(false).await
+            || FrameScriptFetch::in_flight(&self.frame_script_fetch);
         #[cfg(feature = "render")]
         {
             if reached_idle && !frame_work && self.js.is_some() {
@@ -4981,6 +5069,7 @@ impl Page {
         self.pending_load_deadline = None;
         self.retire_render_resources();
         self.pending_frame_work.clear();
+        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
         self.frames.clear();
         self.js = None;
         self.url = Some(Url::parse("about:blank").unwrap());
@@ -6138,6 +6227,7 @@ impl Page {
         // and a realm cannot be suspended and resumed the way the page's DOM
         // can, so they are rebuilt when the page next loads a document.
         self.pending_frame_work.clear();
+        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
         self.frames.clear();
         self.suspended_console_messages.extend(pending_console);
         self.js = None;
@@ -9638,6 +9728,65 @@ mod tests {
         assert_eq!(results, serde_json::json!({"canvas": "context", "script": "ran", "image": "load"}));
     }
 
+    /// rbrowser: CDP commands preempt the autonomous turn many times a second.
+    /// A frame script fetch awaited inside the turn was dropped and restarted
+    /// on every preemption, and while it was pending the runtime returned
+    /// before polling its event loop, so page timers stopped until it arrived
+    /// (YouTube's page stalled for up to a minute behind its sign-in iframe).
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_frame_script_survives_preempted_turns_and_page_timers_run() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let slow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = slow_hits.clone();
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { continue };
+                let hits = hits.clone();
+                std::thread::spawn(move || {
+                    let mut request = [0; 4096];
+                    let n = socket.read(&mut request).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&request[..n]).lines().next().unwrap_or("").to_string();
+                    let (kind, body) = if line.contains("/slow.js") {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                        ("text/javascript", "parent.postMessage('a script', '*');".to_string())
+                    } else if line.contains("/a.html") {
+                        ("text/html", "<p>a</p><script src=/slow.js></script>".to_string())
+                    } else {
+                        ("text/html", "<p>b</p><script>parent.postMessage('b script', '*')</script>".to_string())
+                    };
+                    let _ = write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut page = import_map_test_page("slow-frame-script", &base, "<body></body>");
+        page.evaluate_script(r#"(() => {
+            globalThis.order = []; globalThis.ticks = 0;
+            addEventListener('message', (event) => order.push(event.data));
+            setInterval(() => ticks++, 20);
+            const a = document.createElement('iframe'); a.src = '/a.html'; document.body.appendChild(a);
+            setTimeout(() => { const b = document.createElement('iframe'); b.src = '/b.html'; document.body.appendChild(b); }, 100);
+            return 1;
+        })()"#).unwrap();
+        let started = std::time::Instant::now();
+        let mut ticks_while_loading = 0.0;
+        while started.elapsed() < std::time::Duration::from_secs(6) {
+            // A command arrives every 15 ms and cancels the turn, as screencast acks do.
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(15), page.run_autonomous_event_loop_turn()).await;
+            let order = page.evaluate_script("order.join()").unwrap();
+            if order.as_str().unwrap_or("").contains("a script") && order.as_str().unwrap_or("").contains("b script") { break; }
+            if started.elapsed() < std::time::Duration::from_millis(1000) {
+                ticks_while_loading = page.evaluate_script("ticks").unwrap().as_f64().unwrap_or(0.0);
+            }
+        }
+        assert_eq!(slow_hits.load(std::sync::atomic::Ordering::SeqCst), 1, "the frame script is fetched once");
+        assert!(ticks_while_loading >= 10.0, "page timers ran while the frame script loaded: {ticks_while_loading}");
+        let order = page.evaluate_script("order.join()").unwrap();
+        assert!(order.as_str().unwrap().contains("a script") && order.as_str().unwrap().contains("b script"), "{order}");
+    }
+
     /// A page script can call a frame's own Location methods (lazy-load
     /// scripts do `iframe.contentWindow.location.replace(src)`). The running
     /// context is then the page's, so the navigation was queued on the top
@@ -10084,8 +10233,8 @@ mod tests {
             .collect();
         assert_eq!(
             script_order,
-            ["/first.js", "/slow.js", "/slow.js", "/first.js", "/slow.js"],
-            "sibling script fetches were interleaved or reordered",
+            ["/first.js", "/slow.js", "/first.js", "/slow.js"],
+            "rbrowser: the cancelled fetch resumes instead of starting again",
         );
     }
 
@@ -10217,7 +10366,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(page.queue_pending_frames());
-        assert!(page.run_next_pending_frame().await);
+        assert!(page.run_next_pending_frame(true).await);
         assert_eq!(page.frames.len(), 1);
 
         tokio::time::timeout(

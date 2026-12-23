@@ -14,6 +14,10 @@ fn probe() {
     let out = std::path::PathBuf::from(std::env::var("PROBE_OUT").unwrap());
     let secs: u64 = std::env::var("PROBE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(15);
     let expr = std::env::var("PROBE_EXPR").unwrap_or_else(|_| "document.title".into());
+    // PROBE_V8: V8 flags (e.g. --prof); they replace the engine's own, which V8 takes only once.
+    if let Ok(flags) = std::env::var("PROBE_V8") {
+        obscura_js::set_v8_flags(&flags);
+    }
     let engine = rbrowser::engine::start(None).expect("engine starts");
     let (cdp, rx) = cdp::connect(engine.port, &engine.token, std::sync::Arc::new(rbrowser::intercept::Interceptor::default()), || {}).expect("CDP connects");
     let mut last = None;
@@ -45,14 +49,28 @@ fn probe() {
     let errors = std::env::var("PROBE_ERRORS").is_ok();
     let log = std::env::var("PROBE_LOG").is_ok();
     let started = Instant::now();
+    // PROBE_PING=<expression>: evaluated every 2 s; the round trip shows when the page thread is blocked.
+    let ping = std::env::var("PROBE_PING").is_ok();
+    let ping_session = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+    let ping_session_w = ping_session.clone();
+    let mut pings = std::collections::HashMap::<u64, Instant>::new();
+    let mut next_ping = Instant::now();
     let mut wait = |id: u64, last: &mut Option<cdp::Frame>, frames: &mut usize, until: Instant| -> Value {
         while Instant::now() < until {
+            if ping && Instant::now() >= next_ping && let Some(sess) = ping_session.borrow().as_deref() {
+                pings.insert(cdp.send("Runtime.evaluate", json!({ "expression": std::env::var("PROBE_PING").unwrap(), "returnByValue": true }), Some(sess)), Instant::now());
+                next_ping = Instant::now() + Duration::from_secs(2);
+            }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Incoming::Frame(f)) => {
                     cdp.send("Page.screencastFrameAck", json!({ "sessionId": f.ack }), Some(&f.session));
                     *frames += 1;
                     if let Some(l) = f.layers.first() { layer.store(l.key, std::sync::atomic::Ordering::Relaxed); }
                     *last = Some(f);
+                }
+                Ok(Incoming::Msg(v)) if v["id"].as_u64().is_some_and(|i| pings.contains_key(&i)) => {
+                    let sent = pings.remove(&v["id"].as_u64().unwrap()).unwrap();
+                    println!("ping sent {:.1}s rtt {} ms {}", (sent - started).as_secs_f64(), sent.elapsed().as_millis(), v["result"]["result"]["value"].to_string().chars().take(300).collect::<String>());
                 }
                 Ok(Incoming::Msg(v)) if id != 0 && v["id"].as_u64() == Some(id) => return v,
                 // PROBE_NET=<substring>: network events of matching URLs.
@@ -89,6 +107,7 @@ fn probe() {
     let target = wait(id, &mut last, &mut frames, soon())["result"]["targetId"].as_str().unwrap().to_string();
     let id = cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None);
     let session = wait(id, &mut last, &mut frames, soon())["result"]["sessionId"].as_str().unwrap().to_string();
+    *ping_session_w.borrow_mut() = Some(session.clone());
     let s = Some(session.as_str());
     cdp.send("Page.enable", json!({}), s);
     if net.is_some() {

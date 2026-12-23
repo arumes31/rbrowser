@@ -100,3 +100,9 @@ Every change is marked with an `rbrowser:` comment.
   `op_execute_classic_script`): a script-inserted external script compiles under its response
   URL like a parser script, so `Error.stack` and exceptions name it (Turnstile's api.js
   reported `<anonymous>`); inline code keeps the document base.
+- **Frame scripts while the page runs** (`obscura-browser` `page.rs`, `obscura-js` `runtime.rs`):
+  a child frame's external script is fetched by a task the page owns, so a CDP command that
+  preempts the turn (a screencast ack, many per second) no longer drops and restarts it. While
+  it loads, frames queued behind it do not stop the page's timers and fetch callbacks, and the
+  pump parks on the fetch instead of spinning. On YouTube the page froze for 15 s to over a
+  minute behind Google's sign-in iframe; the later stream refusal has another cause.

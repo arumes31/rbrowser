@@ -479,6 +479,7 @@ async function __runDynScriptTask(task) {
       await import(task.url);
     } else {
       let body = task.inlineCode;
+      const external = body === undefined;
       if (body === undefined) {
         if (!task.fetchResult) __startDynClassicFetch(task);
         const fetched = await task.fetchResult;
