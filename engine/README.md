@@ -132,6 +132,10 @@ Every change is marked with an `rbrowser:` comment.
   Navigation API, TouchEvent and others), members that live on instances instead of prototypes
   (CanvasRenderingContext2D, WebSocket, DOMRect, Blob, `performance.now`), and every node's own
   enumerable `_nid` property, so `Object.keys(element)` is `["_nid"]` where Chromium gives `[]`.
+  The reverse diff shows more: `Element.prototype` carries the members of every element type
+  (`'value' in div` is true, and since members are enumerable `for (k in video)` lists `checked`
+  or `href`), `HTMLElement` is not in an element's prototype chain, window-only handlers
+  (`onhashchange`, `onpopstate`) sit on `document`, and `window` has own properties `0` to `49`.
 - **Layout diagnostics** (`ops.rs` `LayoutDebug`): `RB_LAYOUT_DEBUG=1` prints every 2 s how many
   layouts ran, how many were retained or caused only by the animation clock, and their time;
   `RB_LAYOUT_DEBUG=2` also names each layout's style mutations (attribute, inserted node with its
