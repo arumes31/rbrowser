@@ -10079,6 +10079,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   #responseHeaders = {};
   #aborted = false;
   #overrideMime = null;
+  #async = true;
 
   get readyState() { return this.#readyState; }
   get status() { return this.#status; }
@@ -10098,6 +10099,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   open(method, url, async_) {
     this.#method = method;
     this.#url = url;
+    // WebIDL: an omitted or undefined third argument keeps the default, asynchronous.
+    this.#async = async_ === undefined || !!async_;
     this.#headers = {};
     this.#responseHeaders = {};
     this.#aborted = false;
@@ -10138,6 +10141,9 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
     // Same rule as fetch: always resolve through the URL parser.
     let url = _resolveUrl(this.#url);
+
+    // rbrowser: synchronous requests block until the response is complete, as in browsers.
+    if (!this.#async && this.#sendSync(url, body)) return;
 
     _fetch(url, {
       method: this.#method,
@@ -10218,6 +10224,43 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
         xhr._fireEvent('loadend');
       }
     });
+  }
+
+  #sendSync(url, body) {
+    const headers = _filterRequestHeaders(this.#headers);
+    const bytes = _serializeBody(body, headers);
+    const pageOrigin = (() => { try { return new URL(_domParse("document_url") || "about:blank").origin; } catch (e) { return ""; } })();
+    let parsed;
+    try {
+      parsed = JSON.parse(__obscuraCore.ops.op_fetch_url_sync(url, String(this.#method).toUpperCase(), JSON.stringify(headers),
+        bytes, pageOrigin, this.#withCredentials ? 'include' : 'same-origin', this.#timeout >>> 0));
+    } catch (error) {
+      parsed = { failed: String(error && error.message || error) };
+    }
+    if (parsed.syncUnavailable) return false;
+    if (parsed.failed !== undefined || parsed.blocked || parsed.corsBlocked) {
+      this.#status = 0;
+      this.#readyState = 4;
+      this._fireEvent('readystatechange');
+      this._fireEvent('error');
+      this._fireEvent('loadend');
+      throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + url + "'.", 'NetworkError');
+    }
+    this.#status = parsed.status;
+    this.#statusText = '';
+    this.#responseURL = parsed.url || url;
+    for (const [k, v] of Object.entries(parsed.headers || {})) this.#responseHeaders[k] = v;
+    const buffer = (parsed.bodyBase64 ? _base64ToUint8Array(parsed.bodyBase64) : new TextEncoder().encode(parsed.body || '')).buffer;
+    const text = _decodeBodyWithCharset(buffer, new Headers(parsed.headers || {}));
+    this.#responseText = text;
+    this.#response = this.#responseType === 'arraybuffer' ? buffer
+      : this.#responseType === 'blob' ? new Blob([buffer])
+      : this.#responseType === 'json' ? (() => { try { return JSON.parse(text); } catch (e) { return null; } })()
+      : text;
+    this._setReadyState(4);
+    this._fireEvent('load');
+    this._fireEvent('loadend');
+    return true;
   }
 
   abort() {

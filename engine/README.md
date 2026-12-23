@@ -115,6 +115,12 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **Synchronous XMLHttpRequest** (`ops.rs` `op_fetch_url_sync`, `bootstrap.js` `#sendSync`):
+  `open(method, url, false)` blocks `send()` until the response is complete; the page thread waits
+  (`block_on`, bounded by `xhr.timeout` or two minutes) while the I/O runs on the network runtime,
+  and the CORS preflight moved there too. When Fetch interception covers the URL the CDP server would
+  have to answer on the blocked thread, so the request stays asynchronous, as before. rBrowser
+  intercepts every request (add-ons, blocker), so in the app this applies to all pages for now.
 - **iframes paint their documents** (`runtime.rs` `paint_child_frames`, `paint.rs`): before a page
   paints, each live child frame (fetched, srcdoc or blank, also inside shadow roots) is laid out and
   painted at its iframe's content box and drawn like a canvas bitmap, nested frames first. Before,

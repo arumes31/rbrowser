@@ -27134,6 +27134,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn synchronous_xhr_completes_inside_send() {
+        let mut rt = redirect_chain_runtime(2);
+        let value = rt.evaluate(r#"(() => {
+            const xhr = new XMLHttpRequest(), events = [];
+            xhr.onreadystatechange = () => events.push(xhr.readyState);
+            xhr.onload = () => events.push('load');
+            xhr.open('GET', '/hop/1', false);
+            xhr.send();
+            return [xhr.status, xhr.responseText, xhr.responseURL.endsWith('/hop/0'), xhr.getResponseHeader('content-type'), events.join(' ')].join();
+        })()"#).unwrap();
+        assert_eq!(value, serde_json::json!("200,arrived,true,text/plain,1 4 load"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn xhr_response_url_reports_the_final_redirect_url() {
         let mut rt = redirect_chain_runtime(2);
         let result = rt

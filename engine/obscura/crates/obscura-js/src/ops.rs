@@ -1372,6 +1372,53 @@ async fn op_fetch_body(
     state: Rc<RefCell<OpState>>,
     rid: u32,
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
+    read_fetch_body(state, rid).await
+}
+
+/// rbrowser: a synchronous XMLHttpRequest. The page thread blocks while the request's I/O runs on
+/// the network runtime, for at most `timeout_ms` (0: two minutes). Returns op_fetch_url's metadata
+/// with the body inline as `bodyBase64`. With interception on for the URL, the CDP client answers
+/// on this thread, so it returns `{"syncUnavailable":true}` and the caller sends asynchronously.
+#[op2]
+#[string]
+fn op_fetch_url_sync(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+    #[string] method: String,
+    #[string] headers_json: String,
+    #[buffer] body: JsBuffer,
+    #[string] origin: String,
+    #[string] credentials: String,
+    timeout_ms: u32,
+) -> Result<String, deno_error::JsErrorBox> {
+    use deno_core::futures::{executor::block_on, future::{select, Either}};
+    let intercepted = {
+        let state = state.borrow();
+        let gs = state.borrow::<SharedState>().borrow();
+        gs.intercept_tx.is_some() && should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url)
+    };
+    if intercepted { return Ok(serde_json::json!({ "syncUnavailable": true }).to_string()); }
+    let request = async {
+        let raw = fetch_url_inner(state.clone(), url, method, headers_json, body, origin, "cors".into(),
+            credentials, "XHR".into(), None).await?;
+        let mut metadata: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
+        if let Some(rid) = metadata.get("bodyRid").and_then(serde_json::Value::as_u64) {
+            let bytes = read_fetch_body(state.clone(), rid as u32).await?;
+            metadata["bodyBase64"] = serde_json::json!(BASE64.encode(&bytes));
+            metadata.as_object_mut().map(|fields| fields.remove("bodyRid"));
+        }
+        Ok(metadata.to_string())
+    };
+    let limit = std::time::Duration::from_millis(if timeout_ms == 0 { 120_000 } else { u64::from(timeout_ms) });
+    let timer = net_runtime().spawn(tokio::time::sleep(limit));
+    match block_on(select(Box::pin(request), timer)) {
+        Either::Left((result, timer)) => { timer.abort(); result }
+        Either::Right(_) => Err(deno_error::JsErrorBox::generic("Synchronous XMLHttpRequest timed out")),
+    }
+}
+
+async fn read_fetch_body(state: Rc<RefCell<OpState>>, rid: u32) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     let resource = state.borrow().resource_table.get::<FetchBodyResource>(rid)
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
     let body = resource.body.borrow_mut().take()
@@ -1772,6 +1819,7 @@ impl RealmStates {
 
     /// rbrowser: the live child frames `parent` owns at `generation`, with their owner nodes. The
     /// caller holds `parent` borrowed, so the owner is checked against its `dom` instead.
+    #[cfg(feature = "render")]
     pub(crate) fn owned_frames(&self, parent: *const RefCell<ObscuraState>, generation: u64, dom: &DomTree)
         -> Vec<(u32, NodeId, SharedState)>
     {
@@ -1791,6 +1839,7 @@ impl RealmStates {
     }
 
     /// rbrowser: every live frame with an owner, as (frame id, owner state, owner node, generation).
+    #[cfg(feature = "render")]
     pub(crate) fn frame_owner_states(&self) -> Vec<(u32, SharedState, NodeId, u64)> {
         self.entries.iter().filter_map(|(_, id, _)| {
             let timers = self.frame_timers.get(id)?;
@@ -5273,7 +5322,8 @@ async fn fetch_url_inner(
                 unsafe_header_names.join(","),
             );
         }
-        let preflight = preflight_request.send().await.map_err(|e| {
+        // rbrowser: on the network runtime like every other hop, so a synchronous XHR can block on it.
+        let preflight = on_net_runtime(preflight_request.send()).await?.map_err(|e| {
                 deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
             })?;
 
@@ -9692,6 +9742,7 @@ pub fn build_extension() -> Extension {
         op_dom(),
         op_dom_mutation_generation(),
         op_undetectable_object(),
+        op_fetch_url_sync(),
         op_dom_link(),
         op_dom_text_content(),
         op_dom_contains(),
