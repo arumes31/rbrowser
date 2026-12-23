@@ -2057,9 +2057,30 @@ impl Page {
         }
         let navigated = self.advance_frame_navigations();
         let delivered = self.deliver_frame_messages();
+        let resized = self.sync_frame_viewports();
         self.release_detached_frames();
-        queued_new || scripts_ran || delivered || navigated
+        queued_new || scripts_ran || delivered || navigated || resized
     }
+
+    /// rbrowser: gives each frame document its iframe's current content-box size, as a resize.
+    #[cfg(feature = "render")]
+    fn sync_frame_viewports(&mut self) -> bool {
+        if self.frames.is_empty() { return false; }
+        let Some(js) = self.js.as_mut() else { return false };
+        let mut resized = false;
+        for (id, width, height) in js.child_frame_viewports() {
+            let Some(frame) = self.frames.iter().find(|frame| frame.frame_id() == id) else { continue };
+            if frame.viewport() == Some((width, height)) { continue; }
+            match frame.set_viewport(js, width, height) {
+                Ok(()) => resized = true,
+                Err(error) => tracing::debug!("frame {id} resize failed: {error}"),
+            }
+        }
+        resized
+    }
+
+    #[cfg(not(feature = "render"))]
+    fn sync_frame_viewports(&mut self) -> bool { false }
 
     fn advance_frame_navigations(&mut self) -> bool {
         if self.frames.is_empty() { return false; }
@@ -9715,6 +9736,33 @@ mod tests {
         })()"#).unwrap(), serde_json::json!([
             [[null, "complete"], ["ok", "complete"]], "complete", true, "ok"
         ]));
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframe_documents_paint_and_resize_with_their_content_box() {
+        let mut page = import_map_test_page("frame-paint", "https://parent.test", "<html><body style='margin:0'></body></html>");
+        page.set_viewport((400.0, 300.0));
+        page.evaluate_script(r#"(() => {
+            const f = document.createElement('iframe'); f.id = 'f';
+            f.style.cssText = 'border:0;width:200px;height:100px';
+            f.srcdoc = "<body style='margin:0;background:rgb(0,0,255)'><div style='width:50vw;height:50vh;background:rgb(255,0,0)'></div>" +
+                "<script>addEventListener('resize', () => document.body.dataset.resized = innerWidth + 'x' + innerHeight)</script></body>";
+            document.body.appendChild(f);
+            return 1;
+        })()"#).unwrap();
+        pump_srcdoc_frames(&mut page).await;
+        let image = page.screenshot_raster_with_animation_sample((400.0, 300.0), page.live_animation_sample()).expect("capture");
+        let pixel = |x, y| { let p = image.get_pixel(x, y).0; [p[0], p[1], p[2]] };
+        // The frame's vw and vh resolve against its 200x100 viewport, not the page's.
+        assert_eq!([pixel(50, 25), pixel(150, 25), pixel(50, 75), pixel(300, 50)],
+            [[255, 0, 0], [0, 0, 255], [0, 0, 255], [255, 255, 255]]);
+        // Its script globals follow, as a resize.
+        page.evaluate_script("document.getElementById('f').style.width = '320px'; document.getElementById('f').getBoundingClientRect(); 1").unwrap();
+        pump_srcdoc_frames(&mut page).await;
+        assert_eq!(page.evaluate_script(r#"(() => { const w = document.getElementById('f').contentWindow;
+            return [w.innerWidth, w.innerHeight, w.document.body.dataset.resized].join(); })()"#).unwrap(),
+            serde_json::json!("320,100,320x100"));
     }
 
     #[tokio::test(flavor = "current_thread")]

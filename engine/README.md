@@ -115,6 +115,18 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **iframes paint their documents** (`runtime.rs` `paint_child_frames`, `paint.rs`): before a page
+  paints, each live child frame (fetched, srcdoc or blank, also inside shadow roots) is laid out and
+  painted at its iframe's content box and drawn like a canvas bitmap, nested frames first. Before,
+  iframes painted nothing at all. A frame document's mutations count in the page's activity
+  generation, so the screencast repaints when they change.
+- **iframe viewports follow their box** (`runtime.rs` `child_frame_viewports`, `frame.rs`,
+  `page.rs` `sync_frame_viewports`): the frame pump gives each frame its iframe's content-box size
+  from the current layout (without forcing one); a change updates `innerWidth`/`innerHeight`,
+  re-evaluates media queries and fires `resize`. Frames used to keep 300x150 (or their size at load).
+- **Replaced elements are inline** (`style.rs` `ua_style`): canvas, video, iframe, embed and object
+  default to `display: inline` like img; as blocks, adjacent ones each took a line. Inline svg stays
+  a block (its paint path assumes one).
 - **document.all** (`ops.rs` `op_undetectable_object`, `bootstrap.js` `HTMLAllCollection`): a V8
   undetectable object (`typeof` is `"undefined"`, falsy) whose prototype Proxy serves indexes, names,
   `length`, `item` and `namedItem`. The v8 crate binds neither `MarkAsUndetectable` nor

@@ -39,6 +39,8 @@ pub struct FrameRealm {
     parent_frame_id: u32,
     url: String,
     origin: String,
+    /// rbrowser: the viewport last given to the document's script globals.
+    viewport: std::cell::Cell<Option<(f64, f64)>>,
 }
 
 impl Drop for FrameRealm {
@@ -72,6 +74,7 @@ impl FrameRealm {
                 parent_frame_id,
                 url: url.to_string(),
                 origin,
+                viewport: std::cell::Cell::new(None),
             });
         }
         if realms.borrow().live_count() >= crate::ops::max_live_frames() {
@@ -127,6 +130,7 @@ impl FrameRealm {
             parent_frame_id,
             url: url.to_string(),
             origin,
+            viewport: std::cell::Cell::new(None),
         };
         // Both ids before init, not after: init is what installs `parent` and
         // `top`, and a document that runs even one script believing it is
@@ -255,6 +259,8 @@ impl FrameRealm {
                 .ok_or_else(|| "could not resize frame: missing realm".to_string())?;
             state.borrow_mut().set_viewport(width, height);
         }
+        // rbrowser: a later size is a resize: media queries re-evaluate and `resize` fires.
+        let resized = self.viewport.replace(Some((width, height))).is_some();
         self.execute_script(
             parent,
             &format!(
@@ -262,9 +268,19 @@ impl FrameRealm {
                  if(globalThis.visualViewport){{\
                    globalThis.visualViewport.width={width};\
                    globalThis.visualViewport.height={height};\
+                 }}\
+                 if({resized}){{\
+                   if(typeof globalThis.__obscura_recompute_media_queries==='function')globalThis.__obscura_recompute_media_queries();\
+                   if(typeof globalThis.__obscura_recompute_resizes==='function')globalThis.__obscura_recompute_resizes();\
+                   globalThis.dispatchEvent(new Event('resize'));\
                  }}"
             ),
         )
+    }
+
+    /// rbrowser: the viewport last given to the document's script globals.
+    pub fn viewport(&self) -> Option<(f64, f64)> {
+        self.viewport.get()
     }
 
     pub fn parent_frame_id(&self) -> u32 {

@@ -32,15 +32,65 @@ use crate::ops::{
 };
 
 #[cfg(feature = "render")]
-struct RuntimeCanvasSurfaceSource<'a>(&'a HashMap<NodeId, crate::ops::CanvasBackingSurface>);
+struct RuntimeCanvasSurfaceSource<'a> {
+    canvases: &'a HashMap<NodeId, crate::ops::CanvasBackingSurface>,
+    frames: &'a HashMap<NodeId, FramePixels>,
+}
+
+/// rbrowser: a child frame's painted document, premultiplied RGBA at its iframe's content size.
+#[cfg(feature = "render")]
+struct FramePixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// rbrowser: paints the documents of the frames `state` owns, at their iframes' content boxes in
+/// `state`'s current layout, and sets each frame's render viewport to that size. Nested frames
+/// paint first; the depth bound stops a malformed owner chain.
+#[cfg(feature = "render")]
+fn paint_child_frames(
+    realms: &Rc<RefCell<crate::ops::RealmStates>>,
+    parent: *const RefCell<ObscuraState>,
+    state: &ObscuraState,
+    depth: u32,
+) -> HashMap<NodeId, FramePixels> {
+    let mut painted = HashMap::new();
+    let (Some(dom), Some(prepared)) = (state.dom.as_ref(), state.prepared_render.as_ref()) else { return painted };
+    if depth >= 8 { return painted; }
+    let children = realms.borrow().owned_frames(parent, state.document_generation, dom);
+    for (_, node, child) in children {
+        let Some((width, height)) = prepared.content_box_size(node) else { continue };
+        let (width, height) = (width.round(), height.round());
+        if !(1.0..=16384.0).contains(&width) || !(1.0..=16384.0).contains(&height) { continue; }
+        let Ok(mut frame) = child.try_borrow_mut() else { continue };
+        frame.set_viewport(f64::from(width), f64::from(height));
+        let pixmap = with_sync_render_loading_disabled(&mut frame, |frame| {
+            ensure_resolved_scroll(frame)?;
+            let frames = paint_child_frames(realms, Rc::as_ptr(&child), frame, depth + 1);
+            let ObscuraState { dom, prepared_render, render_resources, resolved_scroll, canvas_surfaces, .. } = frame;
+            let (_, scroll) = resolved_scroll.as_ref()?;
+            obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
+                dom.as_ref()?, prepared_render.as_mut()?, render_resources, scroll, [0, 0, 0, 0],
+                &RuntimeCanvasSurfaceSource { canvases: canvas_surfaces, frames: &frames })
+        });
+        if let Some(pixmap) = pixmap {
+            painted.insert(node, FramePixels { width: pixmap.width(), height: pixmap.height(), rgba: pixmap.take() });
+        }
+    }
+    painted
+}
 
 #[cfg(feature = "render")]
 impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     fn video_layer(&self, node: NodeId) -> Option<u64> {
-        self.0.get(&node).map(|s| s.layer).filter(|k| *k != 0)
+        self.canvases.get(&node).map(|s| s.layer).filter(|k| *k != 0)
     }
     fn surface(&self, node: NodeId) -> Option<obscura_render::CanvasSurface<'_>> {
-        let surface = self.0.get(&node)?;
+        if let Some(frame) = self.frames.get(&node) {
+            return obscura_render::CanvasSurface::from_premultiplied_rgba8(frame.width, frame.height, &frame.rgba);
+        }
+        let surface = self.canvases.get(&node)?;
         #[cfg(all(feature = "native-webgl", target_os = "linux"))]
         if let crate::ops::CanvasPixels::Native { composited, presentation, .. } = &surface.pixels {
             composited.set(true);
@@ -2158,6 +2208,7 @@ impl ObscuraJsRuntime {
         }
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state)?;
+            let frames = paint_child_frames(&self.realm_states(), Rc::as_ptr(&self.state), state, 0);
             let ObscuraState {
                 dom,
                 prepared_render,
@@ -2167,7 +2218,7 @@ impl ObscuraJsRuntime {
                 ..
             } = state;
             let (_, scroll) = resolved_scroll.as_ref()?;
-            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            let canvas_surfaces = RuntimeCanvasSurfaceSource { canvases: canvas_surfaces, frames: &frames };
             obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
                 dom.as_ref()?,
                 prepared_render.as_mut()?,
@@ -2245,6 +2296,7 @@ impl ObscuraJsRuntime {
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
+            let frames = paint_child_frames(&self.realm_states(), Rc::as_ptr(&self.state), state, 0);
             let ObscuraState {
                 dom,
                 prepared_render,
@@ -2256,7 +2308,7 @@ impl ObscuraJsRuntime {
             let (_, scroll) = resolved_scroll
                 .as_ref()
                 .ok_or(obscura_render::CaptureError::PaintFailed)?;
-            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            let canvas_surfaces = RuntimeCanvasSurfaceSource { canvases: canvas_surfaces, frames: &frames };
             obscura_render::paint_prepared_region_with_scroll_and_surface_color_and_canvas_surfaces(
                 dom.as_ref()
                     .ok_or(obscura_render::CaptureError::PaintFailed)?,
@@ -2285,6 +2337,7 @@ impl ObscuraJsRuntime {
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
+            let frames = paint_child_frames(&self.realm_states(), Rc::as_ptr(&self.state), state, 0);
             let ObscuraState {
                 dom,
                 prepared_render,
@@ -2296,7 +2349,7 @@ impl ObscuraJsRuntime {
             let (_, scroll) = resolved_scroll
                 .as_ref()
                 .ok_or(obscura_render::CaptureError::PaintFailed)?;
-            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            let canvas_surfaces = RuntimeCanvasSurfaceSource { canvases: canvas_surfaces, frames: &frames };
             obscura_render::screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces(
                 dom.as_ref()
                     .ok_or(obscura_render::CaptureError::PaintFailed)?,
@@ -2328,6 +2381,7 @@ impl ObscuraJsRuntime {
         let mut state = self.state.borrow_mut();
         with_sync_render_loading_disabled(&mut state, |state| {
             ensure_resolved_scroll(state).ok_or(obscura_render::CaptureError::PaintFailed)?;
+            let frames = paint_child_frames(&self.realm_states(), Rc::as_ptr(&self.state), state, 0);
             let ObscuraState {
                 dom,
                 prepared_render,
@@ -2348,7 +2402,7 @@ impl ObscuraJsRuntime {
                     element_scroll_offsets,
                     (region.width, region.height),
                 );
-            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            let canvas_surfaces = RuntimeCanvasSurfaceSource { canvases: canvas_surfaces, frames: &frames };
             obscura_render::screenshot_prepared_region_with_scroll_and_backgrounds_and_canvas_surfaces(
                 dom,
                 prepared_render
@@ -4127,7 +4181,8 @@ impl ObscuraJsRuntime {
     /// detached-tree construction and no-op writes, which cannot affect a
     /// screenshot or DOM dump.
     pub fn activity_generation(&self) -> u64 {
-        self.state.borrow().activity_generation
+        // rbrowser: frame documents are painted into the page, so their mutations count too.
+        self.state.borrow().activity_generation.wrapping_add(self.realm_states().borrow().frames_activity())
     }
 
     /// rbrowser: surface-only damage since the last call: (count of surface bumps, union rect).
@@ -4755,6 +4810,21 @@ impl ObscuraJsRuntime {
         #[cfg(feature = "render")]
         state.base_url_cache.borrow_mut().take();
         state.dom.as_ref().map(f)
+    }
+
+    /// rbrowser: each live frame's iframe content-box size in its parent's current layout, as
+    /// (frame id, width, height). Layout is not forced; a frame without one, or with an empty box,
+    /// is left out.
+    #[cfg(feature = "render")]
+    pub fn child_frame_viewports(&self) -> Vec<(u32, f64, f64)> {
+        let owners = self.realm_states().borrow().frame_owner_states();
+        owners.into_iter().filter_map(|(id, owner, node, generation)| {
+            let owner = owner.try_borrow().ok()?;
+            if owner.document_generation != generation { return None; }
+            let (width, height) = owner.prepared_render.as_ref()?.content_box_size(node)?;
+            let (width, height) = (f64::from(width.round()), f64::from(height.round()));
+            (width >= 1.0 && height >= 1.0).then_some((id, width, height))
+        }).collect()
     }
 
     /// The live child browsing context owned by a node in the specified realm.
@@ -20656,6 +20726,7 @@ mod tests {
         let pixmap = {
             let mut state = rt.state.borrow_mut();
             ensure_resolved_scroll(&mut state).expect("resolved canvas scroll");
+            let frames = HashMap::new();
             let ObscuraState {
                 dom,
                 prepared_render,
@@ -20665,7 +20736,7 @@ mod tests {
                 ..
             } = &mut *state;
             let (_, scroll) = resolved_scroll.as_ref().expect("scroll snapshot");
-            let canvas_surfaces = RuntimeCanvasSurfaceSource(canvas_surfaces);
+            let canvas_surfaces = RuntimeCanvasSurfaceSource { canvases: canvas_surfaces, frames: &frames };
             obscura_render::paint_prepared_with_scroll_and_surface_color_and_canvas_surfaces(
                 dom.as_ref().expect("canvas DOM"),
                 prepared_render.as_mut().expect("prepared canvas layout"),

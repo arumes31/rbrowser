@@ -40,6 +40,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         | "mark" | "abbr" | "cite" | "var" | "dfn" | "kbd" | "samp" | "q" | "time" | "s" | "u"
         | "del" | "ins" | "tt" | "big" | "bdi" | "bdo" | "br" | "wbr" | "data" | "output"
         | "label" | "ruby" | "rt" | "rp" | "picture" => Display::Inline,
+        // rbrowser: replaced elements are inline-level in HTML's UA sheet, like img below; as
+        // blocks, adjacent iframes, canvases and videos each took a line of their own.
+        // shortcut: inline <svg> stays a block; its paint path assumes one.
+        "canvas" | "video" | "iframe" | "embed" | "object" => Display::Inline,
         "tr" => Display::Flex,
         _ => Display::Block,
     };

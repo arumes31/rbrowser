@@ -1965,6 +1965,20 @@ impl PreparedRender {
         ))
     }
 
+    /// rbrowser: the untransformed content-box size, which is the viewport an iframe gives its
+    /// document.
+    pub fn content_box_size(&self, id: obscura_dom::tree::NodeId) -> Option<(f32, f32)> {
+        let rect = self.layout.rects.get(&id)?;
+        let style = self.layout.styles.get(&id)?;
+        if style.ignores_used_box_sizes() {
+            return Some((0.0, 0.0));
+        }
+        Some((
+            (rect.width - style.border.left - style.border.right - style.padding.left - style.padding.right).max(0.0),
+            (rect.height - style.border.top - style.border.bottom - style.padding.top - style.padding.bottom).max(0.0),
+        ))
+    }
+
     /// Untransformed border-box size used by CSSOM View's `offsetWidth` and
     /// `offsetHeight`. Unlike `getBoundingClientRect()`, transforms do not
     /// participate in these integer layout metrics.
@@ -5627,7 +5641,9 @@ fn paint_laid_dom_scrolled(
 
         // rbrowser: a playing <video> paints its current picture like a canvas bitmap.
         let video_surface = name.local.as_ref() == "video" && canvas_surfaces.surface(nid).is_some();
-        if box_on_surface && (name.local.as_ref() == "canvas" || video_surface) {
+        // rbrowser: an iframe paints its document, which the embedder rendered at the content box.
+        let frame_surface = name.local.as_ref() == "iframe";
+        if box_on_surface && (name.local.as_ref() == "canvas" || video_surface || frame_surface) {
             if let Some(surface) = canvas_surfaces.surface(nid) {
                 // A canvas bitmap is replaced content: CSS sizing and
                 // object-fit operate on the content box, never the padding or
@@ -5653,7 +5669,8 @@ fn paint_laid_dom_scrolled(
                     &content_rect,
                     &content_visible,
                     // shortcut: no UA stylesheet, so video's default 'contain' replaces fill; an authored fill letterboxes too.
-                    if video_surface && style.object_fit == crate::ObjectFit::Fill { crate::ObjectFit::Contain } else { style.object_fit },
+                    if frame_surface { crate::ObjectFit::Fill }
+                    else if video_surface && style.object_fit == crate::ObjectFit::Fill { crate::ObjectFit::Contain } else { style.object_fit },
                     style.object_position,
                     &mut pixmap,
                     radius.inset(content_insets),

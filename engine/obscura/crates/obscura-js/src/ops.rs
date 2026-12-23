@@ -1770,6 +1770,36 @@ impl RealmStates {
             .map(|(_, _, state)| state.clone())
     }
 
+    /// rbrowser: the live child frames `parent` owns at `generation`, with their owner nodes. The
+    /// caller holds `parent` borrowed, so the owner is checked against its `dom` instead.
+    pub(crate) fn owned_frames(&self, parent: *const RefCell<ObscuraState>, generation: u64, dom: &DomTree)
+        -> Vec<(u32, NodeId, SharedState)>
+    {
+        self.entries.iter().filter_map(|(_, id, state)| {
+            let timers = self.frame_timers.get(id)?;
+            let (owner, node, owner_generation) = timers.owner.as_ref()?;
+            (!timers.cancel.is_canceled() && owner.as_ptr() == parent && *owner_generation == generation
+                && dom.is_connected(*node)).then(|| (*id, *node, state.clone()))
+        }).collect()
+    }
+
+    /// rbrowser: the frame documents' activity generations, summed; it changes when any does.
+    pub(crate) fn frames_activity(&self) -> u64 {
+        self.entries.iter().filter(|(_, id, _)| *id != 0)
+            .filter_map(|(_, _, state)| state.try_borrow().ok().map(|state| state.activity_generation))
+            .fold(0u64, u64::wrapping_add)
+    }
+
+    /// rbrowser: every live frame with an owner, as (frame id, owner state, owner node, generation).
+    pub(crate) fn frame_owner_states(&self) -> Vec<(u32, SharedState, NodeId, u64)> {
+        self.entries.iter().filter_map(|(_, id, _)| {
+            let timers = self.frame_timers.get(id)?;
+            if timers.cancel.is_canceled() { return None; }
+            let (owner, node, generation) = timers.owner.as_ref()?;
+            Some((*id, owner.upgrade()?, *node, *generation))
+        }).collect()
+    }
+
     pub(crate) fn child_frame_for_node(&self, parent: &SharedState, node: NodeId) -> Option<u32> {
         let generation = parent.borrow().document_generation;
         self.entries.iter().find_map(|(_, id, _)| {
