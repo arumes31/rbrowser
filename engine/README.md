@@ -115,6 +115,11 @@ Every change is marked with an `rbrowser:` comment.
   works, so ASP.NET WebForms' `theForm = document.forms['form1']` finds `<form id="form1">`
   (jugandoonline.com.ar threw reading 'submit' of undefined).
 - **captureEvents/releaseEvents** (`bootstrap.js`): the legacy no-ops on `document` and `window`.
+- **Cheaper cascade** (`style.rs` `split_declarations`, `css.rs` `apply_internal`): declaration
+  blocks split over bytes into a lazy iterator, lowercase names skip an allocation, and an element
+  whose own custom properties equal its parent's (Tailwind's `*,::before,::after{--tw-*}`) shares
+  the parent's map instead of rebuilding it. Layout of a saved Tailwind page went from 1.68 s to
+  1.18 s (median, interleaved, `tests/zz_layout_bench.rs`); pages without such rules are unchanged.
 - **Only used font families load** (`paint.rs` `load_font_sources`): with the cascade at hand the
   renderer fetches faces only for families an element, its `::before` or its `::after` uses, plus
   every face script added to `document.fonts`. Before, unused faces were fetched after the used ones

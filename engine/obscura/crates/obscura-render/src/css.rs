@@ -4125,6 +4125,21 @@ impl Stylesheet {
                 collect_custom(&shadow_scope_declarations.important);
             }
 
+            // rbrowser: universal rules (`*,::before,::after{--tw-x:0;...}`) give every element the
+            // custom properties its parent already holds. Resolving would rebuild the parent's map, so
+            // share it instead; with no var(), keyword or registration involved the result is equal.
+            let unchanged = !registrations_change_parent
+                && own.iter().all(|(name, value)| {
+                    parent_props.get(name) == Some(value)
+                        && !value.contains("var(")
+                        && !self.registered_custom_properties.contains_key(name)
+                        && !["initial", "inherit", "unset", "revert", "revert-layer"]
+                            .iter()
+                            .any(|keyword| value.eq_ignore_ascii_case(keyword))
+                });
+            if unchanged {
+                None
+            } else {
             let mut resolved_props = parent_props.clone();
             for (name, registration) in &self.registered_custom_properties {
                 if registration.inherits && resolved_props.contains_key(name) {
@@ -4215,6 +4230,7 @@ impl Stylesheet {
                 Some(resolved_props)
             } else {
                 None
+            }
             }
         };
         let props = effective.as_ref().unwrap_or(parent_props);
@@ -8558,6 +8574,29 @@ mod tests {
             effective.is_none(),
             "an inherited var() use and `--` inside a value must not allocate a new property map"
         );
+    }
+
+    #[test]
+    fn universal_custom_properties_equal_to_the_parent_share_its_map() {
+        let tree = obscura_dom::parse_html(r#"<div id="same"></div><div id="other"></div>"#);
+        let sheet = Stylesheet::parse(&tree, &[r#"
+            * { --gap:4px; width:var(--gap) }
+            #other { --gap:9px }
+        "#.to_string()]);
+        let parent = HashMap::from([("--gap".to_string(), "4px".to_string())]);
+        let apply = |id: &str| {
+            let nid = tree.get_element_by_id(id).unwrap();
+            let mut matcher = tree.matcher();
+            let mut style = LayoutStyle::default();
+            let effective = sheet.apply(&tree, &mut matcher, nid, Some(id), &[], "div", &mut style, &parent, None);
+            (style.width, effective)
+        };
+        let (width, effective) = apply("same");
+        assert_eq!(width, crate::Dimension::Px(4.0));
+        assert!(effective.is_none(), "values equal to the parent's must not copy its map");
+        let (width, effective) = apply("other");
+        assert_eq!(width, crate::Dimension::Px(9.0));
+        assert_eq!(effective.unwrap().get("--gap").map(String::as_str), Some("9px"));
     }
 
     #[test]

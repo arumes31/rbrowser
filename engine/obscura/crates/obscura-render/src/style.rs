@@ -421,7 +421,13 @@ pub(crate) fn apply_declarations_with_locked_color_scheme(style: &mut LayoutStyl
         let Some((name, value)) = decl.split_once(':') else {
             continue;
         };
-        let name = name.trim().to_ascii_lowercase();
+        let name = name.trim();
+        // Names are almost always lowercase already; skip the per-declaration allocation then.
+        let name: std::borrow::Cow<str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            name.to_ascii_lowercase().into()
+        } else {
+            name.into()
+        };
         if name != "color-scheme" {
             apply_value(style, &name, value.trim());
         }
@@ -485,36 +491,49 @@ fn apply_color_scheme(style: &mut LayoutStyle, value: &str, inherited_scheme: bo
 /// (`content: "a; b"`) routinely contains a literal semicolon that is not a
 /// declaration separator; splitting on every `;` blindly corrupts the
 /// declaration into two malformed halves and silently drops it.
-pub(crate) fn split_declarations(css: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+// rbrowser: walks bytes and yields lazily. The cascade calls this for every matched rule of every
+// element; decoding chars and collecting a Vec was its largest single cost. Every delimiter is
+// ASCII and UTF-8 continuation bytes never are, so byte offsets are char boundaries.
+pub(crate) fn split_declarations(css: &str) -> impl Iterator<Item = &str> {
+    let bytes = css.as_bytes();
     let mut depth = 0i32;
-    let mut in_quote: Option<char> = None;
+    let mut in_quote: Option<u8> = None;
     let mut start = 0;
-    for (i, c) in css.char_indices() {
-        if let Some(q) = in_quote {
-            if c == q {
-                in_quote = None;
-            }
-            continue;
+    let mut i = 0;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-        match c {
-            '\'' | '"' => in_quote = Some(c),
+        while i < bytes.len() {
+            let c = bytes[i];
+            i += 1;
+            if let Some(q) = in_quote {
+                if c == q {
+                    in_quote = None;
+                }
+                continue;
+            }
+            match c {
+                b'\'' | b'"' => in_quote = Some(c),
             // Track `{...}` too: once @layer bodies are admitted, CSS-nested
             // rules (`&:hover{a:b}`, nested @media) appear inside declaration
             // lists. Keeping a nested block as one chunk makes it a single
             // unparseable declaration that is dropped, rather than leaking its
             // inner declarations into the parent rule at the first `;`.
-            '(' | '{' => depth += 1,
-            ')' | '}' => depth = (depth - 1).max(0),
-            ';' if depth == 0 => {
-                parts.push(&css[start..i]);
-                start = i + 1;
+                b'(' | b'{' => depth += 1,
+                b')' | b'}' => depth = (depth - 1).max(0),
+                b';' if depth == 0 => {
+                    let part = &css[start..i - 1];
+                    start = i;
+                    return Some(part);
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    parts.push(&css[start..]);
-    parts
+        done = true;
+        Some(&css[start..])
+    })
 }
 
 /// Declarations that cannot change CSSOM View box metrics. `transform` is
