@@ -57,6 +57,3 @@ Every change is marked with an `rbrowser:` comment.
 - **Primary session** (`dispatch.rs` `primary_session`): a navigation the page starts itself,
   its background events and intercepted requests go to a screencasting or explicitly attached
   session, not to whichever of it and the managed `{id}-session` the HashMap gave first.
-- **Restated custom properties** (`css.rs` `apply_internal`): an element whose `--x`
-  declarations only repeat the inherited plain values shares its parent's map instead of
-  cloning it.
