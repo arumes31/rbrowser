@@ -1709,10 +1709,6 @@ struct DeclarationStreamFlags {
     only_custom_properties: bool,
 }
 
-/// Cache the declaration features which otherwise require an extra stream
-/// walk or an allocated substituted copy for every matching element. This is
-/// computed once while the stylesheet is indexed; false positives would only
-/// cost work, while exact declaration-name checks keep the skip paths sound.
 fn custom_declarations(css: &str) -> impl Iterator<Item = (&str, &str)> {
     crate::style::split_declarations(css).filter_map(|declaration| {
         let (name, value) = declaration.split_once(':')?;
@@ -1727,6 +1723,10 @@ fn owned_custom_declarations(css: &str) -> Box<[(String, String)]> {
         .collect()
 }
 
+/// Cache the declaration features which otherwise require an extra stream
+/// walk or an allocated substituted copy for every matching element. This is
+/// computed once while the stylesheet is indexed; false positives would only
+/// cost work, while exact declaration-name checks keep the skip paths sound.
 fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
     let mut flags = DeclarationStreamFlags::default();
     let mut only_custom = true;
