@@ -5622,7 +5622,7 @@ fn layout_dom_once(
     std::time::Duration,
 ) {
     let t1 = std::time::Instant::now();
-    crate::css::clear_custom_property_sources();
+    crate::css::clear_custom_property_sources(true);
     let mut matcher = tree.matcher();
     let (mut styles, mut custom_properties, fresh_styles) = match retained {
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
@@ -5664,7 +5664,7 @@ fn layout_dom_once(
         false,
         fresh_styles.as_ref(),
     );
-    crate::css::clear_custom_property_sources();
+    crate::css::clear_custom_property_sources(false);
     resolve_css_counters(tree, &mut styles);
     let cascade_time = t1.elapsed();
     let (signature, query_stats) = evaluator.map_or_else(

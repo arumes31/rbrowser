@@ -199,7 +199,9 @@ pub fn retain_read_only_heap() {
 
 /// rbrowser: Windows wakes sleeping threads on a 15.6 ms tick by default, so the 16 ms frame timer
 /// took two ticks: requestAnimationFrame ran at 34 fps and a setTimeout(0) chain at 65 per second.
-/// Chrome raises the process timer resolution to 1 ms the same way while timers run.
+/// Chromium calls timeBeginPeriod too (1 ms on AC power, 4 ms on battery) while short timers are pending.
+/// shortcut: always 1 ms for the life of the process, also on battery and when idle; follow Chromium
+/// (timeEndPeriod when no short timer is pending, 4 ms on battery) if power use becomes a concern.
 fn raise_timer_resolution() {
     #[cfg(windows)]
     {

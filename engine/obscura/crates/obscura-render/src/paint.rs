@@ -3854,13 +3854,31 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         if let Some(full) = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
             tree, viewport, base_url, resources, dynamic_fonts, &mut cache, animation_sample, &mut timeline,
         ) {
+            // taffy calc values print heap addresses; compare everything else.
+            let debug = |value: &dyn std::fmt::Debug| {
+                let text = format!("{value:?}");
+                let mut out = String::with_capacity(text.len());
+                let mut rest = text.as_str();
+                while let Some(at) = rest.find("tagged_ptr: 0x") {
+                    out.push_str(&rest[..at]);
+                    rest = rest[at + 14..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+                }
+                out.push_str(rest);
+                out
+            };
             let styles_differ = full.layout.styles.iter()
-                .filter(|(node, style)| format!("{:?}", candidate.layout.styles.get(node)) != format!("{:?}", Some(style)))
+                .filter(|(node, style)| debug(&candidate.layout.styles.get(node)) != debug(&Some(style)))
                 .map(|(node, _)| *node).collect::<Vec<_>>();
             let rects_differ = full.layout.rects.iter()
                 .filter(|(node, rect)| format!("{:?}", candidate.layout.rects.get(node)) != format!("{:?}", Some(rect))).count();
             let first = styles_differ.first().and_then(|node| tree.with_node(*node, |node| format!("{} {:?}",
                 node.as_element().map(|element| element.local.to_string()).unwrap_or_default(), node.get_attribute("class"))));
+            if let Some(node) = styles_differ.first() {
+                let (a, b) = (debug(&candidate.layout.styles.get(node)), debug(&full.layout.styles.get(node)));
+                let at = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+                let window = |text: &str| text.get(at.saturating_sub(80)..(at + 80).min(text.len())).unwrap_or("").to_string();
+                eprintln!("[stylesheet-oracle] retained: ...{}... full: ...{}...", window(&a), window(&b));
+            }
             eprintln!("[stylesheet-oracle] styles_differ={} rects_differ={rects_differ} first={first:?}", styles_differ.len());
         }
     }

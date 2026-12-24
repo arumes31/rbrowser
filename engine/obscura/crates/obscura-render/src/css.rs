@@ -2660,6 +2660,8 @@ thread_local! {
     // The Rc keeps each map alive, so an address cannot be reused while it is listed.
     static CUSTOM_PROPERTY_SOURCES: std::cell::RefCell<HashMap<usize, (std::rc::Rc<HashMap<String, String>>, CustomPropertySource)>> = std::cell::RefCell::new(HashMap::new());
     static PENDING_CUSTOM_PROPERTY_SOURCE: std::cell::RefCell<Option<CustomPropertySource>> = const { std::cell::RefCell::new(None) };
+    // Only the main cascade records; other style passes would pin their maps until the next one.
+    static CUSTOM_PROPERTY_SOURCES_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn custom_property_source_matches(parent: &HashMap<String, String>, own: &[(String, String)]) -> bool {
@@ -2679,14 +2681,16 @@ fn remember_custom_property_source(own: &[(String, String)]) {
 
 /// Records the declarations behind a map the last apply built, once the cascade holds it in an Rc.
 pub(crate) fn record_custom_property_source(map: &std::rc::Rc<HashMap<String, String>>) {
-    if let Some(source) = PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take()) {
+    let pending = PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
+    if let Some(source) = pending.filter(|_| CUSTOM_PROPERTY_SOURCES_ACTIVE.with(std::cell::Cell::get)) {
         CUSTOM_PROPERTY_SOURCES.with(|sources| {
             sources.borrow_mut().insert(std::rc::Rc::as_ptr(map) as usize, (map.clone(), source));
         });
     }
 }
 
-pub(crate) fn clear_custom_property_sources() {
+pub(crate) fn clear_custom_property_sources(active: bool) {
+    CUSTOM_PROPERTY_SOURCES_ACTIVE.with(|flag| flag.set(active));
     CUSTOM_PROPERTY_SOURCES.with(|sources| sources.borrow_mut().clear());
     PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
 }
