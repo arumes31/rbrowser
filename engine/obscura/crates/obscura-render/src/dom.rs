@@ -21159,6 +21159,39 @@ mod tests {
     }
 
     #[test]
+    fn structural_pseudos_inside_not_keep_the_outer_compound_key() {
+        let tree = parse_html(
+            r#"<style>.item:not(:last-child){width:5px}</style><main id=parent><div class=item id=a></div><section id=big><p><i id=deep></i></p></section></main><div id=spare class=item></div>"#,
+        );
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let moved = tree.get_element_by_id("spare").unwrap();
+        tree.remove_child(moved);
+        tree.append_child(parent, moved);
+        let mutation = TreeStyleMutation::Insert { node: moved, old_parent: None, new_parent: parent };
+        let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+            panic!("full plan");
+        };
+        assert!(!dirty.contains(&tree.get_element_by_id("deep").unwrap()));
+
+        use RetainedDifferentialExpectation::Incremental;
+        let tree = parse_html(
+            r#"<style>.item:not(:last-child){width:5px}.clean{height:7px}</style><main id=parent><div class=item></div><div class=item><i></i></div><aside class=clean></aside></main><div id=spare class=item></div>"#,
+        );
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let moved = tree.get_element_by_id("spare").unwrap();
+        tree.remove_child(moved);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let aside = tree.with_node(parent, |node| node.last_child).flatten().unwrap();
+        tree.insert_before(aside, moved);
+        finish_retained_tree_case(
+            "structural pseudo inside not", &tree, &mut cache, initial,
+            TreeStyleMutation::Insert { node: moved, old_parent: None, new_parent: parent }, Incremental,
+        );
+    }
+
+    #[test]
     fn retained_has_insertions_need_the_relative_subject() {
         use RetainedDifferentialExpectation::Incremental;
         let run = |name: &str, page: &str, moved: &str| {

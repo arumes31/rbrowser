@@ -321,6 +321,13 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Structural pseudos inside `:not()` or `:is()` keep the outer compound's key** (`css.rs`
+  `StructuralInvalidation::subject_key`): `.item:not(:last-child)` recorded no subject key, so every
+  insertion or removal restyled the whole subtree of the old and new boundary siblings, whatever they
+  were. YouTube appends scripts to `body`, whose last element child holds about 1100 elements. The key
+  now falls back to the enclosing compound's key, as `:has()` anchors do: a compound is a conjunction,
+  so an element without that key cannot change its match. YouTube restyled 6.0k instead of 8.7k
+  elements in 60 s; the retained-vs-full oracle stayed equal on YouTube (70) and Twitch (95).
 - **Attribute changes skip rules whose attribute conditions keep their result** (`css.rs`
   `InvalidationMap::attribute_change_keeps_rule_match`, `selector_attribute_conditions`): a rule with
   `[class$=x]` or `[class*=x]` restyled the whole subtree of every element whose class changed. Each

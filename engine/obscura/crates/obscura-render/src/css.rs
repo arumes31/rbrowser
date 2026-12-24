@@ -1758,7 +1758,8 @@ fn note_compound_dependencies(
                         map.push_structural_invalidation(StructuralInvalidation {
                             rule_order,
                             state: name.clone(),
-                            subject_key: relational_anchor_key(compound),
+                            // rbrowser: inside :is()/:not() the outer compound still names this element.
+                            subject_key: relational_anchor_key(compound).or_else(|| map.inherited_anchor_key.clone()),
                             reaches,
                             inside_relational,
                         });
@@ -1892,7 +1893,8 @@ fn note_compound_dependencies(
                         map.push_structural_invalidation(StructuralInvalidation {
                             rule_order,
                             state: name,
-                            subject_key: relational_anchor_key(compound),
+                            // rbrowser: inside :is()/:not() the outer compound still names this element.
+                            subject_key: relational_anchor_key(compound).or_else(|| map.inherited_anchor_key.clone()),
                             reaches,
                             inside_relational,
                         });
