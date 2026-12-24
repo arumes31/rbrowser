@@ -176,12 +176,19 @@ impl BufferLine {
 
     /// Split off new line at index
     pub fn split_off(&mut self, index: usize) -> Self {
+        // rbrowser: a split between two words of a left-to-right line keeps both halves shaped.
+        // Words are shaped one at a time, so reshaping the halves would give the same glyphs.
+        let shaped = self.shape_opt.get().and_then(|shape| shape.split_at_word(&self.text, index));
         let text = self.text.split_off(index);
         let attrs_list = self.attrs_list.split_off(index);
         self.reset();
 
         let mut new = Self::new(text, self.ending, attrs_list, self.shaping);
         new.align = self.align;
+        if let Some((head, tail)) = shaped {
+            self.shape_opt.set_used(head);
+            new.shape_opt.set_used(tail);
+        }
         new
     }
 

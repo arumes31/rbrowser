@@ -272,6 +272,17 @@ Every change is marked with an `rbrowser:` comment.
   run alone. The first runtime calls `timeBeginPeriod(1)` for the life of the process (Chromium does so on AC
   power while short timers are pending, 4 ms on battery): 54-58 fps
   and about 200 timer turns per second.
+- **Text with inline edges or text-indent is shaped once per layout** (`inline.rs`
+  `shape_with_text_indent`, `vendor/cosmic-text` `BufferLine::split_off`,
+  `ShapeLine::split_at_word`): text whose lines carry inline padding, borders, margins or a
+  text-indent is measured by cloning an unshaped source buffer and splitting it into visual lines,
+  so every measurement (taffy asks several widths per item, in every pass) reshaped every line, and
+  every split reshaped the rest of the paragraph. The source is now shaped once, and a split
+  between two words of a left-to-right line keeps the shaping of both halves (words are shaped one
+  at a time, so this is what reshaping gives; a test compares both at every word boundary).
+  Right-to-left levels, tabs and splits inside a word still reshape. theverge.com spent 149 of
+  ~170 ms of shaping per layout there; a one-text-node change on its snapshot takes 316 instead of
+  420 ms (median of 24) with identical rects.
 - **One container-query pass fewer** (`dom.rs` container loop, `css.rs`
   `ContainerDecisionSignature::holds_for`): when a query-enabled pass resized a query container,
   the loop ran another whole-document pass (cascade, boxes, text, taffy) only to confirm it. The

@@ -1565,6 +1565,56 @@ impl ShapeLine {
         font_system.shape_buffer.spans = cached_spans;
     }
 
+    /// rbrowser: the shaping of `line[..index]` and `line[index..]` when `index` is the start
+    /// of a word of a left-to-right line, taken from this shaping instead of shaping again.
+    /// None for right-to-left levels, tabs (their advance depends on the x position), glyphless
+    /// words or an index inside a word; callers then reshape.
+    pub fn split_at_word(&self, line: &str, index: usize) -> Option<(Self, Self)> {
+        if self.rtl || index == 0 || index >= line.len() || line.contains('\t')
+            || self.spans.iter().any(|span| span.level != unicode_bidi::Level::ltr())
+        {
+            return None;
+        }
+        let mut position = None;
+        let mut previous_end = 0;
+        'find: for (span_index, span) in self.spans.iter().enumerate() {
+            for (word_index, word) in span.words.iter().enumerate() {
+                let start = word.glyphs.iter().map(|glyph| glyph.start).min()?;
+                let end = word.glyphs.iter().map(|glyph| glyph.end).max()?;
+                if start >= index {
+                    if start != index || previous_end > index {
+                        return None;
+                    }
+                    position = Some((span_index, word_index));
+                    break 'find;
+                }
+                previous_end = previous_end.max(end);
+            }
+        }
+        let (span_index, word_index) = position?;
+        let mut head = Self { rtl: false, spans: Vec::new(), metrics_opt: self.metrics_opt };
+        let mut tail = Self { rtl: false, spans: Vec::new(), metrics_opt: self.metrics_opt };
+        for (current, span) in self.spans.iter().enumerate() {
+            let (before, after) = match current.cmp(&span_index) {
+                core::cmp::Ordering::Less => (&span.words[..], &span.words[..0]),
+                core::cmp::Ordering::Equal => span.words.split_at(word_index),
+                core::cmp::Ordering::Greater => (&span.words[..0], &span.words[..]),
+            };
+            if !before.is_empty() {
+                head.spans.push(ShapeSpan { level: span.level, words: before.to_vec() });
+            }
+            if !after.is_empty() {
+                let mut words = after.to_vec();
+                for glyph in words.iter_mut().flat_map(|word| word.glyphs.iter_mut()) {
+                    glyph.start -= index;
+                    glyph.end -= index;
+                }
+                tail.spans.push(ShapeSpan { level: span.level, words });
+            }
+        }
+        Some((head, tail))
+    }
+
     // A modified version of first part of unicode_bidi::bidi_info::visual_run
     fn adjust_levels(para: &unicode_bidi::Paragraph) -> Vec<unicode_bidi::Level> {
         use unicode_bidi::BidiClass::*;

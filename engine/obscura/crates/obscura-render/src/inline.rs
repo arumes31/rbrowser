@@ -3479,6 +3479,15 @@ fn shape_with_text_indent(
             _ => 1.0,
         };
 
+    // rbrowser: every measurement clones the source and lays its lines out again; an unshaped
+    // source made each clone reshape every line. Shaping does not depend on the width and a clone
+    // keeps it (so do the lines split off below), so shape the source once.
+    if let Some(source) = item.source_buffer.as_mut() {
+        let tab_width = source.tab_width();
+        for line in &mut source.lines {
+            line.shape(font_system, tab_width);
+        }
+    }
     let Some(source) = item.source_buffer.as_ref() else {
         item.buffer.set_wrap(font_system, wrap);
         item.buffer
@@ -4489,6 +4498,46 @@ fn paint_swash_glyph<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_lines_keep_exactly_the_shaping_a_reshape_would_give() {
+        use cosmic_text::{AttrsList, BufferLine, LineEnding};
+        let mut engine = TextEngine::new();
+        let fs = &mut engine.font_system;
+        let shape_of = |line: &BufferLine| format!("{:?}", line.shape_opt());
+        let texts = [
+            "The quick brown fox, jumps over the lazy dog’s back — again and again.",
+            "Hello 世界 again, café naïve fi fl office 12:30 (ok).",
+        ];
+        for text in texts {
+            let mut attrs = AttrsList::new(&Attrs::new());
+            // A bold run across a word boundary, as inline elements produce.
+            attrs.add_span(6..19, &Attrs::new().weight(Weight::BOLD));
+            let mut line = BufferLine::new(text, LineEnding::None, attrs, Shaping::Advanced);
+            line.shape(fs, 8);
+            let starts = text.char_indices().zip(text.chars().skip(1))
+                .filter(|((_, ch), next)| ch.is_whitespace() && !next.is_whitespace())
+                .map(|((index, ch), _)| index + ch.len_utf8());
+            for index in starts {
+                let mut head = line.clone();
+                let tail = head.split_off(index);
+                assert!(tail.shape_opt().is_some(), "{text:?} at {index} was not kept");
+                let mut fresh_head = BufferLine::new(head.text(), LineEnding::None, head.attrs_list().clone(), Shaping::Advanced);
+                let mut fresh_tail = BufferLine::new(tail.text(), LineEnding::None, tail.attrs_list().clone(), Shaping::Advanced);
+                fresh_head.shape(fs, 8);
+                fresh_tail.shape(fs, 8);
+                assert_eq!(shape_of(&head), shape_of(&fresh_head), "head of {text:?} at {index}");
+                assert_eq!(shape_of(&tail), shape_of(&fresh_tail), "tail of {text:?} at {index}");
+            }
+        }
+        // Right-to-left text and tabs are reshaped instead.
+        for text in ["שלום עולם", "a	b c"] {
+            let mut line = BufferLine::new(text, LineEnding::None, AttrsList::new(&Attrs::new()), Shaping::Advanced);
+            line.shape(fs, 8);
+            let index = text.rfind(' ').unwrap() + 1;
+            assert!(line.split_off(index).shape_opt().is_none(), "{text:?}");
+        }
+    }
     use base64::Engine as _;
 
     const RED: [u8; 4] = [255, 0, 0, 255];
