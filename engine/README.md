@@ -232,37 +232,11 @@ Every change is marked with an `rbrowser:` comment.
   format is requested only after the current one fails, as in Chrome. The warmup and the renderer
   used to fetch every listed format at once (woff2, woff and ttf of the same font). A failed font
   load now triggers a new layout so the next format is found.
-- **Script fetch bodies on the network runtime** (`wreq_client.rs`
-  `send_single_headers_with_context`): the stealth transport read a `fetch()`/XHR body from the
-  page thread, as the rustls path no longer does. hyper hands an HTTP/1.1 body over one chunk per
-  poll, so while layout or script kept that thread busy a streamed Twitch video segment came in
-  at ~16 KB/s and the player stalled at 2 s. The body is now read on the network runtime.
-- **CSS animations of transform and opacity skip the restyle** (`obscura-render` `css.rs`
-  `CssAnimationSampleState`, `paint.rs` `try_advance_visual_waapi_sample`): a new animation
-  sample used to rerun style, box tree, text shaping and taffy for the whole page whenever any CSS
-  animation ran, so one spinner cost a full layout per frame. An animation whose keyframes set
-  only `transform` and `opacity`, without `var()` and without `!important` on the element, now
-  replays from the values it was cascaded over, as Web Animations already did. Anything else keeps
-  the full path. Finished and paused animations only advance their local time. Set
-  `OBSCURA_ANIMATION_ORACLE=1` to compare every replay with a full layout (stderr).
-- **Document, image and module bodies on the network runtime** (`client.rs`
-  `read_body_on_net_runtime`, used by `fetch_request` in both clients): the navigation and
-  subresource path still read bodies on the calling task, so the same one-chunk-per-poll stall hit
-  HTTP/1.1 documents and images while the page thread was busy. A task on the network runtime now
-  reads and hands each chunk back over a channel; a cancelled navigation keeps what arrived.
-- **Cyclic percentage widths deferred deepest first** (`dom.rs` `defer_cyclic_flex_inline_sizes`):
-  the candidates came in HashMap order and each write was visible to later ones, so a
-  `width:100%` inline-flex around a `width:100%` SVG in an auto-width flex row got 20px or 0px
-  at random on every layout (Twitch icon buttons flickered). Children are now deferred before
-  their parents, the order the intrinsic pass sees them in.
-- **Percentage sizes inside inline-flex boxes under a flex row** (`dom.rs`
-  `resolve_inline_percentage_heights`, `resolve_deferred_flex_inline_sizes`): two gaps made
-  Twitch's toolbar icons 0 tall or 0 wide (12 of 15 visible icons). The height repair gave a box's
-  children the box's preliminary height instead of the height it had just set; and an
-  inline-flex whose percentage width was deferred to `auto` sat in a shrink-wrapping atomic outer
-  node, against which the restored percentage resolved to 0. The outer node now takes the
-  percentage and the box 100% of it, as for min/max constraints.
-- **`NaNpx` and `infpx` are invalid** (`style.rs` `split_declarations`, number parsing): Rust
+- **`NaNpx` and `infpx` are invalid** (`style.rs` `partition_declarations`, number parsing): Rust
   parses `NaN` and `inf` as floats, so `inset-inline-start: NaNpx` (Twitch writes it from failed
-  arithmetic) laid a box out at x NaN. Such a declaration is now dropped at parse time, so an
-  earlier valid one stays, and number parsing rejects non-finite values.
+  arithmetic) laid a box out at x NaN. Such a declaration is now dropped when its rule or inline
+  style is partitioned (once per rule, so the cascade does not pay for it; strings and `url()` are
+  skipped), so an earlier valid one stays, and number parsing rejects non-finite values. The calc
+  constant `infinity` resolves to 33554428px (Blink clamps the same way), so
+  `border-radius: calc(infinity * 1px)` (Tailwind `rounded-full`) now applies; before, the
+  infinite radius was rejected as not finite.

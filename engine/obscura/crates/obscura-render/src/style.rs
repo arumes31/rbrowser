@@ -365,7 +365,7 @@ pub(crate) fn partition_declarations(css: &str) -> (String, String) {
     let mut important = String::new();
     for raw in split_declarations(css) {
         let decl = raw.trim();
-        if decl.is_empty() {
+        if decl.is_empty() || has_non_finite_dimension(decl) {
             continue;
         }
         let Some((name, value)) = decl.split_once(':') else {
@@ -534,11 +534,10 @@ pub(crate) fn split_declarations(css: &str) -> impl Iterator<Item = &str> {
         done = true;
         Some(&css[start..])
     })
-    .filter(|declaration| !has_non_finite_dimension(declaration))
 }
 
 /// rbrowser: `NaNpx`, `inf%` and similar are idents in CSS, so the declaration is invalid and
-/// dropped at parse time; an earlier valid declaration of the property stays. Rust parses `NaN`
+/// dropped when a rule or inline style is partitioned (once per rule, not per cascade); an earlier valid declaration of the property stays. Rust parses `NaN`
 /// and `inf` as floats, and pages write `NaNpx` from failed arithmetic (Twitch). Bare
 /// `infinity` (valid in calc) and words such as `infinite` are left alone.
 fn has_non_finite_dimension(declaration: &str) -> bool {
@@ -551,7 +550,22 @@ fn has_non_finite_dimension(declaration: &str) -> bool {
     let value = &declaration.as_bytes()[colon + 1..];
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     let mut i = 0;
+    let mut quote = None;
     while i < value.len() {
+        if let Some(q) = quote {
+            quote = (value[i] != q).then_some(q);
+            i += 1;
+            continue;
+        }
+        if matches!(value[i], b'"' | b'\'') {
+            quote = Some(value[i]);
+            i += 1;
+            continue;
+        }
+        if value[i..].len() >= 4 && value[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            i += value[i..].iter().position(|&b| b == b')').unwrap_or(value.len() - i);
+            continue;
+        }
         let mut j = i;
         if matches!(value[j], b'+' | b'-') {
             j += 1;
@@ -585,7 +599,7 @@ fn non_finite_dimensions_are_detected_and_words_are_not() {
         assert!(has_non_finite_dimension(invalid), "{invalid}");
     }
     for valid in ["animation: spin 1s infinite", "font-family: Nanum", "width: calc(infinity * 1px)",
-                  "animation-name: nan", "content: \"x\"", "grid-area: inline", "display:inline-flex", "a:b"] {
+                  "animation-name: nan", "content: \"x\"", "content: \"NaNpx\"", "background: url(/nanpx.png)", "grid-area: inline", "display:inline-flex", "a:b"] {
         assert!(!has_non_finite_dimension(valid), "{valid}");
     }
 }
@@ -6979,7 +6993,26 @@ fn resolve_length(value: &str) -> Option<f32> {
     if v.contains('(') {
         return None; // an unhandled function (env(), ...): no safe fallback
     }
+    // rbrowser: the calc constant `infinity` (Tailwind's rounded-full is calc(infinity * 1px)),
+    // clamped to Blink's largest layout length so layout never sees an infinite size.
+    const CSS_INFINITY: f32 = 33_554_428.0;
+    if v.eq_ignore_ascii_case("infinity") {
+        return Some(CSS_INFINITY);
+    }
+    if v.eq_ignore_ascii_case("-infinity") {
+        return Some(-CSS_INFINITY);
+    }
     px_value(v).or_else(|| v.parse::<f32>().ok().filter(|v| v.is_finite()))
+}
+
+#[cfg(test)]
+#[test]
+fn calc_infinity_resolves_to_a_large_finite_length() {
+    assert_eq!(resolve_length("calc(infinity * 1px)"), Some(33_554_428.0));
+    assert_eq!(resolve_length("calc(-infinity * 1px)"), Some(-33_554_428.0));
+    assert_eq!(resolve_length("calc(NaN * 1px)"), None);
+    let pill = compute_style("div", Some("border-radius: calc(infinity * 1px)"));
+    assert_ne!(pill.border_model.radii, compute_style("div", None).border_model.radii, "rounded-full is applied");
 }
 
 /// Find the index (relative to `s`) of the `)` matching an already-consumed
