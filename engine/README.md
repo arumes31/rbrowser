@@ -266,3 +266,8 @@ Every change is marked with an `rbrowser:` comment.
   `revert` values), and rules made only of custom properties skip the property pass. The cascade
   of a saved nytimes.com page went from 5.3 s to 1.2 s; every style, custom property and box of
   its 5962 elements is unchanged.
+- **1 ms timer resolution on Windows** (`runtime.rs` `raise_timer_resolution`): Windows wakes
+  sleeping threads on a 15.6 ms tick, so the 16 ms frame timer took two ticks. `requestAnimationFrame`
+  ran at 34 fps and a `setTimeout(0)` chain at 65 per second; IntersectionObserver tests failed when
+  run alone. The first runtime calls `timeBeginPeriod(1)`, as Chrome does while timers run: 54-58 fps
+  and about 200 timer turns per second.

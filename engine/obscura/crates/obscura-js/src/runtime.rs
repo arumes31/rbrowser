@@ -197,6 +197,24 @@ pub fn retain_read_only_heap() {
     });
 }
 
+/// rbrowser: Windows wakes sleeping threads on a 15.6 ms tick by default, so the 16 ms frame timer
+/// took two ticks: requestAnimationFrame ran at 34 fps and a setTimeout(0) chain at 65 per second.
+/// Chrome raises the process timer resolution to 1 ms the same way while timers run.
+fn raise_timer_resolution() {
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        static RAISED: std::sync::Once = std::sync::Once::new();
+        // Never lowered again: the engine keeps timers for the life of the process.
+        RAISED.call_once(|| unsafe {
+            timeBeginPeriod(1);
+        });
+    }
+}
+
 static ISOLATE_INITIALIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static NEXT_CDP_OBJECT_ID: std::sync::atomic::AtomicU64 =
@@ -849,6 +867,7 @@ impl ObscuraJsRuntime {
         // A runtime is about to initialize the V8 platform; from here on a
         // set_v8_flags call must be refused rather than aborting the process.
         crate::v8_flags::mark_platform_started();
+        raise_timer_resolution();
         let state = Rc::new(RefCell::new(ObscuraState::new()));
         let state_clone = state.clone();
         let import_map = state.borrow().import_map.clone();
