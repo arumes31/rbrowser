@@ -13377,6 +13377,33 @@ mod tests {
 
     #[cfg(feature = "render")]
     #[tokio::test(flavor = "current_thread")]
+    async fn stylesheet_edits_update_geometry_through_the_retained_render() {
+        // rbrowser: CSSOM edits and loaded sheets queue a stylesheet mutation instead of
+        // dropping the prepared render; geometry must still follow every edit.
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<!doctype html><style>.a { display:block; width:10px }</style><link rel=stylesheet id=l href=x.css><body><b class=a id=a>a</b><i class=b id=b>b</i></body>"));
+        rt.set_viewport(400.0, 200.0);
+        rt.run_page_init();
+        let width = |rt: &mut ObscuraJsRuntime, id: &str| rt.evaluate(&format!("document.getElementById('{id}').getBoundingClientRect().width")).unwrap().as_f64().unwrap();
+        assert_eq!(width(&mut rt, "a"), 10.0);
+        rt.evaluate("document.querySelector('style').sheet.insertRule('.b { display:block; width:77px }', 1)").unwrap();
+        assert!(rt.state.borrow().prepared_render.is_some(), "an inserted rule keeps the prepared render");
+        assert_eq!(width(&mut rt, "b"), 77.0);
+        assert_eq!(width(&mut rt, "a"), 10.0);
+        rt.evaluate("document.querySelector('style').sheet.deleteRule(0)").unwrap();
+        assert_ne!(width(&mut rt, "a"), 10.0, "the deleted rule no longer applies");
+        let link = rt.state.borrow().dom.as_ref().unwrap().get_element_by_id("l").unwrap();
+        let shared = rt.state.clone();
+        let mut state = shared.borrow_mut();
+        assert!(state.dom.as_ref().unwrap().replace_external_stylesheet(link, ".a { display:block; width:33px }".into(), true));
+        crate::ops::invalidate_cssom_render(&mut state);
+        drop(state);
+        assert_eq!(width(&mut rt, "a"), 33.0);
+        assert_eq!(width(&mut rt, "b"), 77.0);
+    }
+
+    #[cfg(feature = "render")]
+    #[tokio::test(flavor = "current_thread")]
     async fn cold_non_geometric_style_read_does_not_prepare_layout() {
         let mut rt = ObscuraJsRuntime::new();
         rt.set_dom(parse_html("<!doctype html><style>a { display:block; color:red }</style><body><a id=target>text</a></body>"));
@@ -27132,6 +27159,56 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stealth_dynamic_resource_destinations_reach_network_events_and_callbacks() {
         assert_script_fetch_xhr_destinations(false, true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_beacon_posts_its_data_and_checks_url_and_size() {
+        // rbrowser: sendBeacon used to return true without sending anything.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, received) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while let Ok(read) = stream.read(&mut buffer) {
+                if read == 0 { break; }
+                request.extend_from_slice(&buffer[..read]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head.lines().find_map(|line| line.to_ascii_lowercase()
+                        .strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                    if body.len() >= length { break; }
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = sender.send(String::from_utf8_lossy(&request).to_string());
+        });
+        let mut rt = redirect_runtime_for_origin(&format!("http://{address}"));
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
+                    const sent = navigator.sendBeacon("/beacon?x=1", "hello beacon");
+                    let scheme = "none";
+                    try { navigator.sendBeacon("ftp://example.com/"); } catch (e) { scheme = e.name; }
+                    const oversized = navigator.sendBeacon("/big", "x".repeat(70000));
+                    await new Promise(resolve => setTimeout(resolve, 300));
+                    return { sent, scheme, oversized, length: navigator.sendBeacon.length };
+                }"#,
+                None, &[], true, true,
+            )
+            .await
+            .unwrap();
+        let value = result.value.unwrap();
+        assert_eq!(value["sent"], true, "{value}");
+        assert_eq!(value["scheme"], "TypeError", "{value}");
+        assert_eq!(value["oversized"], false, "{value}");
+        assert_eq!(value["length"], 1, "{value}");
+        let request = received.recv_timeout(std::time::Duration::from_secs(5)).expect("beacon arrived");
+        assert!(request.starts_with("POST /beacon?x=1 "), "{request}");
+        assert!(request.to_ascii_lowercase().contains("content-type: text/plain;charset=utf-8"), "{request}");
+        assert!(request.ends_with("hello beacon"), "{request}");
     }
 
     #[tokio::test(flavor = "current_thread")]

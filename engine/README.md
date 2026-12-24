@@ -240,3 +240,20 @@ Every change is marked with an `rbrowser:` comment.
   constant `infinity` resolves to 33554428px (Blink clamps the same way), so
   `border-radius: calc(infinity * 1px)` (Tailwind `rounded-full`) now applies; before, the
   infinite radius was rejected as not finite.
+- **CSSOM rule edits keep retained styles** (`css.rs` `StylesheetDelta`, `StylesheetCache::take_delta`;
+  `dom.rs` `RetainedStyleMutation::Stylesheet`; `ops.rs` `invalidate_cssom_render`): `insertRule` and
+  `deleteRule` used to drop the prepared render, so every rule a page added (styled-components adds
+  one per new component style) cost a full cascade. The cache now cuts the changed region of the
+  sources at top-level rule boundaries, parses only that region, and recascades the elements a
+  removed or added rule matches (selectors are matched against the current tree, so `:has()` and
+  `nth-child` stay exact), with their subtrees and pseudo-elements. DOM mutations in the same batch
+  are also planned against the removed rules, whose dependencies the new sheet no longer lists.
+  `@media` blocks are allowed; any other at-rule, counters, or more than one changed source takes
+  the full path, and so do loaded or removed external sheets that are not plain or exceed 256 KiB.
+  `OBSCURA_RENDER_TIMING=1` prints the reason; `OBSCURA_STYLESHEET_ORACLE=1` compares every such
+  retained prepare with a full one (`[stylesheet-oracle] styles_differ= rects_differ=`). On Twitch
+  9 delta prepares in 25 s all matched; a delta prepare cascades in 7-14 ms instead of 55-80 ms.
+- **`navigator.sendBeacon` sends** (`bootstrap.js`, `ops.rs` destination `Ping`): it returned
+  `true` and sent nothing. It now POSTs through the page fetch path (cookies included, interception
+  and the ad blocker see it as `Ping`), refuses non-HTTP(S) URLs with a `TypeError` and returns
+  `false` above 64 KiB, as Chrome does.

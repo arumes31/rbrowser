@@ -2650,8 +2650,158 @@ const MAX_STYLESHEET_CACHE_RULES: usize = 100_000;
 #[derive(Default)]
 pub struct StylesheetCache {
     entry: Option<CachedStylesheet>,
+    /// rbrowser: sources of the entry the last miss replaced, for [`StylesheetCache::take_delta`].
+    previous_sources: Option<Vec<String>>,
     hits: u64,
     misses: u64,
+    delta_reuses: u64,
+}
+
+/// rbrowser: the rules that differ between the cached stylesheet and its replacement when a page
+/// edits its CSS (CSSOM `insertRule`, as styled-components does once per new component style).
+/// Only elements one of these rules matches, and their subtrees, need a new cascade.
+pub(crate) struct StylesheetDelta {
+    removed: Stylesheet,
+    added: Stylesheet,
+}
+
+impl StylesheetDelta {
+    /// The changed region of the sources, cut at top-level rule boundaries. None when more than
+    /// one source changed or the region holds anything but plain style rules: at-rules
+    /// (keyframes, media, layers, font faces) and counters reach beyond the matched elements.
+    fn between(
+        tree: &DomTree,
+        old: &[String],
+        new: &[String],
+        viewport: (f32, f32),
+        media_type: CssMediaType,
+    ) -> Option<Self> {
+        let delta = Self::between_inner(tree, old, new, viewport, media_type);
+        if let Err(reason) = &delta {
+            if std::env::var_os("OBSCURA_RENDER_TIMING").is_some() {
+                eprintln!("[timing] stylesheet-delta fallback reason={reason}");
+            }
+        }
+        delta.ok()
+    }
+
+    fn between_inner(
+        tree: &DomTree,
+        old: &[String],
+        new: &[String],
+        viewport: (f32, f32),
+        media_type: CssMediaType,
+    ) -> Result<Self, String> {
+        let front = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let back = old[front..].iter().rev().zip(new[front..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        let (old_mid, new_mid) = (&old[front..old.len() - back], &new[front..new.len() - back]);
+        if old_mid.len() > 1 || new_mid.len() > 1 {
+            return Err(format!("sources-changed old={} new={}", old_mid.len(), new_mid.len()));
+        }
+        let a = old_mid.first().map_or("", String::as_str);
+        let b = new_mid.first().map_or("", String::as_str);
+        let (old_text, new_text) = changed_rule_region(a, b).ok_or("unbalanced")?;
+        const MAX_DELTA_BYTES: usize = 256 * 1024;
+        if old_text.len() + new_text.len() > MAX_DELTA_BYTES {
+            return Err(format!("large {}", old_text.len() + new_text.len()));
+        }
+        // @media blocks hold conditional style rules; the mini sheets evaluate them against the
+        // same viewport as the full sheet. Every other at-rule reaches beyond matched elements.
+        let plain = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            !lower.contains("counter")
+                && lower.match_indices('@').all(|(at, _)| lower[at + 1..].starts_with("media"))
+        };
+        if !plain(old_text) || !plain(new_text) {
+            return Err("not-plain".into());
+        }
+        let parse = |text: &str| Stylesheet::parse_for_viewport_and_media(
+            tree, &[text.to_string()], viewport, media_type);
+        let delta = Self { removed: parse(old_text), added: parse(new_text) };
+        (delta.removed.is_plain_style_rules() && delta.added.is_plain_style_rules()).then_some(delta)
+            .ok_or_else(|| "special-rules".to_string())
+    }
+
+    /// The removed rules as a sheet, so DOM mutations in the same batch can be planned against
+    /// their invalidation map.
+    pub(crate) fn removed(&self) -> &Stylesheet {
+        &self.removed
+    }
+
+    pub(crate) fn removes_rules(&self) -> bool {
+        !self.removed.rules.is_empty() || !self.removed.before_rules.rules.is_empty()
+            || !self.removed.after_rules.rules.is_empty() || !self.removed.placeholder_rules.rules.is_empty()
+    }
+
+    /// Whether a changed rule matches the element or one of its generated pseudo-elements.
+    pub(crate) fn touches(&self, tree: &DomTree, matcher: &mut Matcher, nid: NodeId) -> bool {
+        self.removed.any_rule_matches(tree, matcher, nid) || self.added.any_rule_matches(tree, matcher, nid)
+    }
+}
+
+/// rbrowser: offsets after each top-level `}` and the whitespace that follows it, plus 0 and the
+/// end. Strings and comments are skipped.
+fn top_level_rule_boundaries(css: &str) -> Vec<usize> {
+    let bytes = css.as_bytes();
+    let mut boundaries = vec![0];
+    let (mut depth, mut i) = (0i32, 0);
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+        boundaries.push(i);
+    }
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = css[i + 2..].find("*/").map_or(bytes.len(), |end| i + 2 + end + 1);
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    boundaries.push(i + 1);
+                    while bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) {
+                        i += 1;
+                        boundaries.push(i + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return Vec::new();
+    }
+    if boundaries.last() != Some(&css.len()) {
+        boundaries.push(css.len());
+    }
+    boundaries
+}
+
+/// rbrowser: the differing middle of two sheets, widened to whole top-level rules on both sides.
+fn changed_rule_region<'a, 'b>(a: &'a str, b: &'b str) -> Option<(&'a str, &'b str)> {
+    let prefix = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+    let (ba, bb) = (top_level_rule_boundaries(a), top_level_rule_boundaries(b));
+    if ba.is_empty() || bb.is_empty() {
+        return None;
+    }
+    let start = *ba.iter().rev().find(|&&at| at <= prefix)?;
+    // The common tail is measured after the start moved back, so an inserted rule does not drag
+    // the unchanged rule after it into the region.
+    let max_suffix = a.len().min(b.len()) - start;
+    let suffix = a.bytes().rev().zip(b.bytes().rev()).take(max_suffix).take_while(|(x, y)| x == y).count();
+    let a_end = *ba.iter().find(|&&at| at >= a.len() - suffix)?;
+    let b_end = b.len() - (a.len() - a_end);
+    (bb.binary_search(&start).is_ok() && bb.binary_search(&b_end).is_ok() && b_end >= start)
+        .then(|| (&a[start..a_end], &b[start..b_end]))
 }
 
 struct CachedStylesheet {
@@ -2720,6 +2870,10 @@ impl StylesheetCache {
         }
 
         self.misses = self.misses.saturating_add(1);
+        self.previous_sources = self.entry.take()
+            .filter(|old| old.viewport_bits == viewport_bits && old.media_type == media_type
+                && old.quirks == tree.is_quirks())
+            .map(|old| old.sources);
         let sheet = Arc::new(Stylesheet::parse_for_viewport_and_media(
             tree,
             sources,
@@ -2753,6 +2907,21 @@ impl StylesheetCache {
         (sheet, false)
     }
 
+    /// rbrowser: the rule delta between the sheet the last miss replaced and the cached one, if
+    /// both describe the same viewport and media. Consumed, so a later miss cannot reuse it.
+    pub(crate) fn take_delta(&mut self, tree: &DomTree) -> Option<StylesheetDelta> {
+        let old = self.previous_sources.take()?;
+        let entry = self.entry.as_ref()?;
+        let viewport = (f32::from_bits(entry.viewport_bits.0), f32::from_bits(entry.viewport_bits.1));
+        let delta = StylesheetDelta::between(tree, &old, &entry.sources, viewport, entry.media_type)?;
+        self.delta_reuses = self.delta_reuses.saturating_add(1);
+        Some(delta)
+    }
+
+    pub fn delta_reuse_count(&self) -> u64 {
+        self.delta_reuses
+    }
+
     pub fn hit_count(&self) -> u64 {
         self.hits
     }
@@ -2767,6 +2936,19 @@ impl StylesheetCache {
 }
 
 impl Stylesheet {
+    /// rbrowser: only ordinary style rules, so a change to them reaches just the elements they match.
+    fn is_plain_style_rules(&self) -> bool {
+        self.host_rules.is_empty() && self.slotted_rules.is_empty()
+            && self.registered_custom_properties.is_empty() && self.keyframes.is_empty()
+            && self.container_conditions.len() <= 1
+    }
+
+    fn any_rule_matches(&self, tree: &DomTree, matcher: &mut Matcher, nid: NodeId) -> bool {
+        self.rules.iter().any(|rule| matcher.matches(tree, nid, &rule.sel))
+            || [&self.before_rules, &self.after_rules, &self.placeholder_rules].into_iter()
+                .any(|map| map.rules.iter().any(|rule| matcher.matches(tree, nid, &rule.sel)))
+    }
+
     /// Dependency metadata for conservative incremental-style invalidation.
     /// Building this map does not itself enable incremental cascade skipping.
     pub fn invalidation_map(&self) -> &InvalidationMap {
@@ -7911,6 +8093,34 @@ mod tests {
         dependencies
             .iter()
             .any(|dependency| dependency.reaches.contains(reaches))
+    }
+
+    #[test]
+    fn changed_rule_region_widens_to_whole_top_level_rules() {
+        assert_eq!(changed_rule_region(".a{x:1}\n.b{y:2}", ".a{x:1}\n.c{z:3}\n.b{y:2}"),
+            Some(("", ".c{z:3}\n")));
+        assert_eq!(changed_rule_region(".a{x:1}.b{y:2}", ".a{x:1}.b{y:3}"), Some((".b{y:2}", ".b{y:3}")));
+        assert_eq!(changed_rule_region("@media x{.a{x:1}}", "@media x{.a{x:2}}"),
+            Some(("@media x{.a{x:1}}", "@media x{.a{x:2}}")));
+        assert_eq!(changed_rule_region(".a{content:\"}\"}", ".a{content:\"}}\"}"),
+            Some((".a{content:\"}\"}", ".a{content:\"}}\"}")));
+        assert_eq!(changed_rule_region(".a{", ".a{x:1}"), None);
+        assert_eq!(changed_rule_region(".a{x:1}", ".n{y:2}\n.a{x:1}"), Some(("", ".n{y:2}\n")));
+    }
+
+    #[test]
+    fn stylesheet_delta_admits_media_blocks_and_rejects_other_at_rules() {
+        let tree = obscura_dom::parse_html("<p class=a>x</p>");
+        let delta = |added: &str| StylesheetDelta::between(&tree, &[".a{color:red}".into()],
+            &[format!(".a{{color:red}}{added}")], (800.0, 600.0), CssMediaType::Screen).is_some();
+        assert!(delta(".b{color:blue}"));
+        assert!(delta("@media (min-width: 10px) { .b { color: blue } }"));
+        assert!(delta("@MEDIA print { .b { color: blue } }"));
+        for rejected in ["@keyframes k { to { opacity: 0 } }", "@layer x { .b { color: blue } }",
+            "@font-face { font-family: f }", ".b { counter-increment: n }",
+            "@media screen { @keyframes k { to { opacity: 0 } } }", "@container (width > 1px) { .b { color: red } }"] {
+            assert!(!delta(rejected), "{rejected}");
+        }
     }
 
     #[test]

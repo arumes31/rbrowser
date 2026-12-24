@@ -3830,7 +3830,13 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         custom_properties: std::mem::take(&mut previous.layout.custom_properties),
     };
     drop(previous);
-    prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
+    // rbrowser: OBSCURA_STYLESHEET_ORACLE=1 checks every retained prepare after a stylesheet change
+    // against a full prepare on a copy of the timeline and reports nodes whose style or box differs.
+    static STYLESHEET_ORACLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let oracle_timeline = (*STYLESHEET_ORACLE.get_or_init(|| std::env::var_os("OBSCURA_STYLESHEET_ORACLE").is_some())
+        && mutations.iter().any(|mutation| matches!(mutation, crate::dom::RetainedStyleMutation::Stylesheet)))
+        .then(|| animation_timeline.clone());
+    let result = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         tree,
         viewport,
         base_url,
@@ -3842,7 +3848,23 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         crate::CssMediaType::Screen,
         animation_sample,
         animation_timeline,
-    )
+    );
+    if let (Some(mut timeline), Some(candidate)) = (oracle_timeline, result.as_ref()) {
+        let mut cache = crate::css::StylesheetCache::default();
+        if let Some(full) = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+            tree, viewport, base_url, resources, dynamic_fonts, &mut cache, animation_sample, &mut timeline,
+        ) {
+            let styles_differ = full.layout.styles.iter()
+                .filter(|(node, style)| format!("{:?}", candidate.layout.styles.get(node)) != format!("{:?}", Some(style)))
+                .map(|(node, _)| *node).collect::<Vec<_>>();
+            let rects_differ = full.layout.rects.iter()
+                .filter(|(node, rect)| format!("{:?}", candidate.layout.rects.get(node)) != format!("{:?}", Some(rect))).count();
+            let first = styles_differ.first().and_then(|node| tree.with_node(*node, |node| format!("{} {:?}",
+                node.as_element().map(|element| element.local.to_string()).unwrap_or_default(), node.get_attribute("class"))));
+            eprintln!("[stylesheet-oracle] styles_differ={} rects_differ={rects_differ} first={first:?}", styles_differ.len());
+        }
+    }
+    result
 }
 
 fn retained_animation_restyle_mutations(
@@ -21537,6 +21559,76 @@ mod tests {
             assert!(candidate_pixels.data() == oracle_pixels.data(), "pixels at {time}");
         }
         assert!(replayed.len() >= 4, "replayed only at {replayed:?}");
+    }
+
+    #[test]
+    fn cssom_rule_edits_recascade_only_matched_elements_and_match_a_full_cascade() {
+        // rbrowser: styled-components inserts one rule per new component style. The retained
+        // prepare diffs the sheet and must end where a fresh full prepare ends.
+        let tree = parse_html(
+            r#"<html><head><style id="s"></style></head><body style="margin:0">
+                <div class="row"><span class="a">one</span><span class="b">two</span></div>
+                <div class="row"><span class="a">three</span><p class="c">four</p></div>
+                <ul><li>x</li><li>y</li><li>z</li></ul>
+                <div><b id="t" class="t">t</b></div>
+            </body></html>"#,
+        );
+        let style = tree.get_element_by_id("s").unwrap();
+        let viewport = (400.0, 300.0);
+        let full = || {
+            let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+            let mut cache = crate::css::StylesheetCache::default();
+            prepare_dom_with_dynamic_fonts_and_stylesheet_cache(&tree, viewport, None, &mut resources, &[], &mut cache)
+                .expect("prepared")
+        };
+        let same = |left: &PreparedRender, right: &PreparedRender, step: &str| {
+            assert_eq!(left.layout.rects, right.layout.rects, "{step}");
+            for (node, style) in &right.layout.styles {
+                assert_eq!(format!("{:?}", left.layout.styles.get(node)), format!("{:?}", Some(style)), "{step} {node:?}");
+            }
+        };
+        let rules = |list: &[&str]| list.iter().map(|rule| rule.to_string()).collect::<Vec<_>>();
+        tree.update_cssom_stylesheet(style, 0, 0, rules(&[".row { display: flex }", ".a { color: red }"]), true);
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut prepared = prepare_dom_with_dynamic_fonts_and_stylesheet_cache(&tree, viewport, None, &mut resources, &[], &mut cache)
+            .expect("prepared");
+        let steps: [(&str, usize, usize, Vec<String>, bool); 7] = [
+            ("insert", 2, 0, rules(&[".b { width: 120px; display: block; font-size: 30px }"]), true),
+            ("insert middle", 1, 0, rules(&[".row:has(.c) { padding-left: 25px; color: blue }"]), true),
+            ("nth", 4, 0, rules(&["li:nth-child(2)::before { content: \"-\"; padding: 0 9px }"]), true),
+            ("delete", 0, 1, Vec::new(), true),
+            ("media", 0, 0, rules(&["@media (min-width: 1px) { .c { margin-left: 40px } }"]), true),
+            ("unmatched media", 0, 0, rules(&["@media (min-width: 9000px) { .c { margin-left: 70px } }"]), true),
+            ("keyframes", 0, 0, rules(&["@keyframes k { to { opacity: 0.5 } }"]), false),
+        ];
+        for (step, index, delete, insert, reused) in steps {
+            assert!(tree.update_cssom_stylesheet(style, index, delete, insert, false), "{step}");
+            let before = cache.delta_reuse_count();
+            prepared = prepare_dom_with_retained_styles(
+                &tree, viewport, None, &mut resources, &[], &mut cache, prepared,
+                &[crate::dom::RetainedStyleMutation::Stylesheet],
+            )
+            .expect("prepared");
+            assert_eq!(cache.delta_reuse_count() > before, reused, "{step}");
+            same(&prepared, &full(), step);
+        }
+        // A rule removed in the same batch as a class change that stops it matching: the new
+        // sheet has no rule on .t, so only the removed rules can say #t needs a new cascade.
+        let target = tree.get_element_by_id("t").unwrap();
+        assert!(tree.update_cssom_stylesheet(style, 0, 0, rules(&[".t { display: block; width: 50px; padding: 6px }"]), false));
+        prepared = prepare_dom_with_retained_styles(&tree, viewport, None, &mut resources, &[], &mut cache, prepared,
+            &[crate::dom::RetainedStyleMutation::Stylesheet]).expect("prepared");
+        assert!(tree.update_cssom_stylesheet(style, 0, 1, Vec::new(), false));
+        tree.with_node_mut(target, |node| node.set_attribute("class", "u".into()));
+        let before = cache.delta_reuse_count();
+        prepared = prepare_dom_with_retained_styles(&tree, viewport, None, &mut resources, &[], &mut cache, prepared,
+            &[crate::dom::RetainedStyleMutation::Stylesheet,
+              crate::dom::RetainedStyleMutation::Attribute(crate::dom::AttributeStyleMutation {
+                  node: target, name: "class".into(), old_value: Some("t".into()), new_value: Some("u".into()) })])
+            .expect("prepared");
+        assert!(cache.delta_reuse_count() > before, "removed rule with a class change");
+        same(&prepared, &full(), "removed rule with a class change");
     }
 
     #[test]

@@ -2312,6 +2312,11 @@ pub(crate) fn queue_retained_style_mutation(
     pending: &mut Vec<obscura_render::RetainedStyleMutation>,
     mutation: obscura_render::RetainedStyleMutation,
 ) -> bool {
+    if matches!(mutation, obscura_render::RetainedStyleMutation::Stylesheet)
+        && pending.iter().any(|queued| matches!(queued, obscura_render::RetainedStyleMutation::Stylesheet))
+    {
+        return true;
+    }
     let is_resource = matches!(mutation, obscura_render::RetainedStyleMutation::Resource);
     let has_resource = pending
         .iter()
@@ -2831,13 +2836,7 @@ fn op_external_stylesheet_set(
         .as_ref()
         .is_some_and(|dom| dom.replace_external_stylesheet(owner, css, origin_clean));
     if changed && connected {
-        state.activity_generation = state.activity_generation.wrapping_add(1);
-        #[cfg(feature = "render")]
-        {
-            state.prepared_render = None;
-            state.pending_style_mutations.clear();
-            state.resolved_scroll = None;
-        }
+        invalidate_cssom_render(&mut state);
     }
     changed
 }
@@ -2856,13 +2855,7 @@ fn op_external_stylesheet_remove(state: &OpState, owner_nid: u32, frame_id: u32)
         .as_ref()
         .is_some_and(|dom| dom.remove_external_stylesheet(owner));
     if changed && connected {
-        state.activity_generation = state.activity_generation.wrapping_add(1);
-        #[cfg(feature = "render")]
-        {
-            state.prepared_render = None;
-            state.pending_style_mutations.clear();
-            state.resolved_scroll = None;
-        }
+        invalidate_cssom_render(&mut state);
     }
     changed
 }
@@ -2887,12 +2880,18 @@ fn op_cssom_stylesheet_has(state: &OpState, owner_nid: u32, frame_id: u32) -> bo
         .is_some_and(|dom| dom.has_cssom_stylesheet(NodeId::new(owner_nid)))
 }
 
-fn invalidate_cssom_render(state: &mut ObscuraState) {
+pub(crate) fn invalidate_cssom_render(state: &mut ObscuraState) {
     state.activity_generation = state.activity_generation.wrapping_add(1);
     #[cfg(feature = "render")]
     {
-        state.prepared_render = None;
-        state.pending_style_mutations.clear();
+        // rbrowser: keep the prepared render (CSSOM edits, loaded or removed external sheets); the
+        // cascade recascades only what the changed rules match, or falls back to a full cascade.
+        let retained = state.prepared_render.is_some() && queue_retained_style_mutation(
+            &mut state.pending_style_mutations, obscura_render::RetainedStyleMutation::Stylesheet);
+        if !retained {
+            state.prepared_render = None;
+            state.pending_style_mutations.clear();
+        }
         state.resolved_scroll = None;
     }
 }
@@ -5035,6 +5034,8 @@ async fn fetch_url_inner(
         "XHR" => (ResourceType::Xhr, "XHR"),
         // rbrowser: <video src> bytes go to the decoder, never to script, so no-cors may read them.
         "Media" => (ResourceType::Other, "Media"),
+        // rbrowser: navigator.sendBeacon, reported as Chrome reports it.
+        "Ping" => (ResourceType::Other, "Ping"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
     let internal_load = destination == "Media" || matches!(resource_type,
@@ -10253,6 +10254,7 @@ fn ensure_prepared_render_with_base_url(
                 obscura_render::RetainedStyleMutation::Animation { .. } => "animation".into(),
                 obscura_render::RetainedStyleMutation::WaapiAnimation { .. } => "waapi".into(),
                 obscura_render::RetainedStyleMutation::Resource => "resource".into(),
+                obscura_render::RetainedStyleMutation::Stylesheet => "stylesheet".into(),
             }).collect::<Vec<_>>();
             eprintln!("layout mutations: {} [{}]", mutations.len(), kinds.join(", "));
         }

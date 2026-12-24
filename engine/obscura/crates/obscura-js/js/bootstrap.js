@@ -9527,7 +9527,34 @@ globalThis.navigator = {
   } },
   getBattery() { return Promise.resolve({ charging: _fp('batteryCharging'), chargingTime: _fp('batteryCharging') ? 0 : Infinity, dischargingTime: _fp('batteryCharging') ? Infinity : Math.floor(3600 + _fpRand(250) * 7200), level: _fp('batteryLevel'), addEventListener(){} }); },
   getGamepads() { return []; },
-  sendBeacon() { return true; },
+  // rbrowser: a real POST (it used to return true and send nothing). Chrome queues at most 64 KiB
+  // of beacon data; the request goes through the page network path, so interception sees it.
+  sendBeacon(url) {
+    if (arguments.length < 1) {
+      throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+    }
+    const data = arguments[1];
+    let target;
+    try { target = new URL(String(url), document.baseURI); } catch (e) {
+      throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported.");
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+      throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
+    }
+    let size = 0;
+    if (data == null) size = 0;
+    else if (typeof Blob === 'function' && data instanceof Blob) size = data.size;
+    else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) size = data.byteLength;
+    // shortcut: FormData is not measured, so an oversized form beacon is sent; measure it if a page relies on false.
+    else if (typeof FormData === 'function' && data instanceof FormData) size = 0;
+    else size = new TextEncoder().encode(String(data)).length;
+    if (size > 65536) return false;
+    const type = typeof Blob === 'function' && data instanceof Blob ? String(data.type || '').toLowerCase() : '';
+    const safelisted = !type || /^(application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)(;|$)/.test(type);
+    _fetch(target.href, { method: 'POST', body: data == null ? undefined : data, credentials: 'include',
+      mode: safelisted ? 'no-cors' : 'cors', keepalive: true }, 'Ping').catch(() => {});
+    return true;
+  },
   javaEnabled() { return false; },
   geolocation: {
     getCurrentPosition(success, error) {
@@ -9888,6 +9915,10 @@ function _serializeBody(initBody, headers, synthesizeContentType = true) {
   }
   if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(initBody) && initBody.buffer instanceof ArrayBuffer) {
     return new Uint8Array(initBody.buffer, initBody.byteOffset, initBody.byteLength);
+  }
+  // rbrowser: a string body is text/plain;charset=UTF-8 unless the page set a type, as in Chrome.
+  if (synthesizeContentType && !Object.keys(headers).some(k => k.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = 'text/plain;charset=UTF-8';
   }
   return new TextEncoder().encode(typeof initBody === 'string' ? initBody : String(initBody));
 }

@@ -597,6 +597,10 @@ pub enum RetainedStyleMutation {
     /// DOM, stylesheet, and computed declarations are unchanged, so no style
     /// node is dirty.
     Resource,
+    /// rbrowser: the document's stylesheet sources changed (CSSOM rule edits). The cascade diffs
+    /// the old and new sources and recascades the elements the changed rules match, with their
+    /// subtrees, or takes the full path when the change is not a set of plain style rules.
+    Stylesheet,
 }
 
 impl From<AttributeStyleMutation> for RetainedStyleMutation {
@@ -3947,7 +3951,7 @@ fn empty_state_may_have_changed(
             RetainedStyleMutation::Attribute(_) => false,
             RetainedStyleMutation::Animation { .. } => false,
             RetainedStyleMutation::WaapiAnimation { .. } => false,
-            RetainedStyleMutation::Resource => false,
+            RetainedStyleMutation::Resource | RetainedStyleMutation::Stylesheet => false,
             RetainedStyleMutation::Tree(TreeStyleMutation::Insert {
                 old_parent,
                 new_parent,
@@ -4023,7 +4027,7 @@ fn retained_style_plan(
     }
     let mut has_animation_damage = false;
     for mutation in mutations {
-        if matches!(mutation, RetainedStyleMutation::Resource) {
+        if matches!(mutation, RetainedStyleMutation::Resource | RetainedStyleMutation::Stylesheet) {
             continue;
         }
         if let RetainedStyleMutation::Animation { node } = mutation {
@@ -5192,12 +5196,21 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 | RetainedStyleMutation::WaapiAnimation { .. }));
     let cached = unchanged_sources.then(|| stylesheet_cache.as_deref_mut()
         .and_then(|cache| cache.get_for_unchanged_sources(tree, viewport, media_type))).flatten();
+    let mut sheet_delta = None;
     let (sheet, stylesheet_cache_hit) = if let Some(sheet) = cached {
         (sheet, true)
     } else {
         let css_sources = document_stylesheet_sources(tree, viewport, media_type);
         match stylesheet_cache {
-            Some(cache) => cache.get_or_parse(tree, &css_sources, viewport, media_type),
+            Some(cache) => {
+                let parsed = cache.get_or_parse(tree, &css_sources, viewport, media_type);
+                if !parsed.1 && retained.is_some()
+                    && mutations.iter().any(|mutation| matches!(mutation, RetainedStyleMutation::Stylesheet))
+                {
+                    sheet_delta = cache.take_delta(tree);
+                }
+                parsed
+            }
             None => (
                 std::sync::Arc::new(crate::css::Stylesheet::parse_for_viewport_and_media(
                     tree, &css_sources, viewport, media_type,
@@ -5232,9 +5245,17 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         if !shadow_sheets.is_empty() && !resource_only {
             return None;
         }
-        if !stylesheet_cache_hit {
-            return None;
-        }
+        // rbrowser: a changed sheet keeps retained styles only through a rule delta.
+        let delta = match &sheet_delta {
+            _ if stylesheet_cache_hit => None,
+            Some(delta) => Some(delta),
+            None => {
+                if timing {
+                    eprintln!("[timing] retained-style fallback reason=stylesheet-changed");
+                }
+                return None;
+            }
+        };
         let active_containers = retained
             .styles
             .iter()
@@ -5254,6 +5275,25 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 mut dirty,
                 has_animation_damage,
             } => {
+                if let Some(delta) = delta {
+                    // A removed rule may have matched an element that a DOM mutation in the same
+                    // batch changed since; the new sheet's invalidation map no longer lists it.
+                    if delta.removes_rules() {
+                        match retained_style_plan(tree, delta.removed(), mutations) {
+                            RetainedStylePlan::Reuse { dirty: removed_dirty, .. } => dirty.extend(removed_dirty),
+                            RetainedStylePlan::Full => return None,
+                        }
+                    }
+                    let mut matcher = tree.matcher();
+                    for node in rendered_descendants(tree, tree.document()) {
+                        if !dirty.contains(&node)
+                            && tree.with_node(node, |node| node.is_element()).unwrap_or(false)
+                            && delta.touches(tree, &mut matcher, node)
+                        {
+                            add_style_subtree(tree, node, &mut dirty);
+                        }
+                    }
+                }
                 if !retained_is_query_seed && !active_containers.is_empty() && sheet.has_container_queries() {
                     let mut matcher = tree.matcher();
                     add_container_query_reset_scopes(
