@@ -534,6 +534,60 @@ pub(crate) fn split_declarations(css: &str) -> impl Iterator<Item = &str> {
         done = true;
         Some(&css[start..])
     })
+    .filter(|declaration| !has_non_finite_dimension(declaration))
+}
+
+/// rbrowser: `NaNpx`, `inf%` and similar are idents in CSS, so the declaration is invalid and
+/// dropped at parse time; an earlier valid declaration of the property stays. Rust parses `NaN`
+/// and `inf` as floats, and pages write `NaNpx` from failed arithmetic (Twitch). Bare
+/// `infinity` (valid in calc) and words such as `infinite` are left alone.
+fn has_non_finite_dimension(declaration: &str) -> bool {
+    const UNITS: [&str; 40] = [
+        "px", "em", "rem", "ex", "ch", "vw", "vh", "vmin", "vmax", "dvw", "dvh", "svw", "svh",
+        "lvw", "lvh", "pt", "pc", "in", "cm", "mm", "q", "deg", "rad", "grad", "turn", "s", "ms",
+        "fr", "x", "dpi", "dppx", "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax", "lh", "rlh", "%",
+    ];
+    let Some(colon) = declaration.find(':') else { return false };
+    let value = &declaration.as_bytes()[colon + 1..];
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut i = 0;
+    while i < value.len() {
+        let mut j = i;
+        if matches!(value[j], b'+' | b'-') {
+            j += 1;
+        }
+        let starts_token = i == 0 || !ident(value[i - 1]);
+        let lead = value.get(j).map(|b| b | 0x20);
+        if starts_token && matches!(lead, Some(b'n' | b'i')) {
+            let rest = &value[j..];
+            let word_len = [&b"infinity"[..], b"inf", b"nan"]
+                .into_iter()
+                .find(|word| rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word))
+                .map(|word| word.len());
+            if let Some(len) = word_len {
+                let tail = &rest[len..];
+                let end = tail.iter().position(|&b| !(ident(b) || b == b'%')).unwrap_or(tail.len());
+                let unit = &tail[..end];
+                if !unit.is_empty() && UNITS.iter().any(|u| unit.eq_ignore_ascii_case(u.as_bytes())) {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn non_finite_dimensions_are_detected_and_words_are_not() {
+    for invalid in ["left: NaNpx", "width:infpx", "margin: 0 -Infinityem", "top: calc(NaN% + 1px)", "x:+nanvh"] {
+        assert!(has_non_finite_dimension(invalid), "{invalid}");
+    }
+    for valid in ["animation: spin 1s infinite", "font-family: Nanum", "width: calc(infinity * 1px)",
+                  "animation-name: nan", "content: \"x\"", "grid-area: inline", "display:inline-flex", "a:b"] {
+        assert!(!has_non_finite_dimension(valid), "{valid}");
+    }
 }
 
 /// Declarations that cannot change CSSOM View box metrics. `transform` is
@@ -1479,12 +1533,12 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             _ => {}
         },
         "flex-grow" => {
-            if let Some(v) = token(value).and_then(|t| t.parse::<f32>().ok()) {
+            if let Some(v) = token(value).and_then(|t| t.parse::<f32>().ok().filter(|v| v.is_finite())) {
                 style.flex_grow = Some(v);
             }
         }
         "flex-shrink" => {
-            if let Some(v) = token(value).and_then(|t| t.parse::<f32>().ok()) {
+            if let Some(v) = token(value).and_then(|t| t.parse::<f32>().ok().filter(|v| v.is_finite())) {
                 style.flex_shrink = Some(v);
             }
         }
@@ -1630,7 +1684,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         "pointer-events" => {
             style.pointer_events_none = Some(value.eq_ignore_ascii_case("none"));
         }
-        "opacity" => style.opacity = value.trim().parse::<f32>().ok(),
+        "opacity" => style.opacity = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()),
         "animation" => apply_animation_shorthand(style, value),
         "animation-name" => {
             let first = split_top_level(value, ',')
@@ -1788,7 +1842,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             style.line_height = if v.eq_ignore_ascii_case("normal") {
                 Some(crate::LineHeight::Normal)
             } else if let Some(pct) = v.strip_suffix('%') {
-                pct.trim().parse::<f32>().ok().map(|number| {
+                pct.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|number| {
                     crate::LineHeight::Relative(crate::Dimension::Percent(number / 100.0))
                 })
             } else if v.ends_with("px") || v.ends_with("pt") {
@@ -1800,7 +1854,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 Some(crate::LineHeight::Relative(dimension_value(v)))
             } else {
                 // Unitless number: a multiple of font-size (the common case).
-                v.parse::<f32>().ok().map(crate::LineHeight::Ratio)
+                v.parse::<f32>().ok().filter(|v| v.is_finite()).map(crate::LineHeight::Ratio)
             };
         }
         "white-space" => {
@@ -2474,7 +2528,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
                     matches!(*token, "left" | "right" | "top" | "bottom" | "center")
                         || token
                             .strip_suffix('%')
-                            .and_then(|number| number.parse::<f32>().ok())
+                            .and_then(|number| number.parse::<f32>().ok().filter(|v| v.is_finite()))
                             .is_some_and(f32::is_finite)
                         || px_value(token).is_some_and(f32::is_finite)
                 })
@@ -3061,6 +3115,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
             .trim()
             .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
             .is_some_and(|number| number.is_finite())
     };
     let dimension = |input: &str, auto: bool| {
@@ -3129,7 +3184,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
                 && value
                     .trim()
                     .parse::<f32>()
-                    .is_ok_and(|number| number >= 0.0)
+                    .is_ok_and(|number| number.is_finite() && number >= 0.0)
         }
         "flex" => supports_flex_value(value),
         "order" => value.trim().parse::<i32>().is_ok(),
@@ -3345,6 +3400,7 @@ fn parse_animation_iteration_count(value: &str) -> Option<f32> {
     value
         .parse::<f32>()
         .ok()
+        .filter(|v| v.is_finite())
         .filter(|count| count.is_finite() && *count >= 0.0)
 }
 
@@ -3490,7 +3546,8 @@ impl AnimationCalcParser<'_> {
         let number = std::str::from_utf8(&self.input[start..self.position])
             .ok()?
             .parse::<f32>()
-            .ok()?;
+            .ok()
+            .filter(|v| v.is_finite())?;
         if self.input.get(self.position..self.position + 2) == Some(b"ms") {
             self.position += 2;
             Some(AnimationCalcValue::Milliseconds(number))
@@ -3776,9 +3833,9 @@ fn parse_transform_ops(value: &str) -> Option<Vec<crate::TransformOp>> {
                 crate::TransformOp::Scale(radians.cos(), 1.0)
             }
             "rotate3d" if values.len() == 4 => {
-                let x = values[0].parse::<f32>().ok()?;
-                let y = values[1].parse::<f32>().ok()?;
-                let z = values[2].parse::<f32>().ok()?;
+                let x = values[0].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let y = values[1].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let z = values[2].parse::<f32>().ok().filter(|v| v.is_finite())?;
                 if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                     return None;
                 }
@@ -3811,7 +3868,7 @@ fn parse_transform_ops(value: &str) -> Option<Vec<crate::TransformOp>> {
             "matrix" if values.len() == 6 => {
                 let numbers = values
                     .iter()
-                    .map(|value| value.parse::<f32>().ok())
+                    .map(|value| value.parse::<f32>().ok().filter(|v| v.is_finite()))
                     .collect::<Option<Vec<_>>>()?;
                 if numbers.iter().any(|value| !value.is_finite()) {
                     return None;
@@ -3828,7 +3885,7 @@ fn parse_transform_ops(value: &str) -> Option<Vec<crate::TransformOp>> {
             "matrix3d" if values.len() == 16 => {
                 let numbers = values
                     .iter()
-                    .map(|value| value.parse::<f32>().ok())
+                    .map(|value| value.parse::<f32>().ok().filter(|v| v.is_finite()))
                     .collect::<Option<Vec<_>>>()?;
                 if numbers.iter().any(|value| !value.is_finite())
                     || numbers[2] != 0.0
@@ -3866,11 +3923,11 @@ fn angle_degrees(value: &str) -> Option<f32> {
         if let Some(number) = value.strip_suffix("deg") {
             number.trim().parse().ok()
         } else if let Some(number) = value.strip_suffix("grad") {
-            number.trim().parse::<f32>().ok().map(|value| value * 0.9)
+            number.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|value| value * 0.9)
         } else if let Some(number) = value.strip_suffix("rad") {
-            number.trim().parse::<f32>().ok().map(f32::to_degrees)
+            number.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(f32::to_degrees)
         } else if let Some(number) = value.strip_suffix("turn") {
-            number.trim().parse::<f32>().ok().map(|value| value * 360.0)
+            number.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|value| value * 360.0)
         } else if value == "0" {
             Some(0.0)
         } else {
@@ -3886,9 +3943,9 @@ fn angle_degrees(value: &str) -> Option<f32> {
         return primitive(value).filter(|value| value.is_finite());
     };
     let result = if let Some((angle, factor)) = inner.split_once('*') {
-        Some(primitive(angle)? * factor.trim().parse::<f32>().ok()?)
+        Some(primitive(angle)? * factor.trim().parse::<f32>().ok().filter(|v| v.is_finite())?)
     } else if let Some((angle, divisor)) = inner.split_once('/') {
-        let divisor = divisor.trim().parse::<f32>().ok()?;
+        let divisor = divisor.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
         (divisor != 0.0)
             .then(|| primitive(angle).map(|angle| angle / divisor))
             .flatten()
@@ -4077,10 +4134,11 @@ fn scale_number(s: &str) -> Option<f32> {
             .trim()
             .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
             .map(|value| value / 100.0)
             .filter(|value| value.is_finite());
     }
-    t.parse::<f32>().ok().filter(|value| value.is_finite())
+    t.parse::<f32>().ok().filter(|v| v.is_finite()).filter(|value| value.is_finite())
 }
 
 /// Parse a CSS grid track list (`min-content 1fr min-content`, `12.25rem
@@ -4419,7 +4477,7 @@ fn track(
         let limit = inner.trim();
         let max = if let Some(percent) = limit
             .strip_suffix('%')
-            .and_then(|number| number.trim().parse::<f32>().ok())
+            .and_then(|number| number.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
         {
             taffy::MaxTrackSizingFunction::fit_content_percent(percent / 100.0)
         } else if let Some(px) = px_value(limit) {
@@ -4503,7 +4561,7 @@ fn valid_grid_track_breadth(value: &str, flex_allowed: bool) -> bool {
         || (flex_allowed
             && value
                 .strip_suffix("fr")
-                .and_then(|number| number.trim().parse::<f32>().ok())
+                .and_then(|number| number.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
                 .is_some_and(|number| number.is_finite() && number >= 0.0))
         || valid_grid_track_length_percentage(value)
 }
@@ -4524,6 +4582,7 @@ fn valid_grid_track_length_percentage(value: &str) -> bool {
                 .trim()
                 .parse::<f32>()
                 .ok()
+                .filter(|v| v.is_finite())
                 .is_some_and(|number| number.is_finite() && number >= 0.0);
         }
     }
@@ -4575,7 +4634,7 @@ fn min_track(
                 M::auto()
             } else if let Some(p) = other
                 .strip_suffix('%')
-                .and_then(|n| n.trim().parse::<f32>().ok())
+                .and_then(|n| n.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             {
                 M::percent(p / 100.0)
             } else if let Some(px) = px_value(other) {
@@ -4605,12 +4664,12 @@ fn max_track(
         other => {
             if let Some(fr) = other
                 .strip_suffix("fr")
-                .and_then(|n| n.trim().parse::<f32>().ok())
+                .and_then(|n| n.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             {
                 M::fr(fr)
             } else if let Some(p) = other
                 .strip_suffix('%')
-                .and_then(|n| n.trim().parse::<f32>().ok())
+                .and_then(|n| n.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             {
                 M::percent(p / 100.0)
             } else if let Some(px) = px_value(other) {
@@ -5185,10 +5244,12 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                 if let Some(pct) = s.strip_suffix('%') {
                     pct.parse::<f32>()
                         .ok()
+                        .filter(|v| v.is_finite())
                         .map(|v| (v * 2.55).round().clamp(0.0, 255.0) as u8)
                 } else {
                     s.parse::<f32>()
                         .ok()
+                        .filter(|v| v.is_finite())
                         .map(|v| v.round().clamp(0.0, 255.0) as u8)
                 }
             };
@@ -5197,7 +5258,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
             let b = c(parts[2])?;
             let a = parts
                 .get(3)
-                .and_then(|s| s.trim().parse::<f32>().ok())
+                .and_then(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
                 .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
                 .unwrap_or(255);
             return Some([r, g, b, a]);
@@ -5219,12 +5280,13 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                 .trim()
                 .trim_end_matches("deg")
                 .parse::<f32>()
-                .ok()?;
-            let s = parts[1].trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0;
-            let l = parts[2].trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0;
+                .ok()
+                .filter(|v| v.is_finite())?;
+            let s = parts[1].trim().trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite())? / 100.0;
+            let l = parts[2].trim().trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite())? / 100.0;
             let a = parts
                 .get(3)
-                .and_then(|s| s.trim().trim_end_matches('%').parse::<f32>().ok())
+                .and_then(|s| s.trim().trim_end_matches('%').parse::<f32>().ok().filter(|v| v.is_finite()))
                 .map(|v| {
                     if parts[3].contains('%') {
                         (v * 2.55).round()
@@ -5259,6 +5321,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                     .map(|p| p.parse::<f32>().map(|v| v / 100.0))
                     .unwrap_or_else(|| s.parse::<f32>())
                     .ok()
+                    .filter(|v| v.is_finite())
             };
             let l = num(comps[0])?;
             let c = num(comps[1])?;
@@ -5269,6 +5332,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                         .map(|p| p.parse::<f32>().map(|v| v / 100.0))
                         .unwrap_or_else(|| s.parse::<f32>())
                         .ok()
+                        .filter(|v| v.is_finite())
                 })
                 .unwrap_or(1.0);
             let (oa, ob) = if is_lch {
@@ -5276,11 +5340,12 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                     .trim()
                     .trim_end_matches("deg")
                     .parse::<f32>()
-                    .ok()?;
+                    .ok()
+                    .filter(|v| v.is_finite())?;
                 let hr = h.to_radians();
                 (c * hr.cos(), c * hr.sin())
             } else {
-                (c, comps[2].trim().parse::<f32>().ok()?)
+                (c, comps[2].trim().parse::<f32>().ok().filter(|v| v.is_finite())?)
             };
             return Some(oklab_to_rgba(
                 l,
@@ -5304,7 +5369,7 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
                 let s = s.trim();
                 if let Some(idx) = s.rfind(char::is_whitespace) {
                     let tail = s[idx + 1..].trim();
-                    if let Some(p) = tail.strip_suffix('%').and_then(|x| x.parse::<f32>().ok()) {
+                    if let Some(p) = tail.strip_suffix('%').and_then(|x| x.parse::<f32>().ok().filter(|v| v.is_finite())) {
                         return parse_color_for_scheme(s[..idx].trim(), dark_scheme)
                             .map(|c| (c, Some(p / 100.0)));
                     }
@@ -5704,7 +5769,8 @@ fn strict_border_length(value: &str) -> Option<f32> {
     let number = lower[..lower.len() - unit.len()]
         .trim()
         .parse::<f32>()
-        .ok()?;
+        .ok()
+        .filter(|v| v.is_finite())?;
     number.is_finite().then(|| px(value)).flatten()
 }
 
@@ -6338,7 +6404,7 @@ fn apply_border_shorthand(style: &mut LayoutStyle, side: Option<Side>, value: &s
 fn radius_value(value: &str) -> Option<crate::RadiusValue> {
     let value = value.trim();
     if let Some(number) = value.strip_suffix('%') {
-        let percentage = number.trim().parse::<f32>().ok()? / 100.0;
+        let percentage = number.trim().parse::<f32>().ok().filter(|v| v.is_finite())? / 100.0;
         return (percentage.is_finite() && percentage >= 0.0)
             .then_some(crate::RadiusValue::percentage(percentage));
     }
@@ -6705,7 +6771,7 @@ fn round_css_value(value: f32, step: f32, strategy: &str) -> Option<f32> {
 
 fn contextual_atom(value: &str, context: &LengthContext) -> Option<f32> {
     let lower = value.trim().to_ascii_lowercase();
-    let parse = |number: &str| number.trim().parse::<f32>().ok();
+    let parse = |number: &str| number.trim().parse::<f32>().ok().filter(|v| v.is_finite());
     if let Some(value) = lower.strip_suffix("rem").and_then(parse) {
         return Some(value * context.rem_px);
     }
@@ -6913,7 +6979,7 @@ fn resolve_length(value: &str) -> Option<f32> {
     if v.contains('(') {
         return None; // an unhandled function (env(), ...): no safe fallback
     }
-    px_value(v).or_else(|| v.parse::<f32>().ok())
+    px_value(v).or_else(|| v.parse::<f32>().ok().filter(|v| v.is_finite()))
 }
 
 /// Find the index (relative to `s`) of the `)` matching an already-consumed
@@ -7473,6 +7539,7 @@ fn specified_font_weight(value: &str) -> Option<String> {
         _ => lower
             .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
             .filter(|weight| weight.is_finite() && (1.0..=1000.0).contains(weight))
             .map(|weight| weight.round().to_string()),
     }
@@ -7501,6 +7568,7 @@ pub(crate) fn computed_font_weight(specified: Option<&str>, inherited: u16) -> u
         Some(weight) => weight
             .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
             .filter(|weight| weight.is_finite())
             .map(|weight| weight.round().clamp(1.0, 1000.0) as u16)
             .unwrap_or(inherited),
@@ -7531,7 +7599,7 @@ fn is_font_size_token(value: &str) -> bool {
     .any(|unit| {
         lower
             .strip_suffix(unit)
-            .and_then(|number| number.parse::<f32>().ok())
+            .and_then(|number| number.parse::<f32>().ok().filter(|v| v.is_finite()))
             .is_some()
     })
 }
@@ -7548,7 +7616,7 @@ fn dimension_value(tok: &str) -> crate::Dimension {
         return px(n).map(Dimension::Px).unwrap_or(Dimension::Auto);
     }
     let lower = n.to_ascii_lowercase();
-    let parse = |s: &str| s.trim().parse::<f32>().ok();
+    let parse = |s: &str| s.trim().parse::<f32>().ok().filter(|v| v.is_finite());
     if let Some(v) = lower.strip_suffix('%').and_then(parse) {
         return Dimension::Percent(v / 100.0);
     }
@@ -7861,7 +7929,7 @@ fn px_value(tok: &str) -> Option<f32> {
     {
         return None;
     }
-    n.parse::<f32>().ok().map(|v| v * scale)
+    n.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v * scale)
 }
 
 fn token(value: &str) -> Option<&str> {
@@ -8009,7 +8077,7 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
     let first = parts[0].trim().to_ascii_lowercase();
     let mut stop_start = 0;
     if first.ends_with("deg") {
-        if let Ok(a) = first.trim_end_matches("deg").trim().parse::<f32>() {
+        if let Some(a) = first.trim_end_matches("deg").trim().parse::<f32>().ok().filter(|a| a.is_finite()) {
             angle = if legacy_webkit_angle {
                 (90.0 - a).rem_euclid(360.0)
             } else {
@@ -8061,7 +8129,7 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
                 for position in positions {
                     let percentage = position
                         .strip_suffix('%')
-                        .and_then(|number| number.parse::<f32>().ok())
+                        .and_then(|number| number.parse::<f32>().ok().filter(|v| v.is_finite()))
                         .map(|percentage| percentage / 100.0);
                     stops.push((color, percentage));
                     stop_positions.push(Some(position.trim().to_string()));
@@ -8095,7 +8163,7 @@ fn gradient_position_is_valid(value: &str) -> bool {
     .any(|suffix| {
         value
             .strip_suffix(suffix)
-            .and_then(|number| number.trim().parse::<f32>().ok())
+            .and_then(|number| number.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             .is_some_and(f32::is_finite)
     })
 }
@@ -8354,16 +8422,16 @@ fn parse_conic_gradient(
 fn parse_css_angle(value: &str) -> Option<f32> {
     let value = value.trim();
     if let Some(degrees) = value.strip_suffix("deg") {
-        return degrees.trim().parse::<f32>().ok();
+        return degrees.trim().parse::<f32>().ok().filter(|v| v.is_finite());
     }
     if let Some(turns) = value.strip_suffix("turn") {
-        return turns.trim().parse::<f32>().ok().map(|turns| turns * 360.0);
+        return turns.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|turns| turns * 360.0);
     }
     if let Some(gradians) = value.strip_suffix("grad") {
-        return gradians.trim().parse::<f32>().ok().map(|grad| grad * 0.9);
+        return gradians.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|grad| grad * 0.9);
     }
     if let Some(radians) = value.strip_suffix("rad") {
-        return radians.trim().parse::<f32>().ok().map(f32::to_degrees);
+        return radians.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(f32::to_degrees);
     }
     None
 }
@@ -8373,13 +8441,13 @@ fn split_color_stop(value: &str) -> (&str, Option<f32>) {
         let tail = value[idx + 1..].trim();
         if let Some(percent) = tail
             .strip_suffix('%')
-            .and_then(|number| number.parse::<f32>().ok())
+            .and_then(|number| number.parse::<f32>().ok().filter(|v| v.is_finite()))
         {
             return (value[..idx].trim(), Some((percent / 100.0).clamp(0.0, 1.0)));
         }
         if let Some(degrees) = tail
             .strip_suffix("deg")
-            .and_then(|number| number.parse::<f32>().ok())
+            .and_then(|number| number.parse::<f32>().ok().filter(|v| v.is_finite()))
         {
             return (value[..idx].trim(), Some((degrees / 360.0).clamp(0.0, 1.0)));
         }
@@ -8500,7 +8568,7 @@ fn flex_shorthand_value(value: &str) -> Option<(f32, f32, ParsedFlexBasis)> {
         return Some((0.0, 1.0, auto()));
     }
     let tokens = split_ws_paren(value);
-    let number = |token: &str| token.parse::<f32>().ok()
+    let number = |token: &str| token.parse::<f32>().ok().filter(|v| v.is_finite())
         .filter(|number| number.is_finite() && *number >= 0.0);
     let zero = || (crate::Dimension::Px(0.0), None);
     let basis = |token: &str| {
@@ -8738,7 +8806,7 @@ fn parse_background_position(value: &str) -> crate::BackgroundPosition {
     let numeric = |token: &str| {
         let token = token.trim();
         if let Some(number) = token.strip_suffix('%') {
-            let percentage = number.parse::<f32>().ok()? / 100.0;
+            let percentage = number.parse::<f32>().ok().filter(|v| v.is_finite())? / 100.0;
             return percentage
                 .is_finite()
                 .then(|| BackgroundPositionAxis::percentage(percentage));

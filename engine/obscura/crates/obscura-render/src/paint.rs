@@ -8688,6 +8688,7 @@ fn font_face_weight(face: &str) -> Option<(u16, u16)> {
             value => value
                 .parse::<f32>()
                 .ok()
+                .filter(|v| v.is_finite())
                 .filter(|weight| weight.is_finite() && (1.0..=1000.0).contains(weight))
                 .map(|weight| weight.round() as u16),
         }
@@ -10960,13 +10961,13 @@ fn best_srcset_candidate(
         }
         let density = if desc.is_empty() {
             1.0
-        } else if let Some(w) = desc.strip_suffix('w').and_then(|s| s.parse::<f32>().ok()) {
+        } else if let Some(w) = desc.strip_suffix('w').and_then(|s| s.parse::<f32>().ok().filter(|v| v.is_finite())) {
             if source_size > 0.0 {
                 w / source_size
             } else {
                 continue;
             }
-        } else if let Some(x) = desc.strip_suffix('x').and_then(|s| s.parse::<f32>().ok()) {
+        } else if let Some(x) = desc.strip_suffix('x').and_then(|s| s.parse::<f32>().ok().filter(|v| v.is_finite())) {
             x
         } else {
             // An `h` (height) descriptor or malformed token: skip the candidate.
@@ -11058,7 +11059,7 @@ fn split_size_entry(entry: &str) -> (Option<String>, String) {
 /// `calc()` and other forms return `None` (the caller tries the next entry).
 fn length_to_px(len: &str, viewport_width: f32) -> Option<f32> {
     let t = len.trim().to_ascii_lowercase();
-    let num = |s: &str| s.trim().parse::<f32>().ok();
+    let num = |s: &str| s.trim().parse::<f32>().ok().filter(|v| v.is_finite());
     if let Some(v) = t.strip_suffix("vw").and_then(num) {
         return Some(v / 100.0 * viewport_width);
     }
@@ -11598,7 +11599,7 @@ fn svg_absolute_length(value: &str) -> Option<f32> {
     let split = value
         .find(|ch: char| !(ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | 'e' | 'E')))
         .unwrap_or(value.len());
-    let number = value[..split].parse::<f32>().ok()?;
+    let number = value[..split].parse::<f32>().ok().filter(|v| v.is_finite())?;
     let factor = match value[split..].trim().to_ascii_lowercase().as_str() {
         "" | "px" => 1.0,
         "in" => 96.0,
@@ -21536,6 +21537,23 @@ mod tests {
             assert!(candidate_pixels.data() == oracle_pixels.data(), "pixels at {time}");
         }
         assert!(replayed.len() >= 4, "replayed only at {replayed:?}");
+    }
+
+    #[test]
+    fn non_finite_lengths_are_invalid_declarations() {
+        // rbrowser: Rust parses "NaN" and "inf" as floats; CSS has no such numbers. Twitch writes
+        // inset-inline-start: NaNpx, which laid a div out at x NaN.
+        let tree = parse_html(
+            r#"<html><body style="margin:0"><div style="position:relative;width:200px;height:100px">
+                <div id="a" style="position:absolute;inset-inline-start:10px;inset-inline-start:NaNpx;top:0;width:20px;width:infpx;height:5px"></div>
+                <div id="b" style="width:NaNpx;margin-left:-infpx;height:5px"></div>
+            </div></body></html>"#,
+        );
+        let laid = crate::dom::layout_dom(&tree, (400.0, 200.0));
+        let a = laid.rects[&tree.get_element_by_id("a").unwrap()];
+        let b = laid.rects[&tree.get_element_by_id("b").unwrap()];
+        assert_eq!((a.x, a.width), (10.0, 20.0), "{a:?}");
+        assert_eq!((b.x, b.width), (0.0, 200.0), "{b:?}");
     }
 
     #[test]

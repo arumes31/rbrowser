@@ -4919,6 +4919,7 @@ fn parse_keyframe_offset(value: &str) -> Option<f32> {
             .trim()
             .parse::<f32>()
             .ok()
+            .filter(|v| v.is_finite())
             .filter(|offset| offset.is_finite() && (0.0..=100.0).contains(offset))
             .map(|offset| offset / 100.0),
     }
@@ -6645,14 +6646,15 @@ fn registered_value_matches(registration: &RegisteredCustomProperty, value: &str
         "*" => !value.is_empty(),
         "<percentage>" => value
             .strip_suffix('%')
-            .and_then(|number| number.trim().parse::<f32>().ok())
+            .and_then(|number| number.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             .is_some_and(f32::is_finite),
-        "<number>" => value.parse::<f32>().ok().is_some_and(f32::is_finite),
+        "<number>" => value.parse::<f32>().ok().filter(|v| v.is_finite()).is_some_and(f32::is_finite),
         "<color>" => crate::style::parse_color(value).is_some(),
         "<length>" => {
             if value
                 .parse::<f32>()
                 .ok()
+                .filter(|v| v.is_finite())
                 .is_some_and(|number| number == 0.0)
             {
                 return true;
@@ -6666,7 +6668,7 @@ fn registered_value_matches(registration: &RegisteredCustomProperty, value: &str
             .any(|unit| {
                 lower
                     .strip_suffix(unit)
-                    .and_then(|number| number.trim().parse::<f32>().ok())
+                    .and_then(|number| number.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
                     .is_some_and(f32::is_finite)
             })
         }
@@ -7024,7 +7026,7 @@ fn split_container_range(input: &str) -> Option<(Vec<&str>, Vec<&str>)> {
 
 fn parse_container_query_length(input: &str) -> Option<ContainerQueryLength> {
     let input = input.trim().to_ascii_lowercase();
-    let number = |value: &str| value.parse::<f32>().ok().filter(|value| value.is_finite());
+    let number = |value: &str| value.parse::<f32>().ok().filter(|v| v.is_finite()).filter(|value| value.is_finite());
     if let Some(value) = input.strip_suffix("rem").and_then(number) {
         return Some(ContainerQueryLength::Rem(value));
     }
@@ -7807,7 +7809,7 @@ fn parse_length_prefix(input: &str, viewport: (f32, f32), axis: LengthAxis) -> O
     if numeric_len == 0 {
         return None;
     }
-    let value = input[..numeric_len].parse::<f32>().ok()?;
+    let value = input[..numeric_len].parse::<f32>().ok().filter(|v| v.is_finite())?;
     let unit: String = input[numeric_len..]
         .chars()
         .take_while(|c| c.is_ascii_alphabetic() || *c == '%')

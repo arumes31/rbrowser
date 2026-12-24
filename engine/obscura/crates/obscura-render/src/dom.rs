@@ -2539,10 +2539,10 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
     if style.aspect_ratio.is_none() {
         let aw = node
             .get_attribute("width")
-            .and_then(|w| w.parse::<f32>().ok());
+            .and_then(|w| w.parse::<f32>().ok().filter(|v| v.is_finite()));
         let ah = node
             .get_attribute("height")
-            .and_then(|h| h.parse::<f32>().ok());
+            .and_then(|h| h.parse::<f32>().ok().filter(|v| v.is_finite()));
         if let (Some(w), Some(h)) = (aw, ah) {
             if w > 0.0 && h > 0.0 {
                 style.aspect_ratio = Some(w / h);
@@ -2567,7 +2567,7 @@ fn apply_presentational_hints(node: &obscura_dom::tree::Node, style: &mut crate:
             let values: Vec<f32> = view_box
                 .split(|c: char| c.is_ascii_whitespace() || c == ',')
                 .filter(|part| !part.is_empty())
-                .filter_map(|part| part.parse::<f32>().ok())
+                .filter_map(|part| part.parse::<f32>().ok().filter(|v| v.is_finite()))
                 .collect();
             if values.len() == 4 && values[2] > 0.0 && values[3] > 0.0 {
                 style.aspect_ratio = Some(values[2] / values[3]);
@@ -2646,7 +2646,7 @@ fn apply_picture_source_hints(
     let parse_dimension = |name| {
         source
             .get_attribute(name)
-            .and_then(|value| value.trim().parse::<f32>().ok())
+            .and_then(|value| value.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
             .filter(|value| value.is_finite() && *value > 0.0)
     };
     let width = parse_dimension("width");
@@ -2728,7 +2728,7 @@ fn cascade_node_style(
             if node.as_element().is_some_and(|elem| elem.local.as_ref() == "table") {
                 descendant_cell_padding = node
                     .get_attribute("cellpadding")
-                    .and_then(|value| value.trim().parse::<f32>().ok())
+                    .and_then(|value| value.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
                     .filter(|value| value.is_finite() && *value >= 0.0);
             }
         });
@@ -2741,7 +2741,7 @@ fn cascade_node_style(
             // the outer table's value before reading the nested attribute.
             descendant_cell_padding = node
                 .get_attribute("cellpadding")
-                .and_then(|value| value.trim().parse::<f32>().ok())
+                .and_then(|value| value.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
                 .filter(|value| value.is_finite() && *value >= 0.0);
         }
         let mut style = crate::style::ua_style(elem.local.as_ref());
@@ -12347,11 +12347,11 @@ fn build_table(
         };
         if let Some(p) = v
             .strip_suffix('%')
-            .and_then(|s| s.trim().parse::<f32>().ok())
+            .and_then(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
         {
             (None, Some(p / 100.0))
         } else {
-            (v.trim_end_matches("px").trim().parse::<f32>().ok(), None)
+            (v.trim_end_matches("px").trim().parse::<f32>().ok().filter(|v| v.is_finite()), None)
         }
     };
     let style_width = |cid: NodeId| -> (Option<f32>, Option<f32>) {

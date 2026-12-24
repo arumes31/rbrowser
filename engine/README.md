@@ -262,3 +262,7 @@ Every change is marked with an `rbrowser:` comment.
   inline-flex whose percentage width was deferred to `auto` sat in a shrink-wrapping atomic outer
   node, against which the restored percentage resolved to 0. The outer node now takes the
   percentage and the box 100% of it, as for min/max constraints.
+- **`NaNpx` and `infpx` are invalid** (`style.rs` `split_declarations`, number parsing): Rust
+  parses `NaN` and `inf` as floats, so `inset-inline-start: NaNpx` (Twitch writes it from failed
+  arithmetic) laid a box out at x NaN. Such a declaration is now dropped at parse time, so an
+  earlier valid one stays, and number parsing rejects non-finite values.
