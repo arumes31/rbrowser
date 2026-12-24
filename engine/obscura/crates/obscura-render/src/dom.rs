@@ -2041,7 +2041,7 @@ fn resolve_inline_percentage_heights(
         let Ok(layout) = taffy_tree.layout(node) else {
             return;
         };
-        let own_content_height = layout.content_box_height().max(0.0);
+        let mut own_content_height = layout.content_box_height().max(0.0);
         let dom_id = id_map.get(&node).copied();
 
         let percent = dom_id
@@ -2065,8 +2065,17 @@ fn resolve_inline_percentage_heights(
             {
                 if let Ok(current) = taffy_tree.style(node) {
                     let mut resolved = current.clone();
-                    resolved.size.height =
-                        taffy::Dimension::length((percent * containing_block_height).max(0.0));
+                    let height = (percent * containing_block_height).max(0.0);
+                    resolved.size.height = taffy::Dimension::length(height);
+                    // rbrowser: the children's basis is this repaired height, not the preliminary
+                    // one: a 100% box inside a 100% inline-flex under a flex row measured 0 there,
+                    // and its own 100% child stayed 0 (Twitch icon SVGs had no height).
+                    own_content_height = if current.box_sizing == taffy::BoxSizing::BorderBox {
+                        height - layout.padding.top - layout.padding.bottom - layout.border.top - layout.border.bottom
+                    } else {
+                        height
+                    }
+                    .max(0.0);
                     if taffy_tree.set_style(node, resolved).is_ok() {
                         *changed = true;
                     }
@@ -13268,9 +13277,27 @@ where
         let Some(&taffy_id) = taffy_by_dom.get(&entry.node) else {
             continue;
         };
+        // rbrowser: an inline-flex/grid whose width was deferred to auto was built inside a
+        // shrink-wrapping atomic outer node (see build_any); its restored percentage would
+        // resolve against that auto-width outer and come out 0. Give the outer the percentage
+        // and the box 100% of it, as build_any does for min/max constraints.
+        let atomic_outer = (entry.slot == 0)
+            .then(|| taffy_tree.parent(taffy_id))
+            .flatten()
+            .filter(|outer| !id_map.contains_key(outer)
+                && taffy_tree.child_count(*outer) == 1
+                && taffy_tree.style(*outer).is_ok_and(|style| style.size.width == taffy::Dimension::auto())
+                && styles.get(&entry.node).is_some_and(|style| style.is_inline_block));
+        if let Some(outer) = atomic_outer {
+            if let Ok(current) = taffy_tree.style(outer) {
+                let mut sized = current.clone();
+                sized.size.width = taffy::Dimension::percent(*percent);
+                let _ = taffy_tree.set_style(outer, sized);
+            }
+        }
         if let Ok(current) = taffy_tree.style(taffy_id) {
             let mut restored = current.clone();
-            let value = taffy::Dimension::percent(*percent);
+            let value = taffy::Dimension::percent(if atomic_outer.is_some() { 1.0 } else { *percent });
             match entry.slot {
                 0 => restored.size.width = value,
                 2 => restored.min_size.width = value,
@@ -13284,7 +13311,6 @@ where
         }
     }
     relayout(taffy_tree, styles, DeferredFlexReflowPhase::Layout);
-
     // Shrink-to-fit ancestors must be finalized while functional descendant
     // widths still have their intrinsic-neutral declarations. Flattening a
     // calc(100% - x) first would let that provisional width inflate the

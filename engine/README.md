@@ -255,3 +255,10 @@ Every change is marked with an `rbrowser:` comment.
   `width:100%` inline-flex around a `width:100%` SVG in an auto-width flex row got 20px or 0px
   at random on every layout (Twitch icon buttons flickered). Children are now deferred before
   their parents, the order the intrinsic pass sees them in.
+- **Percentage sizes inside inline-flex boxes under a flex row** (`dom.rs`
+  `resolve_inline_percentage_heights`, `resolve_deferred_flex_inline_sizes`): two gaps made
+  Twitch's toolbar icons 0 tall or 0 wide (12 of 15 visible icons). The height repair gave a box's
+  children the box's preliminary height instead of the height it had just set; and an
+  inline-flex whose percentage width was deferred to `auto` sat in a shrink-wrapping atomic outer
+  node, against which the restored percentage resolved to 0. The outer node now takes the
+  percentage and the box 100% of it, as for min/max constraints.

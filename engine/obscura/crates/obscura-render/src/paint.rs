@@ -21539,6 +21539,29 @@ mod tests {
     }
 
     #[test]
+    fn percentage_sizes_inside_inline_flex_under_a_flex_row_resolve() {
+        // rbrowser: under an auto-width flex row, 100% children of a 100%/height:100% inline-flex
+        // inside a fixed 20px box came out 0 wide or 0 tall (Twitch icon SVGs).
+        let svg = r#"<svg id="s" width="24" height="24" viewBox="0 0 24 24"><path d="M10 5a2 2 0 1 1 4 0Z"></path></svg>"#;
+        let div = r#"<div id="s"></div>"#;
+        for (name, wrap, child, inner) in [
+            ("svg", "width:100%;height:100%", "width:100%;height:100%", svg),
+            ("div", "width:100%;height:100%", "width:100%;height:100%", div),
+            ("fixed wrap width", "width:20px;height:100%", "width:100%;height:100%", svg),
+            ("fixed child width", "width:20px;height:100%", "width:20px;height:100%", div),
+        ] {
+            let tree = parse_html(&format!(
+                "<html><head><style>body{{margin:0}}.host{{display:inline-flex}}.fig{{width:20px;height:20px}}\
+                 .wrap{{display:inline-flex;{wrap}}}.wrap>*{{{child}}}</style></head><body><div class=host><div>\
+                 <div class=fig><div class=wrap>{inner}</div></div></div></div></body></html>"
+            ));
+            let laid = crate::dom::layout_dom(&tree, (400.0, 200.0));
+            let rect = laid.rects[&tree.get_element_by_id("s").unwrap()];
+            assert_eq!((rect.width, rect.height), (20.0, 20.0), "{name}");
+        }
+    }
+
+    #[test]
     fn percentage_icon_in_inline_flex_keeps_its_size_across_prepares() {
         // rbrowser: Twitch icon buttons: an inline-flex wrapper with width:100% inside a fixed
         // 20px box, in an auto-width flex row, got 20px or 0px depending on HashMap order.
@@ -21578,10 +21601,9 @@ mod tests {
             .expect("prepared");
             for node in wraps.iter().chain(&svgs) {
                 let rect = prepared.layout.rects[node];
-                seen.push((*node, rect.width, if wraps.contains(node) { rect.height } else { 20.0 }));
+                seen.push((*node, rect.width, rect.height));
             }
         }
-        // The svg's used height stays 0 here (a separate gap), so only its width is checked.
         let bad = |list: &Vec<NodeId>| seen.iter().filter(|(n, w, h)| list.contains(n) && (*w, *h) != (20.0, 20.0)).count();
         assert!(bad(&wraps) + bad(&svgs) == 0, "wraps off {} svgs off {} of {}", bad(&wraps), bad(&svgs), seen.len());
     }
