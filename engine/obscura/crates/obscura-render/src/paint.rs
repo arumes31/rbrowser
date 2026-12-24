@@ -4901,7 +4901,9 @@ fn paint_laid_dom_scrolled(
     // preventing its backgrounds, replaced content, and shaped text from
     // leaking into different global paint phases.
     let mut neg_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>)> = Vec::new();
-    let mut pos_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>)> = Vec::new();
+    // rbrowser: the flag marks a positioned box with z-index auto, whose members paint one by
+    // one and then get their own shaped-text pass.
+    let mut pos_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>, bool)> = Vec::new();
     let mut float_layers: Vec<obscura_dom::tree::NodeId> = Vec::new();
     let mut normal: Vec<obscura_dom::tree::NodeId> = Vec::new();
     let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
@@ -4938,14 +4940,14 @@ fn paint_laid_dom_scrolled(
             }
             // An opacity effect is one atomic paint-order unit. Its internal
             // z-order is resolved while painting its isolated surface.
-            if z.is_some_and(|z| z >= 0) {
-                late_members.extend(sub.iter().copied());
-            }
+            // rbrowser: without a z-index it is a z = 0 stacking context, above in-flow text.
             match z {
                 Some(z) if z < 0 => neg_layers.push((z, vec![nid])),
-                Some(z) => pos_layers.push((z, vec![nid])),
                 None if is_float_root => float_layers.push(nid),
-                None => normal.push(nid),
+                z => {
+                    late_members.extend(sub.iter().copied());
+                    pos_layers.push((z.unwrap_or(0), vec![nid], false));
+                }
             }
         } else if let Some(z) = z {
             let mut sub = vec![nid];
@@ -4957,29 +4959,79 @@ fn paint_laid_dom_scrolled(
                 neg_layers.push((z, vec![nid]));
             } else {
                 late_members.extend(sub.iter().copied());
-                pos_layers.push((z, vec![nid]));
+                pos_layers.push((z, vec![nid], false));
             }
         } else if is_float_root {
             consumed.insert(nid);
             consumed.extend(crate::dom::rendered_descendants(tree, nid));
             float_layers.push(nid);
+        } else if paint_root != Some(nid)
+            && laid.styles.get(&nid).is_some_and(|style| style.position.is_some())
+        {
+            // rbrowser: a positioned box with z-index auto paints with the z = 0 layers, after
+            // the in-flow inline text, as if it made a stacking context (CSS 2 appendix E).
+            // Positioned descendants and real stacking contexts inside it stay in this
+            // context's layers; floats and effect roots inside it paint atomically within it.
+            let mut members = vec![nid];
+            consumed.insert(nid);
+            let mut own_layer = std::collections::HashSet::new();
+            let mut atomic = std::collections::HashSet::new();
+            for member in crate::dom::rendered_descendants(tree, nid) {
+                let parent = crate::dom::rendered_parent(tree, member);
+                if parent.is_some_and(|parent| own_layer.contains(&parent)) {
+                    own_layer.insert(member);
+                    continue;
+                }
+                if parent.is_some_and(|parent| atomic.contains(&parent)) {
+                    atomic.insert(member);
+                    consumed.insert(member);
+                    continue;
+                }
+                let style = laid.styles.get(&member);
+                if style.is_some_and(|style| style.position.is_some() || style.position_fixed || style.position_sticky)
+                    || stacking_z_index(tree, laid, member).is_some()
+                {
+                    own_layer.insert(member);
+                    continue;
+                }
+                members.push(member);
+                consumed.insert(member);
+                if is_effective_float(tree, laid, member)
+                    || style.is_some_and(|style| {
+                        has_authored_transform(style)
+                            || style.opacity.is_some_and(|opacity| opacity.clamp(0.0, 1.0) < 1.0)
+                    })
+                {
+                    atomic.insert(member);
+                }
+            }
+            late_members.extend(members.iter().copied());
+            pos_layers.push((0, members, true));
         } else {
             normal.push(nid);
         }
     }
     neg_layers.sort_by_key(|(z, _)| *z);
-    pos_layers.sort_by_key(|(z, _)| *z);
-    // rbrowser: CSS paints the in-flow inline content of a stacking context before its
-    // positioned layers, so the shaped-text pass runs where the z >= 0 layers start.
-    let text_pass_at = neg_layers.len() + normal.len() + float_layers.len();
-    let mut text_pass_done = false;
-    let paint_order: Vec<obscura_dom::tree::NodeId> = neg_layers
+    pos_layers.sort_by_key(|(z, _, _)| *z);
+    let mut paint_order: Vec<obscura_dom::tree::NodeId> = neg_layers
         .into_iter()
         .flat_map(|(_, sub)| sub)
         .chain(normal)
         .chain(float_layers)
-        .chain(pos_layers.into_iter().flat_map(|(_, sub)| sub))
         .collect();
+    // rbrowser: CSS paints the in-flow inline content of a stacking context before its
+    // positioned layers, so the shaped-text pass runs where the z >= 0 layers start.
+    let text_pass_at = paint_order.len();
+    let mut text_pass_done = false;
+    // Where each z-index auto box's members end, and its text pass runs.
+    let mut member_text_passes: std::collections::VecDeque<(usize, Vec<obscura_dom::tree::NodeId>)> =
+        std::collections::VecDeque::new();
+    for (_, sub, members_paint_text) in pos_layers {
+        paint_order.extend(sub.iter().copied());
+        if members_paint_text {
+            member_text_passes.push_back((paint_order.len(), sub));
+        }
+    }
 
     // Generated boxes are anonymous layout children. ::before paints directly
     // after its host's own box; ::after paints after the host's last DOM
@@ -5036,6 +5088,20 @@ fn paint_laid_dom_scrolled(
     }
 
     for (paint_index, nid) in paint_order.into_iter().enumerate() {
+        while member_text_passes.front().is_some_and(|(at, _)| *at == paint_index) {
+            let (_, members) = member_text_passes.pop_front().unwrap();
+            paint_shaped_inline_text(
+                &members,
+                |nid| svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid),
+                laid,
+                &scroll_state,
+                viewport,
+                &mut overflow_mask_cache,
+                &mut pixmap,
+                raster_scale,
+                print_economy,
+            );
+        }
         if paint_index == text_pass_at {
             text_pass_done = true;
             paint_shaped_inline_text(
@@ -6320,6 +6386,19 @@ fn paint_laid_dom_scrolled(
         }
     }
 
+    for (_, members) in member_text_passes {
+        paint_shaped_inline_text(
+            &members,
+            |nid| svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid),
+            laid,
+            &scroll_state,
+            viewport,
+            &mut overflow_mask_cache,
+            &mut pixmap,
+            raster_scale,
+            print_economy,
+        );
+    }
     if !text_pass_done {
         paint_shaped_inline_text(
             &paint_nodes,
@@ -17774,19 +17853,56 @@ mod tests {
 
     #[test]
     fn positioned_z_index_box_covers_earlier_in_flow_text() {
-        for (text_position, box_position) in [("static", "absolute"), ("relative", "fixed")] {
+        for (text_position, box_position) in [
+            ("static", "position:absolute;z-index:10"),
+            ("relative", "position:fixed;z-index:10"),
+            ("static", "position:absolute"),
+            ("static", "position:relative;margin-top:-60px;opacity:0.99"),
+            ("static", "position:relative;margin-top:-60px;transform:translateX(0)"),
+            ("static", "margin-top:-60px;opacity:0.99"),
+            ("static", "margin-top:-60px;transform:translateX(0)"),
+        ] {
             let tree = parse_html(&format!(
                 r#"<html><body style="margin:0">
                     <div style="position:{text_position};font:20px sans-serif;width:200px;color:black">XXXXXXXX XXXXXXXX</div>
-                    <div style="position:{box_position};z-index:10;left:0;top:0;width:200px;height:60px;background:rgb(0,0,255)"></div>
+                    <div style="{box_position};left:0;top:0;width:200px;height:60px;background:rgb(0,0,255)"></div>
                 </body></html>"#
             ));
             let pixmap = paint_dom(&tree, (220.0, 80.0), None).expect("pixmap");
             let dark = (0..200).flat_map(|x| (0..30).map(move |y| (x, y)))
                 .filter(|&(x, y)| pixmap.pixel(x, y).unwrap().blue() < 128)
                 .count();
-            assert_eq!(dark, 0, "{text_position} text painted over a {box_position} z-index:10 box");
+            assert_eq!(dark, 0, "{text_position} text painted over a {box_position} box");
         }
+    }
+
+    #[test]
+    fn auto_z_index_positioned_box_keeps_descendant_layers_and_floats() {
+        let tree = parse_html(
+            r#"<html><body style="margin:0">
+                <div style="position:relative;width:40px;height:20px;background:red">
+                    <div style="position:absolute;z-index:5;left:0;top:0;width:20px;height:20px;background:lime"></div>
+                    <div style="float:right;width:20px;height:20px;background:rgb(255,255,0)"></div>
+                </div>
+                <div style="position:absolute;z-index:1;left:0;top:0;width:40px;height:20px;background:blue"></div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (60.0, 40.0), None).expect("pixmap");
+        let dropdown = pixmap.pixel(10, 10).unwrap();
+        assert!(dropdown.green() > 240 && dropdown.red() < 20, "z-index:5 inside a z-auto box fell under a z-index:1 sibling: {dropdown:?}");
+        let covered_float = pixmap.pixel(30, 10).unwrap();
+        assert!(covered_float.blue() > 240 && covered_float.red() < 20, "a later z-index:1 box must cover the z-auto box: {covered_float:?}");
+
+        let tree = parse_html(
+            r#"<html><body style="margin:0">
+                <div style="position:relative;width:40px;height:20px;background:red">
+                    <div style="float:right;width:20px;height:20px;background:rgb(255,255,0)"></div>
+                </div>
+            </body></html>"#,
+        );
+        let pixmap = paint_dom(&tree, (60.0, 40.0), None).expect("pixmap");
+        let float = pixmap.pixel(30, 10).unwrap();
+        assert!(float.red() > 240 && float.green() > 240, "float inside a positioned box under its background: {float:?}");
     }
 
     #[test]

@@ -278,6 +278,14 @@ Every change is marked with an `rbrowser:` comment.
   other positioned box with `z-index` >= 0 (seen through a cookie banner on theverge.com).
   CSS paints the in-flow inline content before those layers; the text pass now runs where the
   z >= 0 layers start and skips their subtrees, which paint their own text.
+  Positioned boxes with `z-index: auto` and opacity or transform roots without a z-index now
+  paint with the z = 0 layers too, after that text (CSS 2 appendix E). A positioned
+  `z-index: auto` box is not atomic: positioned descendants and real stacking contexts inside
+  it stay in the outer layers, while its floats and effect roots paint inside it, followed by
+  its own text. Tests cover text under each kind of box, a `z-index: 5` menu inside a
+  `position: relative` wrapper above a later `z-index: 1` sibling, and a float inside a
+  positioned box. amazon.com's delivery-country popover was hidden by later in-flow content
+  before and shows now.
 - **Text with inline edges or text-indent is shaped once per layout** (`inline.rs`
   `shape_with_text_indent`, `vendor/cosmic-text` `BufferLine::split_off`,
   `ShapeLine::split_at_word`): text whose lines carry inline padding, borders, margins or a
