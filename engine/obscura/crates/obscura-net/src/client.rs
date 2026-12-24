@@ -951,11 +951,104 @@ impl BodyReadFailure {
     pub(crate) fn failed(error: ObscuraNetError) -> Self { Self { error, timeout: false } }
 }
 
+/// rbrowser: where a body reader puts what it read: a Vec, or a channel to the task that asked.
+pub(crate) trait BodySink {
+    fn len(&self) -> usize;
+    fn reserve(&mut self, additional: usize);
+    fn push(&mut self, chunk: &[u8]);
+}
+
+impl BodySink for Vec<u8> {
+    fn len(&self) -> usize { Vec::len(self) }
+    fn reserve(&mut self, additional: usize) { self.reserve_exact(additional) }
+    fn push(&mut self, chunk: &[u8]) { self.extend_from_slice(chunk) }
+}
+
+pub(crate) struct ChannelSink {
+    sent: usize,
+    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+}
+
+impl BodySink for ChannelSink {
+    fn len(&self) -> usize { self.sent }
+    fn reserve(&mut self, _additional: usize) {}
+    fn push(&mut self, chunk: &[u8]) {
+        self.sent += chunk.len();
+        let _ = self.tx.send(chunk.to_vec());
+    }
+}
+
+/// rbrowser: test server that sends a 1 MiB chunked body in 64 chunks, 10 ms apart.
+#[cfg(test)]
+pub(crate) fn serve_paced_chunked_body() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = std::io::Read::read(&mut stream, &mut [0u8; 4096]);
+        let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+        stream.set_nodelay(true).unwrap();
+        let mut chunk = format!("{:x}\r\n", 16 * 1024).into_bytes();
+        chunk.extend(std::iter::repeat_n(b'x', 16 * 1024));
+        chunk.extend_from_slice(b"\r\n");
+        for _ in 0..64 {
+            let _ = std::io::Write::write_all(&mut stream, &chunk);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::io::Write::write_all(&mut stream, b"0\r\n\r\n");
+    });
+    port
+}
+
+/// rbrowser: polls `fetch` the way a page thread busy in layout does: a short poll, then 50 ms
+/// of synchronous work. Returns the number of turns. ~15 if the body is read independently.
+#[cfg(test)]
+pub(crate) fn busy_turns_until_done<T>(fetch: impl std::future::Future<Output = T>) -> (usize, T) {
+    // The page thread's own runtime, entered but not driven between polls.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _entered = runtime.enter();
+    let mut fetch = std::pin::pin!(fetch);
+    let mut turns = 0;
+    loop {
+        turns += 1;
+        assert!(turns <= 40, "fetch still unfinished after {turns} busy turns");
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        if let std::task::Poll::Ready(result) = fetch.as_mut().poll(&mut cx) {
+            return (turns, result);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// rbrowser: runs a body reader on the network runtime and appends each chunk to `body` as it
+/// arrives. hyper reads an HTTP/1.1 body only as fast as its consumer polls, and the consumer is
+/// often the page thread, busy with script and layout. A cancelled read keeps what arrived.
+pub(crate) async fn read_body_on_net_runtime<Fut>(
+    body: &mut Vec<u8>,
+    read: impl FnOnce(ChannelSink) -> Fut,
+) -> Result<(), BodyReadFailure>
+where
+    Fut: std::future::Future<Output = Result<(), BodyReadFailure>> + Send + 'static,
+{
+    struct AbortOnDrop(tokio::task::JoinHandle<Result<(), BodyReadFailure>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) { self.0.abort(); }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut task = AbortOnDrop(net_runtime().spawn(read(ChannelSink { sent: 0, tx })));
+    while let Some(chunk) = rx.recv().await {
+        body.extend_from_slice(&chunk);
+    }
+    (&mut task.0).await.unwrap_or_else(|error| {
+        Err(BodyReadFailure::failed(ObscuraNetError::Network(format!("body task failed: {error}"))))
+    })
+}
+
 async fn read_reqwest_body_into(
     mut response: reqwest::Response,
     url: &Url,
     limit: usize,
-    body: &mut Vec<u8>,
+    body: &mut impl BodySink,
 ) -> Result<(), BodyReadFailure> {
     reject_oversized_content_length(response.headers(), url, limit).map_err(BodyReadFailure::failed)?;
     let capacity = response
@@ -963,7 +1056,7 @@ async fn read_reqwest_body_into(
         .and_then(|length| usize::try_from(length).ok())
         .unwrap_or(0)
         .min(limit);
-    body.reserve_exact(capacity);
+    body.reserve(capacity);
     // rbrowser: a body that ends when the connection closes (HTTP/1.0 or `Connection: close`, no
     // length, not chunked) is complete even if the server skips TLS close_notify, as in Chrome
     // (cmjornal.pt failed). shortcut: reqwest drops Content-Length of a body it decompresses, so
@@ -989,7 +1082,7 @@ async fn read_reqwest_body_into(
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(BodyReadFailure::failed(response_too_large(url, limit)));
         }
-        body.extend_from_slice(&chunk);
+        body.push(&chunk);
     }
     Ok(())
 }
@@ -1004,6 +1097,22 @@ fn is_unclean_tls_eof(error: &(dyn std::error::Error + 'static)) -> bool {
         cause = error.source();
     }
     false
+}
+
+#[cfg(test)]
+mod body_on_net_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn document_body_keeps_reading_while_the_page_thread_is_busy() {
+        let port = serve_paced_chunked_body();
+        let mut client = ObscuraHttpClient::new();
+        client.allow_private_network = true;
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let (turns, response) = busy_turns_until_done(client.fetch(&url));
+        assert_eq!(response.unwrap().body.len(), 64 * 16 * 1024);
+        assert!(turns <= 30, "{turns} turns");
+    }
 }
 
 #[cfg(test)]
@@ -2021,10 +2130,14 @@ impl ObscuraHttpClient {
             };
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
             // The body stays on this task: a cancelled navigation keeps what arrived (partial
-            // documents). The connection itself runs on the network runtime.
+            // documents). The connection and the reading run on the network runtime.
             let read = {
                 let response = captured.get_mut();
-                read_reqwest_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
+                let (url, limit) = (response.url.clone(), request.max_response_bytes);
+                read_body_on_net_runtime(&mut response.body, move |mut sink| async move {
+                    read_reqwest_body_into(resp, &url, limit, &mut sink).await
+                })
+                .await
             };
             if let Err(failure) = read {
                 captured.failed(failure.timeout);

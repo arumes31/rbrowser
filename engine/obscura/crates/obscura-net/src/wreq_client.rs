@@ -136,7 +136,7 @@ async fn read_wreq_body_into(
     response: wreq::Response,
     url: &Url,
     limit: usize,
-    body: &mut Vec<u8>,
+    body: &mut impl crate::client::BodySink,
 ) -> Result<(), BodyReadFailure> {
     if response
         .headers()
@@ -155,7 +155,7 @@ async fn read_wreq_body_into(
         .min(limit);
     let stream = response.bytes_stream();
     futures_util::pin_mut!(stream);
-    body.reserve_exact(capacity);
+    body.reserve(capacity);
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             BodyReadFailure {
@@ -166,7 +166,7 @@ async fn read_wreq_body_into(
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(BodyReadFailure::failed(response_too_large(url, limit)));
         }
-        body.extend_from_slice(&chunk);
+        body.push(&chunk);
     }
     Ok(())
 }
@@ -789,9 +789,14 @@ impl StealthHttpClient {
                 redirected_from: redirects,
             };
             let mut captured = document_request.response(response, method.as_str(), referer.as_deref().unwrap_or(""));
+            // rbrowser: read on the network runtime, appended here (see read_body_on_net_runtime).
             let read = {
                 let response = captured.get_mut();
-                read_wreq_body_into(resp, &response.url, request.max_response_bytes, &mut response.body).await
+                let (url, limit) = (response.url.clone(), request.max_response_bytes);
+                crate::client::read_body_on_net_runtime(&mut response.body, move |mut sink| async move {
+                    read_wreq_body_into(resp, &url, limit, &mut sink).await
+                })
+                .await
             };
             if let Err(failure) = read {
                 captured.failed(failure.timeout);
@@ -1531,6 +1536,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         };
         assert_eq!(bytes.len(), 64 * 16 * 1024);
+    }
+
+    #[test]
+    fn stealth_document_body_keeps_reading_while_the_page_thread_is_busy() {
+        let port = crate::client::serve_paced_chunked_body();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let (turns, response) = crate::client::busy_turns_until_done(client.fetch(&url));
+        assert_eq!(response.unwrap().body.len(), 64 * 16 * 1024);
+        assert!(turns <= 30, "{turns} turns");
     }
 
     #[tokio::test]
