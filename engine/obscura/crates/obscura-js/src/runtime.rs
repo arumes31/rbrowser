@@ -25621,6 +25621,22 @@ mod tests {
     }
 
     #[test]
+    fn link_href_reflects_the_resolved_url() {
+        let mut rt = setup_runtime_at_deep_url(
+            r#"<html><head><link id="a" rel="stylesheet" href="/s/a.css">
+                <link id="b" rel="preconnect" href="//cdn.example.net/x">
+                <link id="c" rel="icon" href="icon.png"><link id="d" rel="icon"></head><body></body></html>"#,
+        );
+        let hrefs = rt
+            .evaluate("['a','b','c','d'].map(id => document.getElementById(id).href).join(' ')")
+            .unwrap();
+        assert_eq!(
+            hrefs.as_str().unwrap(),
+            "http://example.com/s/a.css http://cdn.example.net/x http://example.com/deep/icon.png "
+        );
+    }
+
+    #[test]
     fn the_first_base_with_an_href_wins() {
         // Tree order, and a <base> without href does not count.
         let mut rt = setup_runtime_at_deep_url(

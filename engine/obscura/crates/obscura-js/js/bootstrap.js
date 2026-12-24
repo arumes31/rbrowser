@@ -5571,7 +5571,9 @@ class Element extends Node {
       if (!this._svgHref) this._svgHref = new SVGAnimatedString(this, "href", "xlink:href");
       return this._svgHref;
     }
-    if (ln === 'a' || ln === 'area') {
+    // rbrowser: link.href reflects a URL too (HTMLLinkElement); pages read it to find their own
+    // stylesheets and preload targets.
+    if (ln === 'a' || ln === 'area' || ln === 'link') {
       const raw = _attr('getAttribute', this, 'href');
       if (raw === null) return '';
       // Legacy-charset document: href must reflect the encoding-override query.
