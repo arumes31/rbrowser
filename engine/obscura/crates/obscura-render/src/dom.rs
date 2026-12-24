@@ -3429,10 +3429,10 @@ fn add_rule_subject_subtrees(
     rule_orders: &[usize],
     dirty: &mut HashSet<NodeId>,
 ) {
-    if rule_orders.iter().any(|order| map.rule_subject_may_match(*order, tree, root).is_none()) {
+    let Some(filter) = map.rule_subject_filter(rule_orders) else {
         add_style_subtree(tree, root, dirty);
         return;
-    }
+    };
     let mut covered = HashSet::new();
     for node in tree.descendants(root) {
         let parent = tree.with_node(node, |node| node.parent).flatten();
@@ -3440,7 +3440,7 @@ fn add_rule_subject_subtrees(
             covered.insert(node);
             continue;
         }
-        if rule_orders.iter().any(|order| map.rule_subject_may_match(*order, tree, node) == Some(true)) {
+        if filter.may_match(tree, node) {
             add_style_subtree(tree, node, dirty);
             covered.insert(node);
         }
@@ -4282,7 +4282,15 @@ fn retained_style_plan(
             return RetainedStylePlan::Full;
         }
         let mut dependencies = Vec::new();
-        dependencies.extend_from_slice(map.attribute_dependencies(&name));
+        dependencies.extend(map.attribute_dependencies(&name).iter().copied().filter(|dependency| {
+            dependency.reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE)
+                || !map.attribute_change_keeps_rule_match(
+                    dependency.rule_order,
+                    &name,
+                    mutation.old_value.as_deref(),
+                    mutation.new_value.as_deref(),
+                )
+        }));
         if name == "id" {
             if let Some(old) = mutation.old_value.as_deref() {
                 dependencies.extend_from_slice(map.id_dependencies(old));
@@ -4322,7 +4330,7 @@ fn retained_style_plan(
         }
 
         let mut relational_rules = Vec::new();
-        let mut descendant_rules = Vec::new();
+        let mut descendant_rules = std::collections::BTreeSet::new();
         for dependency in dependencies {
             let reaches = dependency.reaches;
             if reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE) {
@@ -4335,14 +4343,14 @@ fn retained_style_plan(
             if reaches.contains(crate::css::InvalidationReaches::SELF) {
                 add_style_subtree(tree, mutation.node, &mut dirty);
             } else if reaches.contains(crate::css::InvalidationReaches::DESCENDANTS) {
-                descendant_rules.push(dependency.rule_order);
+                descendant_rules.insert(dependency.rule_order);
             }
             if reaches.contains(crate::css::InvalidationReaches::SIBLINGS) {
                 add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
             }
         }
         if !descendant_rules.is_empty() {
-            add_rule_subject_subtrees(tree, map, mutation.node, &descendant_rules, &mut dirty);
+            add_rule_subject_subtrees(tree, map, mutation.node, &descendant_rules.into_iter().collect::<Vec<_>>(), &mut dirty);
         }
         if !relational_rules.is_empty()
             && !add_relational_attribute_invalidation(tree, map, mutation.node, &mutation.name, &relational_rules, &mut dirty)
@@ -21091,6 +21099,46 @@ mod tests {
         let y = tree.get_element_by_id("y").unwrap();
         assert!(dirty.contains(&y));
         assert_eq!(dirty.iter().filter(|node| tree.with_node(**node, |n| n.is_element()).unwrap_or(false)).count(), 4, "html, body, player and .y");
+    }
+
+    #[test]
+    fn attribute_changes_skip_rules_whose_conditions_keep_their_result() {
+        let tree = parse_html(
+            r#"<style>.box[class$=end]{width:5px}.box[title^=a]{content:attr(title)}</style><div id=box class="box x end"><i id=inner></i></div>"#,
+        );
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let node = tree.get_element_by_id("box").unwrap();
+        let inner = tree.get_element_by_id("inner").unwrap();
+        let plan = |name: &str, old: &str, new: &str| {
+            tree.with_node_mut(node, |element| element.set_attribute(name, new.into()));
+            let mutation = AttributeStyleMutation { node, name: name.into(), old_value: Some(old.into()), new_value: Some(new.into()) };
+            let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+                panic!("full plan");
+            };
+            dirty.contains(&inner)
+        };
+        assert!(!plan("class", "box x end", "box y end"));
+        assert!(plan("class", "box y end", "box y end2"));
+        // attr() reads the value itself, so the unchanged `^=a` result does not keep the rule.
+        assert!(plan("title", "ab", "ac"));
+    }
+
+    #[test]
+    fn descendant_rule_subject_keys_follow_quirks_and_tag_case() {
+        let tree = parse_html(
+            r#"<style>.on .Leaf{width:5px}.on SPAN{width:6px}</style><section id=scope><i id=leaf class=leaf></i><span id=span></span><b id=other></b></section>"#,
+        );
+        tree.set_quirks(true);
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let scope = tree.get_element_by_id("scope").unwrap();
+        tree.with_node_mut(scope, |node| node.set_attribute("class", "on".into()));
+        let mutation = AttributeStyleMutation { node: scope, name: "class".into(), old_value: None, new_value: Some("on".into()) };
+        let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+            panic!("full plan");
+        };
+        let id = |name: &str| tree.get_element_by_id(name).unwrap();
+        assert!(dirty.contains(&id("leaf")) && dirty.contains(&id("span")));
+        assert!(!dirty.contains(&id("other")));
     }
 
     #[test]

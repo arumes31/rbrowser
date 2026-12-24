@@ -296,8 +296,11 @@ pub struct InvalidationMap {
     /// rbrowser: while noting the arguments of `X:not(...)`, `:is()` or `:where()`, the key of the
     /// element X; a `:has()` in the subject compound of an argument is anchored at that element.
     inherited_anchor_key: Option<RelationalSelectorKey>,
-    /// rbrowser: per rule, the plain keys of each selector's subject compound; None when one has none.
-    rule_subject_keys: HashMap<usize, Option<Vec<Vec<RelationalSelectorKey>>>>,
+    /// rbrowser: each rule's selector text; subject keys and attribute conditions are read from it on
+    /// first use, so parsing pays only for the copy.
+    rule_selectors: HashMap<usize, RuleSelectorFacts>,
+    /// rbrowser: (rule, lowercased attribute) pairs whose declarations read the attribute via `attr()`.
+    declaration_attribute_reads: std::collections::HashSet<(usize, String)>,
     adjacent_sibling_selectors: bool,
     general_sibling_selectors: bool,
     unkeyed_sibling_selectors: bool,
@@ -360,11 +363,61 @@ impl InvalidationMap {
         !self.unkeyed_relational_rule_orders.is_empty()
     }
 
-    /// rbrowser: whether `node` can be a subject of the rule at `rule_order`: it must show every plain
-    /// key of one selector's subject compound. None when the rule has a subject without plain keys.
-    pub(crate) fn rule_subject_may_match(&self, rule_order: usize, tree: &DomTree, node: NodeId) -> Option<bool> {
-        let subjects = self.rule_subject_keys.get(&rule_order)?.as_ref()?;
-        Some(subjects.iter().any(|keys| keys.iter().all(|key| relational_key_shown(key, tree, node))))
+    /// rbrowser: whether changing `attribute` from `old` to `new` leaves every condition the rule at
+    /// `rule_order` places on that attribute with the same result, so no element's match can change.
+    pub(crate) fn attribute_change_keeps_rule_match(
+        &self,
+        rule_order: usize,
+        attribute: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+    ) -> bool {
+        let attribute = attribute.to_ascii_lowercase();
+        if self.declaration_attribute_reads.contains(&(rule_order, attribute.clone())) {
+            return false;
+        }
+        self.rule_selectors.get(&rule_order).is_some_and(|facts| {
+            facts
+                .attribute_conditions
+                .get_or_init(|| rule_attribute_conditions(&facts.text))
+                .get(&attribute)
+                .and_then(Option::as_ref)
+                .is_some_and(|conditions| conditions.iter().all(|condition| condition.same_result(old, new)))
+        })
+    }
+
+    /// rbrowser: the subject compounds of the rules at `rule_orders`, bucketed by one key each, so a
+    /// descendant checks only subjects it carries a key of. None when a rule has a subject without
+    /// plain keys.
+    pub(crate) fn rule_subject_filter(&self, rule_orders: &[usize]) -> Option<RuleSubjectFilter<'_>> {
+        let mut filter = RuleSubjectFilter::default();
+        for order in rule_orders {
+            let facts = self.rule_selectors.get(order)?;
+            for keys in facts.subjects.get_or_init(|| rule_subject_plain_keys(&facts.text)).as_ref()? {
+                // Bucket names are lowercased; the exact check runs in `may_match`.
+                let bucket = keys
+                    .iter()
+                    .find(|key| matches!(key, RelationalSelectorKey::Id(_)))
+                    .or_else(|| keys.iter().find(|key| matches!(key, RelationalSelectorKey::Class(_))))
+                    .or_else(|| keys.iter().find(|key| matches!(key, RelationalSelectorKey::Attribute(_))))
+                    .or(keys.first())?;
+                let (RelationalSelectorKey::Id(name)
+                | RelationalSelectorKey::Class(name)
+                | RelationalSelectorKey::Attribute(name)
+                | RelationalSelectorKey::LocalName(name)) = bucket;
+                let index = match bucket {
+                    RelationalSelectorKey::Id(_) => 0,
+                    RelationalSelectorKey::Class(_) => 1,
+                    RelationalSelectorKey::Attribute(_) => 2,
+                    RelationalSelectorKey::LocalName(_) => 3,
+                };
+                let subjects = filter.buckets[index].entry(name.to_ascii_lowercase()).or_default();
+                if !subjects.contains(&keys) {
+                    subjects.push(keys);
+                }
+            }
+        }
+        Some(filter)
     }
 
     pub(crate) fn relational_invalidations(&self) -> &[RelationalInvalidation] {
@@ -1026,6 +1079,226 @@ fn collect_relational_selector_keys(
 }
 
 /// rbrowser: whether `node` shows `key`, comparing attribute names case-insensitively.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RuleSelectorFacts {
+    text: String,
+    subjects: std::sync::OnceLock<Option<Vec<Vec<RelationalSelectorKey>>>>,
+    attribute_conditions: std::sync::OnceLock<HashMap<String, Option<Vec<AttributeCondition>>>>,
+}
+
+/// rbrowser: a rule's attribute conditions by attribute name; a name is None when one of its
+/// conditions cannot be read, and every name is None when a bracket cannot be closed.
+fn rule_attribute_conditions(selector: &str) -> HashMap<String, Option<Vec<AttributeCondition>>> {
+    let mut unreadable = false;
+    let mut conditions = HashMap::<String, Option<Vec<AttributeCondition>>>::new();
+    for (name, condition) in selector_attribute_conditions(selector) {
+        if name.is_empty() {
+            unreadable = true;
+            continue;
+        }
+        let entry = conditions.entry(name).or_insert_with(|| Some(Vec::new()));
+        match (entry.as_mut(), condition) {
+            (Some(list), Some(condition)) => list.push(condition),
+            _ => *entry = None,
+        }
+    }
+    if unreadable {
+        conditions.values_mut().for_each(|entry| *entry = None);
+    }
+    conditions
+}
+
+/// rbrowser: one `[name op value flag]` selector condition, for `attribute_change_keeps_rule_match`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttributeCondition {
+    /// None for presence (`[name]`); otherwise the operator's first char (`=`, `~`, `|`, `^`, `$`, `*`).
+    operator: Option<char>,
+    value: String,
+    /// Some(true) for `i`, Some(false) for `s`, None when HTML decides the case rule.
+    case_insensitive: Option<bool>,
+}
+
+impl AttributeCondition {
+    fn matches(&self, value: Option<&str>, case_insensitive: bool) -> bool {
+        let Some(value) = value else {
+            return false;
+        };
+        let Some(operator) = self.operator else {
+            return true;
+        };
+        let (value, expected) = if case_insensitive {
+            (value.to_ascii_lowercase(), self.value.to_ascii_lowercase())
+        } else {
+            (value.to_string(), self.value.clone())
+        };
+        match operator {
+            '=' => value == expected,
+            '~' => value.split_whitespace().any(|item| item == expected),
+            '|' => value == expected || value.strip_prefix(expected.as_str()).is_some_and(|rest| rest.starts_with('-')),
+            '^' => value.starts_with(expected.as_str()),
+            '$' => value.ends_with(expected.as_str()),
+            _ => value.contains(expected.as_str()),
+        }
+    }
+
+    fn same_result(&self, old: Option<&str>, new: Option<&str>) -> bool {
+        match self.case_insensitive {
+            Some(flag) => self.matches(old, flag) == self.matches(new, flag),
+            None => [false, true].into_iter().all(|flag| self.matches(old, flag) == self.matches(new, flag)),
+        }
+    }
+}
+
+/// rbrowser: every attribute condition in `selector`, by lowercased attribute name. A condition that
+/// cannot be read makes its name None; values that the matcher treats as never matching (empty
+/// substring values, `~=` with whitespace) or that hold escapes are None too.
+fn selector_attribute_conditions(selector: &str) -> Vec<(String, Option<AttributeCondition>)> {
+    let chars = selector.chars().collect::<Vec<_>>();
+    let mut found = Vec::new();
+    let mut index = 0usize;
+    let mut quote = None;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' {
+            index += 2;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            index += 1;
+            continue;
+        }
+        if ch != '[' {
+            index += 1;
+            continue;
+        }
+        let Some(close) = matching_delimiter(&chars, index, '[', ']') else {
+            found.push((String::new(), None));
+            break;
+        };
+        let mut cursor = index + 1;
+        let skip_space = |cursor: &mut usize| {
+            while chars.get(*cursor).is_some_and(|ch| ch.is_whitespace()) {
+                *cursor += 1;
+            }
+        };
+        skip_space(&mut cursor);
+        if matches!(chars.get(cursor), Some('*') | Some('|')) && chars.get(cursor + 1) != Some(&'=') {
+            cursor += 1;
+            if chars.get(cursor) == Some(&'|') {
+                cursor += 1;
+            }
+        }
+        let (first, first_end) = consume_css_identifier(&chars, cursor);
+        let (name, name_end) = if chars.get(first_end) == Some(&'|') && chars.get(first_end + 1) != Some(&'=') {
+            consume_css_identifier(&chars, first_end + 1)
+        } else {
+            (first, first_end)
+        };
+        let name = name.to_ascii_lowercase();
+        let raw = chars[cursor..name_end.min(close)].iter().collect::<String>();
+        cursor = name_end;
+        skip_space(&mut cursor);
+        let condition = (|| {
+            if name.is_empty() || raw.contains('\\') || cursor > close {
+                return None;
+            }
+            if cursor == close {
+                return Some(AttributeCondition { operator: None, value: String::new(), case_insensitive: None });
+            }
+            let operator = match (chars.get(cursor)?, chars.get(cursor + 1)?) {
+                ('=', _) => '=',
+                (op @ ('~' | '|' | '^' | '$' | '*'), '=') => *op,
+                _ => return None,
+            };
+            cursor += if operator == '=' { 1 } else { 2 };
+            skip_space(&mut cursor);
+            let value = match chars.get(cursor)? {
+                delimiter @ ('"' | '\'') => {
+                    let end = (cursor + 1..close).find(|at| chars[*at] == *delimiter)?;
+                    let value = chars[cursor + 1..end].iter().collect::<String>();
+                    cursor = end + 1;
+                    value
+                }
+                _ => {
+                    let (value, end) = consume_css_identifier(&chars, cursor);
+                    if chars[cursor..end].contains(&'\\') {
+                        return None;
+                    }
+                    cursor = end;
+                    value
+                }
+            };
+            if value.contains('\\')
+                || (value.is_empty() && operator != '=' && operator != '|')
+                || (operator == '~' && value.contains(char::is_whitespace))
+            {
+                return None;
+            }
+            skip_space(&mut cursor);
+            let case_insensitive = match chars.get(cursor) {
+                Some('i' | 'I') => Some(true),
+                Some('s' | 'S') => Some(false),
+                _ => None,
+            };
+            if case_insensitive.is_some() {
+                cursor += 1;
+                skip_space(&mut cursor);
+            }
+            (cursor == close).then_some(AttributeCondition { operator: Some(operator), value, case_insensitive })
+        })();
+        found.push((name, condition));
+        index = close + 1;
+    }
+    found
+}
+
+/// rbrowser: see `InvalidationMap::rule_subject_filter`. Buckets: id, class, attribute, local name.
+#[derive(Default)]
+pub(crate) struct RuleSubjectFilter<'a> {
+    buckets: [HashMap<String, Vec<&'a Vec<RelationalSelectorKey>>>; 4],
+}
+
+impl RuleSubjectFilter<'_> {
+    /// Whether `node` shows every plain key of one recorded subject compound.
+    pub(crate) fn may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+        let Some(names) = tree.with_node(node, |node| {
+            let element = node.as_element()?;
+            let lower = |value: &str| value.to_ascii_lowercase();
+            Some((
+                node.get_attribute("id").map(lower),
+                node.get_attribute("class")
+                    .map(|classes| classes.split_whitespace().map(lower).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                node.attrs()
+                    .map(|attrs| attrs.iter().map(|attribute| lower(attribute.name.local.as_ref())).collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                lower(element.local.as_ref()),
+            ))
+        })
+        .flatten() else {
+            return false;
+        };
+        let (id, classes, attributes, local) = names;
+        let check = |bucket: &HashMap<String, Vec<&Vec<RelationalSelectorKey>>>, name: &str| {
+            bucket.get(name).is_some_and(|subjects| {
+                subjects.iter().any(|keys| keys.iter().all(|key| relational_key_shown(key, tree, node)))
+            })
+        };
+        id.as_deref().is_some_and(|id| check(&self.buckets[0], id))
+            || classes.iter().any(|class| check(&self.buckets[1], class))
+            || attributes.iter().any(|attribute| check(&self.buckets[2], attribute))
+            || check(&self.buckets[3], &local)
+    }
+}
+
 fn relational_key_shown(key: &RelationalSelectorKey, tree: &DomTree, node: NodeId) -> bool {
     match key {
         RelationalSelectorKey::Attribute(expected) => tree.borrow_node(node).is_some_and(|node| {
@@ -1733,22 +2006,14 @@ fn note_selector_for_invalidation(
     selector: &str,
     rule_order: usize,
 ) {
-    let subjects = rule_subject_plain_keys(selector);
-    match map.rule_subject_keys.entry(rule_order) {
-        std::collections::hash_map::Entry::Occupied(mut entry) => {
-            let merged = match (entry.get_mut().take(), subjects) {
-                (Some(mut known), Some(more)) => {
-                    known.extend(more);
-                    Some(known)
-                }
-                _ => None,
-            };
-            *entry.get_mut() = merged;
-        }
-        std::collections::hash_map::Entry::Vacant(entry) => {
-            entry.insert(subjects);
-        }
+    // A second selector for the same rule joins the list; facts read before are dropped.
+    let facts = map.rule_selectors.entry(rule_order).or_default();
+    if !facts.text.is_empty() {
+        facts.text.push_str(", ");
     }
+    facts.text.push_str(selector);
+    facts.subjects = Default::default();
+    facts.attribute_conditions = Default::default();
     note_selector_dependencies(
         map,
         selector,
@@ -1856,6 +2121,7 @@ fn note_declaration_attribute_dependencies(
             map.dynamic_attribute_reads = true;
         }
         if !attribute.is_empty() && name_end <= close {
+            map.declaration_attribute_reads.insert((rule_order, attribute.to_ascii_lowercase()));
             map.push_attribute(attribute, rule_order, InvalidationReaches::SELF);
         }
         index = close + 1;
@@ -8509,6 +8775,32 @@ mod tests {
     }
 
     #[test]
+    fn attribute_conditions_keep_a_rule_when_old_and_new_values_agree() {
+        let read = |selector: &str| selector_attribute_conditions(selector);
+        let condition = |selector: &str| read(selector).pop().and_then(|(_, condition)| condition).unwrap();
+        let suffix = condition(".a [class$=end]");
+        assert!(suffix.same_result(Some("x end"), Some("y end")));
+        assert!(!suffix.same_result(Some("x end"), Some("x end2")));
+        assert!(!suffix.same_result(None, Some("end")));
+        let presence = condition("[hidden]");
+        assert!(presence.same_result(Some(""), Some("until-found")) && !presence.same_result(None, Some("")));
+        let word = condition("[class~='on']");
+        assert!(word.same_result(Some("on a"), Some("b on")) && !word.same_result(Some("on"), Some("one")));
+        let dash = condition("[lang|=en]");
+        assert!(dash.same_result(Some("en-US"), Some("en")) && !dash.same_result(Some("en"), Some("eng")));
+        // Without a flag the HTML case rule decides, so both readings must agree.
+        let exact = condition("[type=Text]");
+        assert!(!exact.same_result(Some("Text"), Some("text")));
+        assert!(!exact.same_result(Some("foo"), Some("TEXT")));
+        assert!(condition("[type=Text i]").same_result(Some("Text"), Some("TEXT")));
+        assert_eq!(read(":is([data-x^=a], [title*=\"]\"]) [data-y]").iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["data-x", "title", "data-y"]);
+        for unreadable in ["[data-x^='']", "[class~='a b']", "[data-x=a\\62]", "[data-x=a b]"] {
+            assert_eq!(read(unreadable).pop().unwrap().1, None, "{unreadable}");
+        }
+        assert_eq!(read("[svg|href=a]").pop().unwrap().0, "href");
+    }
+
+    #[test]
     fn rule_subject_keys_come_from_each_selectors_last_compound() {
         assert_eq!(
             rule_subject_plain_keys(".a .b.c, .x > span"),
@@ -8516,6 +8808,15 @@ mod tests {
                 vec![RelationalSelectorKey::Class("b".into()), RelationalSelectorKey::Class("c".into())],
                 vec![RelationalSelectorKey::LocalName("span".into())],
             ])
+        );
+        let class = |name: &str| vec![vec![RelationalSelectorKey::Class(name.into())]];
+        assert_eq!(rule_subject_plain_keys(".dark .md\\:flex"), Some(class("md:flex")));
+        assert_eq!(rule_subject_plain_keys(".dark .w-1\\/2"), Some(class("w-1/2")));
+        assert_eq!(rule_subject_plain_keys(".dark .p-1\\.5"), Some(class("p-1.5")));
+        assert_eq!(rule_subject_plain_keys(".dark .\\32xl\\:grid"), Some(class("2xl:grid")));
+        assert_eq!(
+            rule_subject_plain_keys(".a [title=\"x.y#z\"]"),
+            Some(vec![vec![RelationalSelectorKey::Attribute("title".into())]])
         );
         for none in [".a *", ".a :is(.b)", ".a, .b > *", ".host::part(label)", ":host(.a) .b", ".a ::slotted(.b)"] {
             assert_eq!(rule_subject_plain_keys(none), None, "{none}");

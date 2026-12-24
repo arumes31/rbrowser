@@ -321,6 +321,17 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Attribute changes skip rules whose attribute conditions keep their result** (`css.rs`
+  `InvalidationMap::attribute_change_keeps_rule_match`, `selector_attribute_conditions`): a rule with
+  `[class$=x]` or `[class*=x]` restyled the whole subtree of every element whose class changed. Each
+  `[name op value flag]` condition of the rule is now evaluated on the old and the new value; when all
+  agree, the dependency is dropped. Without an `i`/`s` flag both case readings must agree, and
+  conditions with escapes, empty substring values or unreadable brackets keep the dependency, as does
+  any `attr()` read of that attribute in the rule's declarations. Subject keys and attribute
+  conditions are read lazily from the stored selector text, so stylesheet parsing does not pay for
+  them, and duplicate rule orders are merged before descendants are checked against subjects bucketed
+  by one key. YouTube planning cycles fell from about 0.7-1.1 G to 0.16-0.37 G per 30 s; the
+  retained-vs-full oracle on every prepare stayed equal on YouTube (67) and Twitch (92).
 - **Attribute changes restyle only descendants that can be a rule's subject** (`dom.rs`
   `add_rule_subject_subtrees`, `css.rs` `InvalidationMap::rule_subject_may_match`): a dependency that
   reaches descendants (`.a .b` when class `a` changes) restyled the changed element's whole subtree.
