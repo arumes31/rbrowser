@@ -3422,12 +3422,21 @@ impl StylesheetDelta {
         let back = old[front..].iter().rev().zip(new[front..].iter().rev())
             .take_while(|(a, b)| a == b).count();
         let (old_mid, new_mid) = (&old[front..old.len() - back], &new[front..new.len() - back]);
-        if old_mid.len() > 1 || new_mid.len() > 1 {
-            return Err(format!("sources-changed old={} new={}", old_mid.len(), new_mid.len()));
-        }
-        let a = old_mid.first().map_or("", String::as_str);
-        let b = new_mid.first().map_or("", String::as_str);
-        let (old_text, new_text) = changed_rule_region(a, b).ok_or("unbalanced")?;
+        // rbrowser: one changed source is cut to its differing region first; several (style
+        // elements inserted between others) are compared whole, each balanced on its own.
+        let (old_text, new_text) = if old_mid.len() <= 1 && new_mid.len() <= 1 {
+            let a = old_mid.first().map_or("", String::as_str);
+            let b = new_mid.first().map_or("", String::as_str);
+            let (old_text, new_text) = changed_rule_region(a, b).ok_or("unbalanced")?;
+            rule_sequence_delta(old_text, new_text).ok_or("unbalanced")?
+        } else {
+            let join = |mid: &[String]| {
+                mid.iter().all(|source| !top_level_rule_boundaries(source).is_empty()).then(|| mid.join("\n"))
+            };
+            rule_sequence_delta(&join(old_mid).ok_or("unbalanced")?, &join(new_mid).ok_or("unbalanced")?)
+                .ok_or("unbalanced")?
+        };
+        let (old_text, new_text) = (old_text.as_str(), new_text.as_str());
         const MAX_DELTA_BYTES: usize = 256 * 1024;
         if old_text.len() + new_text.len() > MAX_DELTA_BYTES {
             return Err(format!("large {}", old_text.len() + new_text.len()));
@@ -3510,6 +3519,45 @@ fn top_level_rule_boundaries(css: &str) -> Vec<usize> {
         boundaries.push(css.len());
     }
     boundaries
+}
+
+/// rbrowser: the top-level rules of `a` and `b` outside one common in-order subsequence, as
+/// (removed, added) texts. Rules kept in order keep their relative cascade order, so only elements
+/// a listed rule matches can change; a moved rule is listed on both sides. Pages that insert rules
+/// at several places (styled-components groups) change a few rules inside a long differing region.
+fn rule_sequence_delta(a: &str, b: &str) -> Option<(String, String)> {
+    fn rules(css: &str) -> Option<Vec<&str>> {
+        let bounds = top_level_rule_boundaries(css);
+        (!bounds.is_empty()).then(|| {
+            bounds.windows(2).map(|pair| css[pair[0]..pair[1]].trim()).filter(|rule| !rule.is_empty()).collect()
+        })
+    }
+    let (old, new) = (rules(a)?, rules(b)?);
+    // Occurrences of each rule in new[j..].
+    let mut ahead = HashMap::<&str, usize>::new();
+    for rule in &new {
+        *ahead.entry(rule).or_default() += 1;
+    }
+    let (mut removed, mut added) = (Vec::new(), Vec::new());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        if i < old.len() && j < new.len() && old[i] == new[j] {
+            *ahead.get_mut(new[j])? -= 1;
+            i += 1;
+            j += 1;
+        } else if i < old.len() && ahead.get(old[i]).copied().unwrap_or(0) == 0 {
+            removed.push(old[i]);
+            i += 1;
+        } else if j < new.len() {
+            *ahead.get_mut(new[j])? -= 1;
+            added.push(new[j]);
+            j += 1;
+        } else {
+            removed.push(old[i]);
+            i += 1;
+        }
+    }
+    Some((removed.join("\n"), added.join("\n")))
 }
 
 /// rbrowser: the differing middle of two sheets, widened to whole top-level rules on both sides.
@@ -9124,6 +9172,35 @@ mod tests {
             Some((".a{content:\"}\"}", ".a{content:\"}}\"}")));
         assert_eq!(changed_rule_region(".a{", ".a{x:1}"), None);
         assert_eq!(changed_rule_region(".a{x:1}", ".n{y:2}\n.a{x:1}"), Some(("", ".n{y:2}\n")));
+    }
+
+    #[test]
+    fn rule_sequence_delta_lists_rules_outside_the_kept_order() {
+        let delta = |a: &str, b: &str| rule_sequence_delta(a, b).unwrap();
+        assert_eq!(delta(".a{}.b{}.c{}", ".a{}.x{}.b{}\n.c{}.y{}"), (String::new(), ".x{}\n.y{}".into()));
+        assert_eq!(delta(".a{}.b{}.c{}", ".a{}.c{}"), (".b{}".into(), String::new()));
+        // A moved rule changes its order against the others, so it is listed on both sides.
+        assert_eq!(delta(".a{}.b{}", ".b{}.a{}"), (".b{}".into(), ".b{}".into()));
+        assert_eq!(delta(".a{}.a{}", ".a{}.n{}.a{}.a{}"), (String::new(), ".n{}\n.a{}".into()));
+        assert_eq!(rule_sequence_delta(".a{", ".a{}"), None);
+    }
+
+    #[test]
+    fn stylesheet_delta_reads_rules_inserted_at_several_places_and_new_sources() {
+        let tree = obscura_dom::parse_html("<p class=a>x</p>");
+        let filler = (0..4000).map(|n| format!(".f{n}{{color:red}}")).collect::<String>();
+        let old = vec![format!(".a{{color:red}}{filler}.z{{color:red}}"), ".tail{color:red}".to_string()];
+        let new = vec![format!(".a{{color:red}}.n1{{color:blue}}{filler}.z{{color:red}}.n2{{color:blue}}"), ".tail{color:red}".to_string()];
+        let delta = StylesheetDelta::between(&tree, &old, &new, (800.0, 600.0), CssMediaType::Screen).unwrap();
+        assert_eq!(delta.added.rules.len(), 2);
+        assert!(!delta.removes_rules());
+        let mut inserted = old.clone();
+        inserted.insert(1, ".m1{color:blue}".into());
+        inserted.insert(2, ".m2{color:blue}".into());
+        let delta = StylesheetDelta::between(&tree, &old, &inserted, (800.0, 600.0), CssMediaType::Screen).unwrap();
+        assert_eq!(delta.added.rules.len(), 2);
+        inserted.insert(2, "@keyframes k { to { opacity: 0 } }".into());
+        assert!(StylesheetDelta::between(&tree, &old, &inserted, (800.0, 600.0), CssMediaType::Screen).is_none());
     }
 
     #[test]

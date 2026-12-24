@@ -321,6 +321,15 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Stylesheet deltas compare rule sequences** (`css.rs` `rule_sequence_delta`): the rule delta took
+  the text between the common start and end of the changed source, so styled-components inserting
+  rules into two groups of a 280 KB sheet gave a region over the 256 KB limit, and new style
+  elements inserted before an unchanged last sheet were refused outright; both fell back to a full
+  cascade. The changed region, or the inserted and removed sources joined when each is balanced, is
+  now split into top-level rules, and only rules outside one common in-order subsequence form the
+  delta: kept rules keep their relative order, and a moved rule appears on both sides. Twitch used
+  the delta for 18 of 21 sheet changes instead of about 8 of 20, its cascade cycles fell by about a
+  quarter, and the retained-vs-full oracle stayed equal on every sheet change.
 - **Structural subjects need an ancestor with the previous compound's keys** (`css.rs`
   `StructuralInvalidation::ancestor_keys`): `.panel>:last-child` has no subject key, so every child
   insertion anywhere restyled the old and new last children. The plain keys of the compound before a
