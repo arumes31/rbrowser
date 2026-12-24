@@ -147,6 +147,9 @@ impl FrameRealm {
         // `contentDocument` is the initialized one.
         if same_origin {
             parent.publish_realm_objects(&realm.context, frame_id);
+            // rbrowser: before the frame's own scripts run, so they see the real parent.
+            let _ = parent.execute_script("frame-same-origin-link", &format!(
+                "globalThis.__obscura_linkSameOriginFrame?.({frame_id}, {parent_frame_id})"));
         }
         Some(realm)
     }
@@ -1760,6 +1763,24 @@ mod tests {
             serde_json::json!(["w"]),
             "the wildcard must still deliver to an about:blank (opaque-origin) frame",
         );
+    }
+
+    #[test]
+    fn a_same_origin_frame_reaches_its_real_parent_and_top() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/child",
+            "<html><body></body></html>").expect("frame realm");
+        assert_eq!(frame.evaluate(&mut parent, r#"(() => {
+            parent.fromChild = location.pathname;
+            return [parent.document.URL, top === parent, parent === window, frameElement];
+        })()"#).unwrap(), serde_json::json!(["https://parent.example/", true, false, null]));
+        assert_eq!(parent.evaluate("globalThis.fromChild").unwrap(), serde_json::json!("/child"));
+        // A cross-origin frame keeps the stand-in.
+        let other = FrameRealm::new(&mut parent, 2, 0, "https://other.example/child",
+            "<html><body></body></html>").expect("frame realm");
+        assert_eq!(other.evaluate(&mut parent,
+            "(() => { try { parent.fromOther = 1; return 'written'; } catch (e) { return e.name; } })()").unwrap(),
+            serde_json::json!("SecurityError"));
     }
 
     /// `parent === window` is how a document decides it is top-level, so a

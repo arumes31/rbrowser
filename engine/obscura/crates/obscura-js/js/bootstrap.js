@@ -37,7 +37,7 @@ const _builtinGlobals = new Set(Object.getOwnPropertyNames(globalThis));
     '__obscura_viewport_w', '__obscura_viewport_h',
     '__obscura_frameId', '__obscura_parentFrameId', '__obscura_frameWindows',
     '__obscura_frameObjects', '__obscura_frameElements', '__obscura_deliverMessage',
-    '__obscura_liveFrameIds', '__obscura_forgetFrame',
+    '__obscura_liveFrameIds', '__obscura_forgetFrame', '__obscura_linkSameOriginFrame',
     '__obscuraHistory',
     '__obscura_registerLinkedStylesheet', '__obscura_activateLabel',
     '__obscura_isDisabled', '__obscura_labeledControl', '__obscura_interactiveHost',
@@ -18547,6 +18547,22 @@ function _frameWindowFor(frameId) {
   globalThis.__obscura_frameWindows[frameId] = win;
   return win;
 }
+
+// rbrowser: the host calls this in the page realm once a frame of the page's origin is published.
+// Such a frame shares the page's security token, so, as in Chrome, its `parent`, `top` and
+// `frameElement` are the real objects rather than the cross-origin stand-in it started with.
+// shortcut: a same-origin frame below a cross-origin one keeps the stand-ins for top as well.
+globalThis.__obscura_linkSameOriginFrame = function (frameId, parentId) {
+  const child = globalThis.__obscura_frameObjects?.[frameId]?.window;
+  const parent = parentId === _realmFrameId ? globalThis : globalThis.__obscura_frameObjects?.[parentId]?.window;
+  if (!child || !parent) return;
+  const element = parentId === _realmFrameId ? globalThis.__obscura_frameElements?.[frameId] ?? null : null;
+  Object.defineProperties(child, {
+    parent: { value: parent, writable: false, enumerable: true, configurable: true },
+    top: { value: globalThis, writable: false, enumerable: true, configurable: true },
+    frameElement: { value: element, writable: false, enumerable: true, configurable: true },
+  });
+};
 
 // The host calls this inside the target realm.
 globalThis.__obscura_deliverMessage = function(dataJson, origin, sourceFrameId, targetOrigin, sourceContextId = -1, portTransferId = 0) {

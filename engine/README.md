@@ -272,6 +272,19 @@ Every change is marked with an `rbrowser:` comment.
   run alone. The first runtime calls `timeBeginPeriod(1)` for the life of the process (Chromium does so on AC
   power while short timers are pending, 4 ms on battery): 54-58 fps
   and about 200 timer turns per second.
+- **Unused font faces on real pages** (`dom.rs` `document_may_use_font_families`, `page.rs`
+  warmup): the warmup skipped a face no rule uses only on documents of at most 256 nodes without
+  shadow roots, and checked at most 2 families, so on real pages every face was fetched. The check
+  now searches shadow trees (their `<style>`, adopted sheets and `style` attributes) instead of
+  counting any shadow root as a use, and runs on documents up to 65,536 nodes under an 8 ms budget
+  per warmup (about 1 ms per family on a 7,000-node page). A local page with a closed shadow root
+  no longer requests its unused face.
+- **Same-origin frames reach their parent** (`bootstrap.js` `__obscura_linkSameOriginFrame`,
+  `frame.rs`): a loaded frame's `parent` and `top` were always the cross-origin stand-in, so a
+  same-origin frame writing `parent.x` got a SecurityError (Chrome allows it; iframe resizers and
+  widgets rely on it). Once a frame of the page's origin is published, its `parent`, `top` and
+  `frameElement` are the real objects. shortcut: below a cross-origin frame, a same-origin frame
+  keeps the stand-ins.
 - **WebSocket connects** (`obscura-net` `ws.rs`, `ops.rs` `op_ws_*`, `bootstrap.js`): `WebSocket`
   faked an open and dropped every `send`, so chats and pushed updates never arrived. It now opens a
   real socket: with the stealth client through wreq's `ws` feature (Chrome TLS, its certificate
