@@ -272,6 +272,15 @@ Every change is marked with an `rbrowser:` comment.
   run alone. The first runtime calls `timeBeginPeriod(1)` for the life of the process (Chromium does so on AC
   power while short timers are pending, 4 ms on battery): 54-58 fps
   and about 200 timer turns per second.
+- **Layout is the same on every run** (`dom.rs` `retain_reachable_boxes`, the right-float
+  bar in the float builder): a bar made only of right floats (menu lists, `li { float:right }`)
+  built every float, found no inline flow, and built them all again on the general path. The
+  first copies stayed in the DOM-to-box map, and every reverse map built from it picked one of
+  the two copies in HashMap order, so absolutely positioned boxes inside lost or gained their
+  rects between two layouts of the same document (52 of ~4,500 rects on tgju.ir's snapshot).
+  The bar now builds its floats only when it has inline flow, and after the box tree is built
+  the map keeps only boxes the root reaches, for any other builder that falls back the same
+  way. Snapshots of tgju.ir, nova and theverge.com give identical rects in five layouts each.
 - **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,
   `paint_shaped_inline_text`): shaped paragraph text was drawn after everything else in its
   stacking context, so the text of the page showed through fixed banners, dialogs and every

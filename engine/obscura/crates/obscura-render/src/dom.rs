@@ -7377,6 +7377,7 @@ fn layout_dom_once(
             &mut ifc_items,
             &styles,
         ) {
+            retain_reachable_boxes(&taffy_tree, taffy_root, &mut id_map);
             // Taffy has no outer display type and only gives an auto-width
             // Block root the initial-containing-block width. CSS blockifies
             // Flex/Grid roots too, so supply the equivalent used width while
@@ -9561,6 +9562,26 @@ fn taffy_global_origin(taffy_tree: &TaffyTree<usize>, node: taffy::NodeId) -> Op
         current = taffy_tree.parent(id);
     }
     Some((x, y))
+}
+
+/// rbrowser: a builder that falls back to another path after building a child (the float
+/// band paths do) leaves that first copy detached but still in `id_map`. Every DOM-to-box map
+/// built from `id_map` then picked one of the two copies in HashMap order, so positioned boxes
+/// lost or gained their rects between two layouts of the same document. Keep only the boxes the
+/// root reaches.
+fn retain_reachable_boxes(
+    taffy_tree: &TaffyTree<usize>,
+    root: taffy::NodeId,
+    id_map: &mut HashMap<taffy::NodeId, NodeId>,
+) {
+    let mut reachable = std::collections::HashSet::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if reachable.insert(node) {
+            stack.extend(taffy_tree.children(node).unwrap_or_default());
+        }
+    }
+    id_map.retain(|node, _| reachable.contains(node));
 }
 
 fn collect_taffy_global_rects(
@@ -15711,15 +15732,21 @@ fn build_children_with_float_zone(
                 )
             })
             .collect();
-        let right_children: Vec<taffy::NodeId> = right_floats
-            .iter()
-            .rev()
-            .filter_map(|cid| {
-                build(
-                    tree, *cid, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )
-            })
-            .collect();
+        // rbrowser: without flow content this path falls back below, which builds the floats
+        // again; building them here first left a detached copy of each.
+        let right_children: Vec<taffy::NodeId> = if row_children.is_empty() {
+            Vec::new()
+        } else {
+            right_floats
+                .iter()
+                .rev()
+                .filter_map(|cid| {
+                    build(
+                        tree, *cid, taffy_tree, id_map, words, engine, ifc_items, styles,
+                    )
+                })
+                .collect()
+        };
         if !row_children.is_empty() && !right_children.is_empty() {
             let right_group_style = taffy::Style {
                 display: taffy::style::Display::Flex,
@@ -21132,6 +21159,33 @@ mod tests {
             "{:?}",
             narrow.rects[&c_id]
         );
+    }
+
+    #[test]
+    fn positioned_boxes_in_a_right_float_bar_keep_one_stable_rect() {
+        // A bar of right floats with no inline flow used to build every float twice. The two
+        // box copies made the positioned child resolve against either one, so its rect came and
+        // went between layouts of the same document.
+        let item = r#"<li style="float:right;width:25%;height:20px;position:relative"><span class="dot" style="position:absolute;left:5px;top:3px;width:4px;height:4px"></span></li>"#;
+        let html = format!(
+            r#"<html><body style="margin:0"><ul style="margin:0;padding:0;list-style:none;width:400px">
+                {item}{item}{item}{item}
+            </ul></body></html>"#
+        );
+        let tree = parse_html(&html);
+        let dots: Vec<NodeId> = tree.query_selector_all(".dot").unwrap();
+        assert_eq!(dots.len(), 4);
+        let mut first = None;
+        for _ in 0..8 {
+            let laid = crate::layout_dom(&tree, (800.0, 600.0));
+            let rects: Vec<Option<Rect>> = dots.iter().map(|dot| laid.rects.get(dot).copied()).collect();
+            for (dot, rect) in dots.iter().zip(&rects) {
+                let li = laid.rects[&rendered_parent(&tree, *dot).unwrap()];
+                let rect = rect.expect("positioned child lost its rect");
+                assert_eq!((rect.x, rect.y), (li.x + 5.0, li.y + 3.0));
+            }
+            assert_eq!(*first.get_or_insert_with(|| rects.clone()), rects);
+        }
     }
 
     #[test]
