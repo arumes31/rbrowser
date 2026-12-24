@@ -302,6 +302,17 @@ Every change is marked with an `rbrowser:` comment.
   any is written back. nytimes.com's snapshot (5,962 elements, 6,142 rules): full cascade 1.9 to
   2.4 s before, 1.08 to 1.31 s after (interleaved runs); styles, custom properties and rects are
   identical on it and on the theverge.com, nova and tgju.ir snapshots.
+- **Stylesheet scans walk bytes** (`css.rs` `denest`, `invalidation_compounds`,
+  `compound_local_name`, `split_selector_list`; `style.rs` `partition_declarations`): every rule
+  body and selector was copied into a `Vec<char>` and rebuilt char by char. They now slice the
+  source at ASCII delimiters, decoding a char only for the Unicode whitespace test, and the
+  declaration stream is allocated once. The CSS of a YouTube watch page (3.2 MB, 25,736 rules),
+  parsed again on every stylesheet change: 700 to 780 ms before, 550 to 620 ms after (interleaved
+  runs). Rules, index and invalidation maps are identical on it, on the nytimes, theverge, nova and
+  tgju styles and on a fixture with escapes, namespaces, Unicode whitespace and unclosed nested
+  blocks.
+- **`link.href` resolves** (`bootstrap.js` `get href`): `<link>` returned its raw attribute, so
+  pages that read their own stylesheet or preload URLs got `/s/a.css` instead of an absolute URL.
 - **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,
   `paint_shaped_inline_text`): shaped paragraph text was drawn after everything else in its
   stacking context, so the text of the page showed through fixed banners, dialogs and every

@@ -361,7 +361,8 @@ pub fn apply_inline(style: &mut LayoutStyle, css: &str) {
 /// preserving source order inside each priority. The returned declarations
 /// have the priority marker removed, ready for the computed-style pass.
 pub(crate) fn partition_declarations(css: &str) -> (String, String) {
-    let mut normal = String::new();
+    // rbrowser: the normal stream is at most the input; one allocation instead of regrowing.
+    let mut normal = String::with_capacity(css.len());
     let mut important = String::new();
     for raw in split_declarations(css) {
         let decl = raw.trim();

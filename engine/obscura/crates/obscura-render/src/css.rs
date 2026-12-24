@@ -575,7 +575,18 @@ fn matching_delimiter(chars: &[char], open: usize, opening: char, closing: char)
 /// dependency in each compound. Whitespace surrounding an explicit
 /// combinator is not misread as an extra descendant combinator.
 fn invalidation_compounds(selector: &str) -> (Vec<(String, InvalidationReaches)>, bool) {
-    let chars: Vec<char> = selector.chars().collect();
+    // rbrowser: byte offsets instead of a Vec<char> per selector. Delimiters are ASCII, non-ASCII
+    // characters are stepped over whole and decoded only for the Unicode whitespace test.
+    let bytes = selector.as_bytes();
+    let char_len = |index: usize| match bytes.get(index) {
+        Some(&byte) if byte >= 0x80 => selector[index..].chars().next().map_or(1, char::len_utf8),
+        _ => 1,
+    };
+    let whitespace_len = |index: usize| match bytes.get(index) {
+        None => None,
+        Some(&byte) if byte < 0x80 => (byte as char).is_whitespace().then_some(1),
+        Some(_) => selector[index..].chars().next().filter(|ch| ch.is_whitespace()).map(char::len_utf8),
+    };
     let mut compounds = Vec::new();
     let mut start = 0usize;
     let mut index = 0usize;
@@ -588,8 +599,7 @@ fn invalidation_compounds(selector: &str) -> (Vec<(String, InvalidationReaches)>
                 end: usize,
                 reaches: InvalidationReaches,
                 compounds: &mut Vec<(String, InvalidationReaches)>| {
-        let compound: String = chars[compound_start..end].iter().collect();
-        let compound = compound.trim();
+        let compound = selector[compound_start..end].trim();
         if !compound.is_empty() {
             compounds.push((compound.to_string(), reaches));
             true
@@ -598,43 +608,43 @@ fn invalidation_compounds(selector: &str) -> (Vec<(String, InvalidationReaches)>
         }
     };
 
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '\\' {
-            index = (index + 2).min(chars.len());
+    while index < bytes.len() {
+        let ch = bytes[index];
+        if ch == b'\\' {
+            index = if index + 1 < bytes.len() { index + 1 + char_len(index + 1) } else { bytes.len() };
             continue;
         }
         if let Some(active_quote) = quote {
             if ch == active_quote {
                 quote = None;
             }
-            index += 1;
+            index += char_len(index);
             continue;
         }
-        if ch == '\'' || ch == '"' {
+        if ch == b'\'' || ch == b'"' {
             quote = Some(ch);
             index += 1;
             continue;
         }
         match ch {
-            '(' => paren_depth += 1,
-            ')' => {
+            b'(' => paren_depth += 1,
+            b')' => {
                 if paren_depth == 0 {
                     malformed = true;
                 } else {
                     paren_depth -= 1;
                 }
             }
-            '[' => bracket_depth += 1,
-            ']' => {
+            b'[' => bracket_depth += 1,
+            b']' => {
                 if bracket_depth == 0 {
                     malformed = true;
                 } else {
                     bracket_depth -= 1;
                 }
             }
-            '>' | '+' | '~' if paren_depth == 0 && bracket_depth == 0 => {
-                let reaches = if ch == '>' {
+            b'>' | b'+' | b'~' if paren_depth == 0 && bracket_depth == 0 => {
+                let reaches = if ch == b'>' {
                     InvalidationReaches::DESCENDANTS
                 } else {
                     InvalidationReaches::SIBLINGS
@@ -643,22 +653,22 @@ fn invalidation_compounds(selector: &str) -> (Vec<(String, InvalidationReaches)>
                     malformed = true;
                 }
                 index += 1;
-                while chars.get(index).is_some_and(|ch| ch.is_whitespace()) {
-                    index += 1;
+                while let Some(len) = whitespace_len(index) {
+                    index += len;
                 }
                 start = index;
                 continue;
             }
-            ',' if paren_depth == 0 && bracket_depth == 0 => malformed = true,
-            _ if ch.is_whitespace() && paren_depth == 0 && bracket_depth == 0 => {
+            b',' if paren_depth == 0 && bracket_depth == 0 => malformed = true,
+            _ if paren_depth == 0 && bracket_depth == 0 && whitespace_len(index).is_some() => {
                 let whitespace = index;
-                while chars.get(index).is_some_and(|ch| ch.is_whitespace()) {
-                    index += 1;
+                while let Some(len) = whitespace_len(index) {
+                    index += len;
                 }
-                if matches!(chars.get(index), Some('>') | Some('+') | Some('~')) {
+                if matches!(bytes.get(index), Some(b'>' | b'+' | b'~')) {
                     continue;
                 }
-                if index < chars.len() {
+                if index < bytes.len() {
                     if !push(
                         start,
                         whitespace,
@@ -674,13 +684,12 @@ fn invalidation_compounds(selector: &str) -> (Vec<(String, InvalidationReaches)>
             }
             _ => {}
         }
-        index += 1;
+        index += char_len(index);
     }
     if paren_depth != 0 || bracket_depth != 0 || quote.is_some() {
         malformed = true;
     }
-    let tail: String = chars[start..].iter().collect();
-    let tail = tail.trim();
+    let tail = selector[start..].trim();
     if !tail.is_empty() {
         compounds.push((tail.to_string(), InvalidationReaches::SELF));
     } else if compounds.is_empty() {
@@ -740,7 +749,23 @@ fn nth_of_selector(arguments: &str) -> Option<&str> {
 }
 
 fn compound_local_name(compound: &str) -> Option<String> {
-    let chars = compound.trim().chars().collect::<Vec<_>>();
+    // rbrowser: an ASCII name ended by an ASCII char other than `\` or `|` (the common `div.x`,
+    // `.y`) is read from the bytes; escapes, namespaces and non-ASCII take the char walk.
+    let trimmed = compound.trim();
+    let bytes = trimmed.as_bytes();
+    let ident = bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_' || **byte == b'-')
+        .count();
+    if bytes.get(ident).is_none_or(|byte| byte.is_ascii() && *byte != b'\\' && *byte != b'|') {
+        if ident > 0 {
+            return Some(trimmed[..ident].to_ascii_lowercase());
+        }
+        if bytes.first() != Some(&b'*') {
+            return None;
+        }
+    }
+    let chars = trimmed.chars().collect::<Vec<_>>();
     let index;
     if chars.first() == Some(&'|') {
         index = 1;
@@ -7751,18 +7776,20 @@ fn denest(
     layers: &mut LayerRegistry,
     current_layer: Option<&LayerOrder>,
 ) {
-    let chars: Vec<char> = body.chars().collect();
-    let n = chars.len();
+    // rbrowser: byte offsets instead of a Vec<char> per rule body; every delimiter is ASCII,
+    // so each slice falls on a char boundary.
+    let bytes = body.as_bytes();
+    let n = bytes.len();
     let mut i = 0;
     let mut seg = 0; // start of the current declaration / nested prelude
     let mut own = String::new();
-    let mut quote: Option<char> = None;
+    let mut quote: Option<u8> = None;
     let mut comment = false;
     let mut paren = 0i32;
     while i < n {
-        let c = chars[i];
+        let c = bytes[i];
         if comment {
-            if c == '*' && chars.get(i + 1) == Some(&'/') {
+            if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
                 comment = false;
                 i += 2;
                 continue;
@@ -7777,25 +7804,25 @@ fn denest(
             i += 1;
             continue;
         }
-        if c == '/' && chars.get(i + 1) == Some(&'*') {
+        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
             comment = true;
             i += 2;
             continue;
         }
         match c {
-            '\'' | '"' => quote = Some(c),
-            '(' => paren += 1,
-            ')' => paren = (paren - 1).max(0),
-            '{' if paren == 0 => {
-                let prelude: String = chars[seg..i].iter().collect();
+            b'\'' | b'"' => quote = Some(c),
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'{' if paren == 0 => {
+                let prelude = &body[seg..i];
                 // Find the matching close brace (quote/comment aware).
                 let mut depth = 1;
                 let mut j = i + 1;
-                let (mut q2, mut cm2) = (None::<char>, false);
+                let (mut q2, mut cm2) = (None::<u8>, false);
                 while j < n && depth > 0 {
-                    let cj = chars[j];
+                    let cj = bytes[j];
                     if cm2 {
-                        if cj == '*' && chars.get(j + 1) == Some(&'/') {
+                        if cj == b'*' && bytes.get(j + 1) == Some(&b'/') {
                             cm2 = false;
                             j += 2;
                             continue;
@@ -7804,22 +7831,26 @@ fn denest(
                         if cj == qq {
                             q2 = None;
                         }
-                    } else if cj == '/' && chars.get(j + 1) == Some(&'*') {
+                    } else if cj == b'/' && bytes.get(j + 1) == Some(&b'*') {
                         cm2 = true;
                         j += 2;
                         continue;
-                    } else if cj == '\'' || cj == '"' {
+                    } else if cj == b'\'' || cj == b'"' {
                         q2 = Some(cj);
-                    } else if cj == '{' {
+                    } else if cj == b'{' {
                         depth += 1;
-                    } else if cj == '}' {
+                    } else if cj == b'}' {
                         depth -= 1;
                     }
                     j += 1;
                 }
-                let inner: String = chars[i + 1..j.saturating_sub(1).max(i + 1)]
-                    .iter()
-                    .collect();
+                // An unclosed block drops its last char, as the char walk did.
+                let inner_end = if depth == 0 {
+                    j - 1
+                } else {
+                    body.char_indices().next_back().map_or(0, |(at, _)| at)
+                };
+                let inner = &body[i + 1..inner_end.max(i + 1)];
                 let pre = prelude.trim();
                 if let Some(at) = pre.strip_prefix('@') {
                     // A nested at-rule keeps the enclosing selector for its body.
@@ -7831,7 +7862,7 @@ fn denest(
                         ) {
                             denest(
                                 sel,
-                                &inner,
+                                inner,
                                 rules,
                                 viewport,
                                 media_type,
@@ -7845,7 +7876,7 @@ fn denest(
                         if supports_condition_applies(prelude) {
                             denest(
                                 sel,
-                                &inner,
+                                inner,
                                 rules,
                                 viewport,
                                 media_type,
@@ -7865,7 +7896,7 @@ fn denest(
                                 });
                                 denest(
                                     sel,
-                                    &inner,
+                                    inner,
                                     rules,
                                     viewport,
                                     media_type,
@@ -7885,7 +7916,7 @@ fn denest(
                         if let Some(layer) = layer {
                             denest(
                                 sel,
-                                &inner,
+                                inner,
                                 rules,
                                 viewport,
                                 media_type,
@@ -7900,7 +7931,7 @@ fn denest(
                     let full = combine_selectors(sel, pre);
                     denest(
                         &full,
-                        &inner,
+                        inner,
                         rules,
                         viewport,
                         media_type,
@@ -7914,8 +7945,8 @@ fn denest(
                 seg = i;
                 continue;
             }
-            ';' if paren == 0 => {
-                let d: String = chars[seg..i].iter().collect();
+            b';' if paren == 0 => {
+                let d = &body[seg..i];
                 let d = d.trim();
                 if let Some(at) = d.strip_prefix('@') {
                     if let Some(prelude) = at_rule_prelude(at, "layer") {
@@ -7933,7 +7964,7 @@ fn denest(
         }
         i += 1;
     }
-    let tail: String = chars[seg..].iter().collect();
+    let tail = &body[seg..];
     let tail = tail.trim();
     if !tail.is_empty() && !tail.contains('{') {
         own.push_str(tail);
@@ -7959,51 +7990,34 @@ fn denest(
 /// strings intact. A naive `split(',')` shatters those grouped selectors into
 /// fragments that fail to compile, dropping the whole rule.
 fn split_selector_list(sel: &str) -> Vec<String> {
+    // rbrowser: copies the slices between top-level commas instead of rebuilding each part char by
+    // char. Delimiters are ASCII, so a skipped escape byte never lands on one.
+    let bytes = sel.as_bytes();
     let mut out = Vec::new();
     let mut depth_paren = 0i32;
     let mut depth_brack = 0i32;
-    let mut quote: Option<char> = None;
-    let mut cur = String::new();
-    let mut chars = sel.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut quote: Option<u8> = None;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
         match c {
-            '\\' => {
-                cur.push(c);
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
+            b'\\' => i += 1,
+            _ if quote == Some(c) => quote = None,
+            b'"' | b'\'' if quote.is_none() => quote = Some(c),
+            b'(' if quote.is_none() => depth_paren += 1,
+            b')' if quote.is_none() => depth_paren -= 1,
+            b'[' if quote.is_none() => depth_brack += 1,
+            b']' if quote.is_none() => depth_brack -= 1,
+            b',' if quote.is_none() && depth_paren == 0 && depth_brack == 0 => {
+                out.push(sel[start..i].to_string());
+                start = i + 1;
             }
-            _ if quote == Some(c) => {
-                quote = None;
-                cur.push(c);
-            }
-            '"' | '\'' if quote.is_none() => {
-                quote = Some(c);
-                cur.push(c);
-            }
-            '(' if quote.is_none() => {
-                depth_paren += 1;
-                cur.push(c);
-            }
-            ')' if quote.is_none() => {
-                depth_paren -= 1;
-                cur.push(c);
-            }
-            '[' if quote.is_none() => {
-                depth_brack += 1;
-                cur.push(c);
-            }
-            ']' if quote.is_none() => {
-                depth_brack -= 1;
-                cur.push(c);
-            }
-            ',' if quote.is_none() && depth_paren == 0 && depth_brack == 0 => {
-                out.push(std::mem::take(&mut cur));
-            }
-            _ => cur.push(c),
+            _ => {}
         }
+        i += 1;
     }
-    out.push(cur);
+    out.push(sel[start.min(sel.len())..].to_string());
     out
 }
 
@@ -8168,6 +8182,34 @@ mod tests {
         let style = tree.query_selector("style").unwrap().unwrap();
         assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
         assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
+
+    #[test]
+    fn byte_scans_keep_unicode_whitespace_escapes_namespaces_and_unclosed_blocks() {
+        // Unicode whitespace still separates compounds and an escape still hides the next char.
+        let (compounds, malformed) = invalidation_compounds(".a\u{a0}.b >\u{3000}.é\\ x ~ p");
+        assert!(!malformed);
+        let names: Vec<_> = compounds.iter().map(|(compound, _)| compound.as_str()).collect();
+        assert_eq!(names, [".a", ".b", ".é\\ x", "p"]);
+
+        assert_eq!(compound_local_name(" DIV.x"), Some("div".to_string()));
+        assert_eq!(compound_local_name("Ünï.x"), Some("Ünï".to_string()));
+        assert_eq!(compound_local_name("svg|Rect"), Some("rect".to_string()));
+        assert_eq!(compound_local_name("*|a"), Some("a".to_string()));
+        assert_eq!(compound_local_name("*"), None);
+        assert_eq!(compound_local_name(".x"), None);
+        assert_eq!(compound_local_name("d\\69 v"), Some("div".to_string()));
+
+        assert_eq!(
+            split_selector_list("a, :is(b, c),[x=\"1,2\"], d\\,e"),
+            ["a", " :is(b, c)", "[x=\"1,2\"]", " d\\,e"]
+        );
+
+        // An unclosed nested block ending in a multi-byte char drops that char, as before.
+        let tree = obscura_dom::parse_html("<html><body></body></html>");
+        let sheet = Stylesheet::parse(&tree, &[".p { color: red; .q { content: '}' ; left: 1pxü }".to_string()]);
+        let decls: Vec<_> = sheet.rules.iter().map(|rule| rule.normal_decls.as_str()).collect();
+        assert_eq!(decls, ["content:'}';left:1px;", "color:red;"]);
     }
 
     fn test_invalidation_map(css: &str) -> InvalidationMap {
