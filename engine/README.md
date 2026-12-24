@@ -321,6 +321,16 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Insertions and removals under `:has()` look for the argument's subject** (`css.rs`
+  `RelationalInvalidation::subtree_node_may_match`): an inserted or removed subtree counted as a possible
+  match when any element in it showed any key of the argument, including keys inside `:not()`, so every
+  SVG icon with `aria-hidden` matched `:has(>[role=dialog]:not([aria-hidden=true]) .host)`. With
+  child and descendant combinators only, every element of a match is an ancestor of its subject, so a
+  match that starts or ends with the change has its subject inside the subtree: the subtree must now
+  hold an element with all plain keys of some alternative's subject compound. Alternatives with sibling
+  combinators, a subject without plain keys or a nested `:has()` keep the old check. On a YouTube watch
+  page the restyled-element total in 45 s went from 14,700 to 9,300; the retained-vs-full oracle on every
+  prepare stayed equal on YouTube (69) and Twitch (112).
 - **`:has()` inside `:not()`, `:is()` or `:where()` keeps the outer element's key** (`css.rs`
   `InvalidationMap::inherited_anchor_key`): the nested argument was noted as a selector of its own, so
   `ytd-app[masthead-hidden]:not(:has(...))` got no anchor key and every ancestor of a change, up to

@@ -150,6 +150,9 @@ pub(crate) struct RelationalInvalidation {
     /// rbrowser: the plain keys (type, id, class, attribute name) of every compound of every
     /// alternative, outside functional pseudos; None when a compound has none or nests `:has()`.
     compound_keys: Option<Vec<Vec<RelationalSelectorKey>>>,
+    /// rbrowser: the plain keys of each alternative's subject compound, when no alternative has a
+    /// sibling combinator; None otherwise.
+    subject_keys: Option<Vec<Vec<RelationalSelectorKey>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +227,18 @@ impl RelationalInvalidation {
         compounds.iter().any(|keys| {
             keys.iter().all(|key| touched(key) || relational_key_shown(key, tree, node))
         })
+    }
+
+    /// rbrowser: whether an inserted or removed subtree holding `node` can add or remove a match.
+    /// With child and descendant combinators only, every element of a match is an ancestor of its
+    /// subject, so a match that crosses the subtree has its subject inside it.
+    pub(crate) fn subtree_node_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
+        match &self.subject_keys {
+            Some(subjects) => subjects
+                .iter()
+                .any(|keys| keys.iter().all(|key| relational_key_shown(key, tree, node))),
+            None => self.relative_path_may_match(tree, node),
+        }
     }
 
     pub(crate) fn relative_path_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
@@ -1044,6 +1059,32 @@ fn relative_selector_compound_keys(alternatives: &[String]) -> Option<Vec<Vec<Re
     Some(all)
 }
 
+/// rbrowser: the plain keys of each alternative's subject compound, for
+/// `RelationalInvalidation::subtree_node_may_match`.
+fn relative_selector_subject_keys(alternatives: &[String]) -> Option<Vec<Vec<RelationalSelectorKey>>> {
+    let mut subjects = Vec::new();
+    for alternative in alternatives {
+        let selector = alternative.trim();
+        let (adjacent, general) = selector_sibling_combinators(selector);
+        if adjacent || general || selector.starts_with(['+', '~']) {
+            return None;
+        }
+        let selector = selector.strip_prefix('>').unwrap_or(selector).trim_start();
+        let (compounds, malformed) = invalidation_compounds(selector);
+        let (subject, _) = compounds.last().filter(|_| !malformed)?;
+        if subject.to_ascii_lowercase().contains(":has(") {
+            return None;
+        }
+        let mut keys = Vec::new();
+        collect_plain_compound_keys(subject, &mut keys);
+        if keys.is_empty() {
+            return None;
+        }
+        subjects.push(keys);
+    }
+    Some(subjects)
+}
+
 /// Keys outside functional pseudos and attribute values: every element matching the compound has them.
 fn collect_plain_compound_keys(compound: &str, keys: &mut Vec<RelationalSelectorKey>) {
     if let Some(local_name) = compound_local_name(compound) {
@@ -1526,6 +1567,7 @@ fn note_compound_dependencies(
                                 .iter()
                                 .any(|alternative| relative_selector_escapes_anchor(alternative)),
                             compound_keys: relative_selector_compound_keys(&alternatives),
+                            subject_keys: relative_selector_subject_keys(&alternatives),
                         });
                         // The argument's compounds name other elements than the anchor.
                         let outer = map.inherited_anchor_key.take();
@@ -8417,6 +8459,18 @@ mod tests {
         let style = tree.query_selector("style").unwrap().unwrap();
         assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
         assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
+
+    #[test]
+    fn relative_subject_keys_need_child_or_descendant_combinators() {
+        let keys = |selector: &str| relative_selector_subject_keys(&[selector.to_string()]);
+        assert_eq!(
+            keys(">[role=dialog]:not([aria-hidden=true]) .host"),
+            Some(vec![vec![RelationalSelectorKey::Class("host".into())]])
+        );
+        for none in [".a + .b", ".a ~ .b .c", "+ .b", "~ .b", ".a :not(.b)", ".a > *", ".a .b:has(.c)"] {
+            assert_eq!(keys(none), None, "{none}");
+        }
     }
 
     #[test]

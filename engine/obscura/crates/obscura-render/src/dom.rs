@@ -3545,7 +3545,7 @@ fn subtree_may_match_relational_path(
 ) -> bool {
     std::iter::once(root)
         .chain(tree.descendants(root))
-        .any(|id| invalidation.relative_path_may_match(tree, id))
+        .any(|id| invalidation.subtree_node_may_match(tree, id))
 }
 
 /// Candidate anchors after an insertion. Relative selectors search from the
@@ -21018,6 +21018,41 @@ mod tests {
             &AttributeStyleMutation { node: clean, name: "class".into(), old_value: None, new_value: Some("x".into()) }.into()));
         assert!(!mutation_may_change_stylesheet_sources(&tree,
             &TreeStyleMutation::Remove { node: id(&tree, "box"), old_parent: id(&tree, "main") }.into()));
+    }
+
+    #[test]
+    fn retained_has_insertions_need_the_relative_subject() {
+        use RetainedDifferentialExpectation::Incremental;
+        let run = |name: &str, page: &str, moved: &str| {
+            let tree = parse_html(page);
+            let node = tree.get_element_by_id(moved).unwrap();
+            let parent = tree.with_node(node, |n| n.parent).flatten().unwrap();
+            let next = tree.with_node(node, |n| n.next_sibling).flatten();
+            tree.remove_child(node);
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            match next {
+                Some(next) => tree.insert_before(next, node),
+                None => tree.append_child(parent, node),
+            }
+            finish_retained_tree_case(
+                name, &tree, &mut cache, initial,
+                TreeStyleMutation::Insert { node, old_parent: None, new_parent: parent }, Incremental,
+            );
+        };
+        // An unkeyed anchor reaches html; a subtree without the subject leaves every anchor alone.
+        run("insertion without the relative subject",
+            r#"<style>:has(>[role=dialog] .host){width:173px}.clean{height:7px}</style>
+               <main><section><div id=moved role=dialog><svg aria-hidden=true></svg></div></section><aside class=clean></aside></main>"#,
+            "moved");
+        run("insertion holding the relative subject",
+            r#"<style>.box:has(>[role=dialog] .host) .desc{width:173px}.clean{height:7px}</style>
+               <main><section class=box><div id=moved role=dialog><b class=host></b></div><span class=desc></span></section><aside class=clean></aside></main>"#,
+            "moved");
+        run("insertion before a later sibling subject",
+            r#"<style>.box:has(.a ~ .b) .desc{width:173px}.clean{height:7px}</style>
+               <main><section class=box><div><i id=moved class=a></i><b class=b></b></div><span class=desc></span></section><aside class=clean></aside></main>"#,
+            "moved");
     }
 
     #[test]
