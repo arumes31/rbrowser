@@ -276,12 +276,18 @@ Every change is marked with an `rbrowser:` comment.
   faked an open and dropped every `send`, so chats and pushed updates never arrived. It now opens a
   real socket: with the stealth client through wreq's `ws` feature (Chrome TLS, its certificate
   store, proxy and SSRF-guarded resolver), otherwise through tokio-tungstenite over rustls with the
-  engine's verifier. The handshake carries Origin, the page User-Agent, the jar's cookies for the
-  same-site context and the subprotocols; Set-Cookie is stored. Blocked-URL patterns and the SSRF
-  check apply to the `http(s)` form of the URL. The class follows the spec: CONNECTING/OPEN/CLOSING/
+  engine's verifier. The handshake carries Chrome's socket headers (Origin, User-Agent, Pragma and
+  Cache-Control `no-cache`, Accept-Encoding, Accept-Language; not the client's navigation defaults
+  such as `Sec-Fetch-Dest: document`), the jar's cookies for the same-site context and the
+  subprotocols; Set-Cookie is stored. Blocked-URL patterns, the tracker list and the SSRF check
+  apply, and the handshake is offered to request interception as resource type `WebSocket`, so
+  the ad blocker's `$websocket` rules see it (Fail or Fulfill refuses the socket). The handshake
+  is bounded to 60 s. The class follows the spec: CONNECTING/OPEN/CLOSING/
   CLOSED, `send` while connecting throws, close codes and reasons are validated, `binaryType`
   `blob`/`arraybuffer`, `CloseEvent`, `error` then `close` 1006 on failure, and `ws://` from an https
-  page is a SecurityError. Dropping the runtime (navigation, tab close) closes the socket with 1001.
+  page is a SecurityError. Dropping the runtime (navigation, tab discard, tab close) closes the
+  socket with 1001; frames use their own origin and base URL.
   The receive op stays referenced like a timer, because the browser stops pumping idle pages.
   shortcut: `bufferedAmount` is always 0, sockets opened by a child frame live until the page
-  navigates, and the rustls path refuses proxies; revisit if a site depends on one of these.
+  navigates, no permessage-deflate, interception cannot rewrite the URL, and the rustls path
+  refuses proxies; revisit if a site depends on one of these.

@@ -1364,16 +1364,47 @@ async fn op_ws_connect(
     // Cookies, the SSRF check and blocked-URL patterns use the http(s) form, as Chrome does.
     let mut http_url = parsed.clone();
     let _ = http_url.set_scheme(if parsed.scheme() == "wss" { "https" } else { "http" });
-    let (jar, http_client, blocked) = {
+    let (jar, http_client, blocked, intercept_tx, page_id) = {
         let state_borrow = state.borrow();
         let gs = state_borrow.borrow::<SharedState>().borrow();
         let blocked = gs.blocked_urls.iter().any(|pattern| {
             pattern == "*" || url.contains(pattern.as_str()) || glob_match(pattern, &url)
         });
-        (gs.cookie_jar.clone(), gs.http_client.clone(), blocked)
+        let intercept_tx = if should_intercept_url(gs.intercept_enabled, &gs.intercept_url_patterns, &url) {
+            gs.intercept_tx.clone()
+        } else {
+            None
+        };
+        (gs.cookie_jar.clone(), gs.http_client.clone(), blocked, intercept_tx, gs.intercept_page_id.clone())
     };
-    if blocked {
+    #[cfg(feature = "stealth")]
+    let block_trackers = state.borrow().borrow::<SharedState>().borrow().stealth_client.as_ref()
+        .map(|client| client.block_trackers);
+    #[cfg(not(feature = "stealth"))]
+    let block_trackers: Option<bool> = None;
+    let block_trackers = block_trackers.unwrap_or_else(|| http_client.as_ref().is_some_and(|client| client.block_trackers));
+    if blocked || (block_trackers && parsed.host_str().is_some_and(obscura_net::is_tracker_blocked)) {
         return fail("blocked".into());
+    }
+    // Offered to request interception (and so the ad blocker) as resource type WebSocket. Chrome's
+    // Fetch domain does not pause sockets, but extensions see them; Fulfill cannot apply to one.
+    // shortcut: a Continue URL or header rewrite is ignored.
+    if let Some(tx) = intercept_tx {
+        static NEXT_SOCKET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
+        let sent = tx.send(InterceptedRequest {
+            request_id: format!("ws-{}", NEXT_SOCKET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+            page_id,
+            url: url.clone(),
+            method: "GET".into(),
+            headers: HashMap::new(),
+            resource_type: "WebSocket".into(),
+            resolver: resolve_tx,
+        });
+        // A dropped resolver continues, as it does for fetch.
+        if sent.is_ok() && matches!(resolve_rx.await, Ok(InterceptResolution::Fail { .. } | InterceptResolution::Fulfill { .. })) {
+            return fail("blocked by interception".into());
+        }
     }
     let allow_private_network = http_client.as_ref().is_some_and(|client| client.allow_private_network);
     if let Err(reason) = validate_fetch_url(&http_url, allow_private_network) {
@@ -1398,19 +1429,27 @@ async fn op_ws_connect(
             jar.get_cookie_header_in_context(&http_url, context)
         }).unwrap_or_default(),
         user_agent,
+        accept_language: match &http_client {
+            Some(client) => client.accept_language.read().await.clone(),
+            None => "en-US,en;q=0.9".to_string(),
+        },
         allow_private_network,
         proxy: http_client.as_ref().and_then(|client| client.proxy_url().map(str::to_string)),
     };
     let connecting = obscura_net::client::net_runtime().spawn(async move {
-        #[cfg(feature = "stealth")]
-        if let Some(stealth) = stealth {
-            return stealth.connect_websocket(handshake).await;
-        }
-        obscura_net::ws::connect_rustls(handshake).await
+        // shortcut: one 60 s bound for DNS, TCP, TLS and the upgrade together.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async move {
+            #[cfg(feature = "stealth")]
+            if let Some(stealth) = stealth {
+                return stealth.connect_websocket(handshake).await;
+            }
+            obscura_net::ws::connect_rustls(handshake).await
+        }).await
     });
     let connection = match connecting.await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => return fail(error.to_string()),
+        Ok(Ok(Ok(connection))) => connection,
+        Ok(Ok(Err(error))) => return fail(error.to_string()),
+        Ok(Err(_)) => return fail("WebSocket handshake timed out".into()),
         Err(error) => return fail(error.to_string()),
     };
     if let Some(jar) = &jar {

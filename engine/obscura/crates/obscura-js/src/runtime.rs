@@ -14398,6 +14398,60 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn websocket_handshake_is_offered_to_interception_and_a_failure_never_connects() {
+        let (port, mut seen) = websocket_echo_server().await;
+        for fail in [true, false] {
+            let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page"), true);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            rt.set_intercept_tx(tx);
+            rt.set_intercept_enabled(true);
+            rt.execute_script("ws-intercept", &format!(r#"
+                globalThis.log = [];
+                const ws = new WebSocket('ws://127.0.0.1:{port}/');
+                ws.onopen = () => {{ log.push('open'); ws.close(); }};
+                ws.onerror = () => log.push('error');
+                ws.onclose = (e) => log.push('close:' + e.code);
+            "#)).unwrap();
+            let resolve = async {
+                let request = rx.recv().await.expect("intercepted handshake");
+                assert_eq!((request.resource_type.as_str(), request.url.as_str()), ("WebSocket", format!("ws://127.0.0.1:{port}/").as_str()));
+                let resolution = if fail {
+                    crate::ops::InterceptResolution::Fail { reason: "BlockedByClient".into() }
+                } else {
+                    crate::ops::InterceptResolution::Continue { url: None, method: None, headers: None, body: None }
+                };
+                request.resolver.send(resolution).unwrap();
+            };
+            let (pumped, ()) = tokio::join!(rt.run_event_loop_for_duration(1_500), resolve);
+            pumped.unwrap();
+            let expected = if fail { "error|close:1006" } else { "open|close:1005" };
+            assert_eq!(rt.evaluate("log.join('|')").unwrap(), serde_json::json!(expected));
+            // Only the continued socket reaches the server.
+            let handshake = tokio::time::timeout(std::time::Duration::from_millis(200), seen.recv()).await;
+            assert_eq!(handshake.is_ok(), !fail, "{fail}");
+            if !fail {
+                while tokio::time::timeout(std::time::Duration::from_millis(200), seen.recv()).await.is_ok() {}
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_in_a_child_frame_uses_the_frame_origin_and_base() {
+        let (port, mut seen) = websocket_echo_server().await;
+        let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page"), true);
+        let frame = crate::frame::FrameRealm::new(&mut rt, 1, 0,
+            &format!("http://localhost:{port}/child/"), "<html><body></body></html>").unwrap();
+        assert_eq!(frame.evaluate(&mut rt, r#"(() => {
+            globalThis.ws = new WebSocket('socket');
+            ws.onopen = () => { globalThis.opened = true; };
+            return [ws.url, location.origin];
+        })()"#).unwrap(), serde_json::json!([format!("ws://localhost:{port}/child/socket"), format!("http://localhost:{port}")]));
+        rt.run_event_loop_for_duration(800).await.unwrap();
+        assert_eq!(frame.evaluate(&mut rt, "globalThis.opened === true").unwrap(), serde_json::json!(true));
+        assert!(seen.recv().await.unwrap().starts_with(&format!("origin=http://localhost:{port} ")));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn websocket_failures_fire_error_then_close_1006() {
         // A refused port, then a private address while private networks are not allowed.
         let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();

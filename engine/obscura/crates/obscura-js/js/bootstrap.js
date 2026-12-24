@@ -21326,7 +21326,8 @@ globalThis.CloseEvent = class CloseEvent extends Event {
         return;
       }
       state.readyState = 2;
-      ops.op_ws_close(state.rid, code ?? 1000, reason);
+      // No code and no reason: a close frame without a status code, as Chrome sends.
+      ops.op_ws_close(state.rid, code ?? (reason ? 1000 : 0), reason);
     }
   }
   for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {

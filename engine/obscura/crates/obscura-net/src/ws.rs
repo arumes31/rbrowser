@@ -13,6 +13,7 @@ use url::Url;
 pub enum WsCommand {
     Text(String),
     Binary(Vec<u8>),
+    /// Code 0 sends a close frame without a status code.
     Close(u16, String),
 }
 
@@ -32,6 +33,7 @@ pub struct WsHandshake {
     pub protocols: Vec<String>,
     pub cookie: String,
     pub user_agent: String,
+    pub accept_language: String,
     pub allow_private_network: bool,
     pub proxy: Option<String>,
 }
@@ -45,8 +47,20 @@ pub struct WsConnection {
 
 const EVENT_QUEUE: usize = 256;
 
+/// The headers Chrome adds to a WebSocket handshake (no Sec-Fetch-*, Accept or client hints); the
+/// socket library adds Host, Upgrade, Connection and the Sec-WebSocket-Key/Version.
+/// shortcut: no Sec-WebSocket-Extensions (permessage-deflate is not negotiated) and the order is
+/// the library's; add both if a site fingerprints the handshake.
 fn handshake_headers(handshake: &WsHandshake) -> Vec<(&'static str, String)> {
-    let mut headers = vec![("Origin", handshake.origin.clone()), ("User-Agent", handshake.user_agent.clone())];
+    let mut headers = vec![
+        ("Pragma", "no-cache".to_string()),
+        ("Cache-Control", "no-cache".to_string()),
+        ("User-Agent", handshake.user_agent.clone()),
+        ("Origin", handshake.origin.clone()),
+        ("Accept-Encoding", "gzip, deflate, br, zstd".to_string()),
+        ("Accept-Language", handshake.accept_language.clone()),
+    ];
+    headers.retain(|(_, value)| !value.is_empty());
     if !handshake.cookie.is_empty() {
         headers.push(("Cookie", handshake.cookie.clone()));
     }
@@ -141,6 +155,7 @@ fn encode_tungstenite(command: WsCommand) -> tokio_tungstenite::tungstenite::Mes
     match command {
         WsCommand::Text(text) => Message::text(text),
         WsCommand::Binary(bytes) => Message::binary(bytes),
+        WsCommand::Close(0, _) => Message::Close(None),
         WsCommand::Close(code, reason) => Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() })),
     }
 }
@@ -151,7 +166,8 @@ impl crate::wreq_client::StealthHttpClient {
     /// SSRF-guarded resolver.
     pub async fn connect_websocket(&self, handshake: WsHandshake) -> Result<WsConnection, ObscuraNetError> {
         let client = self.client()?;
-        let mut builder = client.websocket(handshake.url.as_str());
+        // The client defaults are a navigation's (Sec-Fetch-Dest: document, Accept: text/html).
+        let mut builder = client.websocket(handshake.url.as_str()).default_headers(false);
         for (name, value) in handshake_headers(&handshake) {
             if name != "Sec-WebSocket-Protocol" {
                 builder = builder.header(name, value);
@@ -190,6 +206,7 @@ fn encode_wreq(command: WsCommand) -> wreq::ws::message::Message {
     match command {
         WsCommand::Text(text) => Message::text(text),
         WsCommand::Binary(bytes) => Message::binary(bytes),
+        WsCommand::Close(0, _) => Message::Close(None),
         WsCommand::Close(code, reason) => Message::Close(Some(CloseFrame { code: code.into(), reason: reason.into() })),
     }
 }
@@ -256,7 +273,7 @@ mod tests {
     use super::*;
 
     /// Echoes text and binary, records Origin/Cookie/protocols, answers "bye" with close 4001.
-    async fn echo_server() -> (u16, tokio::sync::oneshot::Receiver<(String, String, String)>) {
+    async fn echo_server() -> (u16, tokio::sync::oneshot::Receiver<(String, String, String, String)>) {
         use tokio_tungstenite::tungstenite::{handshake::server::{Request, Response}, Message};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -266,7 +283,7 @@ mod tests {
             let mut seen = None;
             let callback = |request: &Request, mut response: Response| {
                 let get = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-                seen = Some((get("origin"), get("cookie"), get("sec-websocket-protocol")));
+                seen = Some((get("origin"), get("cookie"), get("sec-websocket-protocol"), get("sec-fetch-dest") + &get("accept")));
                 response.headers_mut().insert("sec-websocket-protocol", "chat".parse().unwrap());
                 response.headers_mut().insert("set-cookie", "ws=1".parse().unwrap());
                 Ok(response)
@@ -295,15 +312,17 @@ mod tests {
             protocols: vec!["chat".into(), "other".into()],
             cookie: "session=abc".into(),
             user_agent: "test".into(),
+            accept_language: "en-US".into(),
             allow_private_network: true,
             proxy: None,
         }
     }
 
-    async fn check_echo(mut connection: WsConnection, seen: tokio::sync::oneshot::Receiver<(String, String, String)>) {
+    async fn check_echo(mut connection: WsConnection, seen: tokio::sync::oneshot::Receiver<(String, String, String, String)>) {
         assert_eq!(connection.protocol, "chat");
         assert_eq!(connection.set_cookies, vec!["ws=1".to_string()]);
-        let (origin, cookie, protocols) = seen.await.unwrap();
+        let (origin, cookie, protocols, navigation_headers) = seen.await.unwrap();
+        assert_eq!(navigation_headers, "", "a socket handshake is not a navigation");
         assert_eq!((origin.as_str(), cookie.as_str()), ("https://example.test", "session=abc"));
         assert_eq!(protocols.replace(' ', ""), "chat,other");
         connection.commands.send(WsCommand::Text("hi".into())).unwrap();
@@ -334,7 +353,7 @@ mod tests {
     async fn rustls_socket_refuses_private_addresses_unless_allowed() {
         let handshake = |allow| WsHandshake {
             url: Url::parse("ws://localhost:9/").unwrap(), origin: String::new(), protocols: vec![],
-            cookie: String::new(), user_agent: String::new(), allow_private_network: allow, proxy: None,
+            cookie: String::new(), user_agent: String::new(), accept_language: String::new(), allow_private_network: allow, proxy: None,
         };
         if crate::client::env_allows_private_network() {
             return;
