@@ -147,6 +147,9 @@ pub(crate) struct RelationalInvalidation {
     /// rbrowser: the argument holds a selector list with a combinator, whose left compounds can
     /// match the anchor itself or elements outside its subtree.
     pub escapes_anchor: bool,
+    /// rbrowser: the plain keys (type, id, class, attribute name) of every compound of every
+    /// alternative, outside functional pseudos; None when a compound has none or nests `:has()`.
+    compound_keys: Option<Vec<Vec<RelationalSelectorKey>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,6 +205,25 @@ fn relational_key_may_match(
 impl RelationalInvalidation {
     pub(crate) fn anchor_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
         relational_key_may_match(self.anchor_key.as_ref(), tree, node)
+    }
+
+    /// rbrowser: whether changing `attribute` on `node` can change what the relative selector
+    /// matches. Every match of a compound shows all its plain keys, and keys the change cannot
+    /// touch read the same before and after it, so a node failing one of those in every compound
+    /// cannot start or stop matching.
+    pub(crate) fn attribute_change_may_match(&self, tree: &DomTree, node: NodeId, attribute: &str) -> bool {
+        let Some(compounds) = &self.compound_keys else {
+            return true;
+        };
+        let touched = |key: &RelationalSelectorKey| match key {
+            RelationalSelectorKey::Attribute(name) => name.eq_ignore_ascii_case(attribute),
+            RelationalSelectorKey::Class(_) => attribute.eq_ignore_ascii_case("class"),
+            RelationalSelectorKey::Id(_) => attribute.eq_ignore_ascii_case("id"),
+            RelationalSelectorKey::LocalName(_) => false,
+        };
+        compounds.iter().any(|keys| {
+            keys.iter().all(|key| touched(key) || relational_key_shown(key, tree, node))
+        })
     }
 
     pub(crate) fn relative_path_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
@@ -976,6 +998,102 @@ fn collect_relational_selector_keys(
     }
 }
 
+/// rbrowser: whether `node` shows `key`, comparing attribute names case-insensitively.
+fn relational_key_shown(key: &RelationalSelectorKey, tree: &DomTree, node: NodeId) -> bool {
+    match key {
+        RelationalSelectorKey::Attribute(expected) => tree.borrow_node(node).is_some_and(|node| {
+            node.attrs().is_some_and(|attrs| {
+                attrs.iter().any(|attribute| attribute.name.local.as_ref().eq_ignore_ascii_case(expected))
+            })
+        }),
+        other => relational_key_may_match(Some(other), tree, node),
+    }
+}
+
+/// rbrowser: the plain keys of each compound of a `:has()` argument, for
+/// `RelationalInvalidation::attribute_change_may_match`.
+fn relative_selector_compound_keys(alternatives: &[String]) -> Option<Vec<Vec<RelationalSelectorKey>>> {
+    let mut all = Vec::new();
+    for alternative in alternatives {
+        let selector = alternative.trim();
+        let selector = selector
+            .chars()
+            .next()
+            .filter(|character| matches!(character, '>' | '+' | '~'))
+            .map(|character| selector[character.len_utf8()..].trim_start())
+            .unwrap_or(selector);
+        let (compounds, malformed) = invalidation_compounds(selector);
+        if malformed || compounds.is_empty() {
+            return None;
+        }
+        for (compound, _) in compounds {
+            if compound.to_ascii_lowercase().contains(":has(") {
+                return None;
+            }
+            let mut keys = Vec::new();
+            collect_plain_compound_keys(&compound, &mut keys);
+            if keys.is_empty() {
+                return None;
+            }
+            all.push(keys);
+        }
+    }
+    Some(all)
+}
+
+/// Keys outside functional pseudos and attribute values: every element matching the compound has them.
+fn collect_plain_compound_keys(compound: &str, keys: &mut Vec<RelationalSelectorKey>) {
+    if let Some(local_name) = compound_local_name(compound) {
+        push_relational_selector_key(keys, RelationalSelectorKey::LocalName(local_name));
+    }
+    let chars = compound.chars().collect::<Vec<_>>();
+    let mut index = 0usize;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index = (index + 2).min(chars.len()),
+            '#' | '.' => {
+                let (name, next) = consume_css_identifier(&chars, index + 1);
+                if !name.is_empty() {
+                    push_relational_selector_key(keys, if chars[index] == '#' {
+                        RelationalSelectorKey::Id(name)
+                    } else {
+                        RelationalSelectorKey::Class(name)
+                    });
+                }
+                index = next.max(index + 1);
+            }
+            '[' => {
+                let Some(close) = matching_delimiter(&chars, index, '[', ']') else {
+                    keys.clear();
+                    return;
+                };
+                let mut start = index + 1;
+                while chars.get(start).is_some_and(|ch| ch.is_whitespace()) {
+                    start += 1;
+                }
+                let (first, first_end) = consume_css_identifier(&chars, start);
+                let (attribute, end) = if chars.get(first_end) == Some(&'|') {
+                    consume_css_identifier(&chars, first_end + 1)
+                } else {
+                    (first, first_end)
+                };
+                if !attribute.is_empty() && end <= close {
+                    push_relational_selector_key(keys, RelationalSelectorKey::Attribute(attribute.to_ascii_lowercase()));
+                }
+                index = close + 1;
+            }
+            '(' => {
+                let Some(close) = matching_delimiter(&chars, index, '(', ')') else {
+                    keys.clear();
+                    return;
+                };
+                index = close + 1;
+            }
+            _ => index += 1,
+        }
+    }
+}
+
 fn collect_relational_compound_keys(
     compound: &str,
     keys: &mut Vec<RelationalSelectorKey>,
@@ -1399,6 +1517,7 @@ fn note_compound_dependencies(
                             escapes_anchor: alternatives
                                 .iter()
                                 .any(|alternative| relative_selector_escapes_anchor(alternative)),
+                            compound_keys: relative_selector_compound_keys(&alternatives),
                         });
                         for alternative in alternatives {
                             note_selector_dependencies(
@@ -8278,6 +8397,27 @@ mod tests {
         let style = tree.query_selector("style").unwrap().unwrap();
         assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
         assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
+
+    #[test]
+    fn relative_compound_keys_skip_functional_pseudos_and_reject_unkeyed_compounds() {
+        let keys = |selector: &str| relative_selector_compound_keys(&[selector.to_string()]);
+        assert_eq!(
+            keys(">[role=dialog]:not([aria-hidden=true]) .host"),
+            Some(vec![
+                vec![RelationalSelectorKey::Attribute("role".into())],
+                vec![RelationalSelectorKey::Class("host".into())],
+            ])
+        );
+        assert_eq!(keys("div.a#b[data-x='.c']"), Some(vec![vec![
+            RelationalSelectorKey::LocalName("div".into()),
+            RelationalSelectorKey::Class("a".into()),
+            RelationalSelectorKey::Id("b".into()),
+            RelationalSelectorKey::Attribute("data-x".into()),
+        ]]));
+        for unkeyed in [".a :not(.b)", "*", ".a > :is(.b)", ".a:has(.b)", "+ :hover"] {
+            assert_eq!(keys(unkeyed), None, "{unkeyed}");
+        }
     }
 
     #[test]

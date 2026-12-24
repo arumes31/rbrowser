@@ -3699,6 +3699,7 @@ fn add_relational_attribute_invalidation(
     tree: &DomTree,
     map: &crate::css::InvalidationMap,
     node: NodeId,
+    attribute: &str,
     rule_orders: &[usize],
     dirty: &mut HashSet<NodeId>,
 ) -> bool {
@@ -3711,6 +3712,9 @@ fn add_relational_attribute_invalidation(
     {
         if invalidation.escapes_anchor {
             return false;
+        }
+        if !invalidation.attribute_change_may_match(tree, node, attribute) {
+            continue;
         }
         for anchor in candidates.iter().copied() {
             if !invalidation.anchor_may_match(tree, anchor) {
@@ -4309,7 +4313,7 @@ fn retained_style_plan(
             }
         }
         if !relational_rules.is_empty()
-            && !add_relational_attribute_invalidation(tree, map, mutation.node, &relational_rules, &mut dirty)
+            && !add_relational_attribute_invalidation(tree, map, mutation.node, &mutation.name, &relational_rules, &mut dirty)
         {
             return RetainedStylePlan::Full;
         }
@@ -20082,6 +20086,38 @@ mod tests {
                 target: "grand",
                 attribute: "data-x",
                 new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative attribute on a node without the compound key",
+                css: ".scope:has(>.panel:not([data-state=on])){width:97px}",
+                target: "subject",
+                attribute: "data-state",
+                new_value: "on",
+                expectation: ReuseAll,
+            },
+            RetainedDifferentialCase {
+                name: "relative attribute on a node with the compound key",
+                css: ".scope:has(>.subject:not([data-state=on])){width:96px}",
+                target: "subject",
+                attribute: "data-state",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative compound keyed only by the changed attribute",
+                css: ".scope:has(>[data-state=on]){width:95px}",
+                target: "subject",
+                attribute: "data-state",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "relative compound key added by a class change",
+                css: ".scope:has(>.panel[data-state=off]){width:94px}",
+                target: "subject",
+                attribute: "class",
+                new_value: "subject panel",
                 expectation: Incremental,
             },
             RetainedDifferentialCase {

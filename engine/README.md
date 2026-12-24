@@ -321,6 +321,17 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Attribute changes under `:has()` check the changed element against the argument's keys**
+  (`css.rs` `RelationalInvalidation::attribute_change_may_match`): an attribute change that a `:has()`
+  argument depends on restyled every anchor candidate, and an unkeyed anchor
+  (`:has(>[role=dialog]:not([aria-hidden=true]) .host)`) made that the whole document for any
+  `aria-hidden` change. Each compound of the argument now records its plain keys (type, id, class,
+  attribute name, outside functional pseudos); when the changed element fails, in every compound, a key
+  the change cannot touch, it cannot start or stop matching and no anchor is restyled. Compounds without
+  plain keys and nested `:has()` keep the old path. On a YouTube watch page the restyled-element total
+  went from 29,500 in 20 s to 15,100 in 45 s (the `aria-hidden` changes, ~1,970 elements each, are
+  gone); the retained-vs-full oracle on every prepare stayed equal on YouTube (61) and Twitch (93).
+  Page-thread cycles in 20 s runs did not differ beyond noise.
 - **DOM changes away from style elements reuse the sheet without collecting it** (`dom.rs`
   `mutation_may_change_stylesheet_sources`): every retained layout after a DOM change walked the document
   and copied all `<style>` and `<link>` sources (3.2 MB on a YouTube watch page) only to find them equal
