@@ -21191,6 +21191,35 @@ mod tests {
     }
 
     #[test]
+    fn structural_subjects_need_an_ancestor_with_the_previous_compound_keys() {
+        let page = r#"<style>.wrap>:last-child{width:5px}.list :is(:first-child) i{height:3px}.clean{height:7px}</style><main id=parent><div class=x><i></i></div><section id=big><p><i id=deep></i></p></section></main><div id=spare></div>"#;
+        let tree = parse_html(page);
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let moved = tree.get_element_by_id("spare").unwrap();
+        tree.remove_child(moved);
+        tree.append_child(parent, moved);
+        let mutation = TreeStyleMutation::Insert { node: moved, old_parent: None, new_parent: parent };
+        let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+            panic!("full plan");
+        };
+        assert!(!dirty.contains(&tree.get_element_by_id("deep").unwrap()));
+
+        use RetainedDifferentialExpectation::Incremental;
+        for (name, class) in [("child combinator before a structural subject", "wrap"), ("descendant path into an is() subject", "list")] {
+            let tree = parse_html(&page.replace("<main id=parent>", &format!("<main id=parent class={class}>")).replace("<div id=spare>", "<div id=spare><i></i>"));
+            let parent = tree.get_element_by_id("parent").unwrap();
+            let moved = tree.get_element_by_id("spare").unwrap();
+            tree.remove_child(moved);
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let first = tree.with_node(parent, |node| node.first_child).flatten().unwrap();
+            if class == "wrap" { tree.append_child(parent, moved) } else { tree.insert_before(first, moved) }
+            finish_retained_tree_case(name, &tree, &mut cache, initial, TreeStyleMutation::Insert { node: moved, old_parent: None, new_parent: parent }, Incremental);
+        }
+    }
+
+    #[test]
     fn structural_pseudos_inside_not_keep_the_outer_compound_key() {
         let tree = parse_html(
             r#"<style>.item:not(:last-child){width:5px}</style><main id=parent><div class=item id=a></div><section id=big><p><i id=deep></i></p></section></main><div id=spare class=item></div>"#,

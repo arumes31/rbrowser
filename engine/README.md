@@ -321,6 +321,13 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Structural subjects need an ancestor with the previous compound's keys** (`css.rs`
+  `StructuralInvalidation::ancestor_keys`): `.panel>:last-child` has no subject key, so every child
+  insertion anywhere restyled the old and new last children. The plain keys of the compound before a
+  child or descendant combinator are now recorded, also for structural pseudos inside an `:is()` or
+  `:not()` subject, and a candidate must have an ancestor showing them all; without one the selector
+  stays false under any boolean nesting. Twitch restyled 1.3k instead of 3.5k elements in 60 s, YouTube
+  2.2k instead of 4.2k; the retained-vs-full oracle stayed equal on YouTube (59) and Twitch (85).
 - **Sibling insertions and removals restyle only possible combinator targets** (`css.rs`
   `InvalidationMap::sibling_target_filter`, `dom.rs` `add_removed_sibling_scopes`,
   `add_inserted_sibling_scopes`): once a stylesheet held any `+` or `~`, every removal restyled all

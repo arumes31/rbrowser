@@ -160,6 +160,8 @@ pub(crate) struct StructuralInvalidation {
     pub rule_order: usize,
     pub state: String,
     subject_key: Option<RelationalSelectorKey>,
+    /// rbrowser: keys one ancestor of the subject must show; None when the path gives none.
+    ancestor_keys: Option<Vec<RelationalSelectorKey>>,
     pub reaches: InvalidationReaches,
     pub inside_relational: bool,
 }
@@ -167,6 +169,11 @@ pub(crate) struct StructuralInvalidation {
 impl StructuralInvalidation {
     pub(crate) fn subject_may_match(&self, tree: &DomTree, node: NodeId) -> bool {
         relational_key_may_match(self.subject_key.as_ref(), tree, node)
+            && self.ancestor_keys.as_ref().is_none_or(|keys| {
+                tree.ancestors(node)
+                    .into_iter()
+                    .any(|ancestor| keys.iter().all(|key| relational_key_shown(key, tree, ancestor)))
+            })
     }
 }
 
@@ -296,6 +303,10 @@ pub struct InvalidationMap {
     /// rbrowser: while noting the arguments of `X:not(...)`, `:is()` or `:where()`, the key of the
     /// element X; a `:has()` in the subject compound of an argument is anchored at that element.
     inherited_anchor_key: Option<RelationalSelectorKey>,
+    /// rbrowser: plain keys an ancestor of the current compound's element must show, from the
+    /// compound before a descendant or child combinator; inherited into `:is()`/`:not()` subjects.
+    structural_ancestor_keys: Option<Vec<RelationalSelectorKey>>,
+    inherited_ancestor_keys: Option<Vec<RelationalSelectorKey>>,
     /// rbrowser: each rule's selector text; subject keys and attribute conditions are read from it on
     /// first use, so parsing pays only for the copy.
     rule_selectors: HashMap<usize, RuleSelectorFacts>,
@@ -1784,6 +1795,7 @@ fn note_compound_dependencies(
                             state: name.clone(),
                             // rbrowser: inside :is()/:not() the outer compound still names this element.
                             subject_key: relational_anchor_key(compound).or_else(|| map.inherited_anchor_key.clone()),
+                            ancestor_keys: map.structural_ancestor_keys.clone(),
                             reaches,
                             inside_relational,
                         });
@@ -1823,6 +1835,7 @@ fn note_compound_dependencies(
                         let anchor = relational_anchor_key(compound).or_else(|| outer.clone());
                         for alternative in split_selector_list(&arguments) {
                             map.inherited_anchor_key = anchor.clone();
+                            map.inherited_ancestor_keys = map.structural_ancestor_keys.clone();
                             note_selector_dependencies(
                                 map,
                                 alternative.trim(),
@@ -1919,6 +1932,7 @@ fn note_compound_dependencies(
                             state: name,
                             // rbrowser: inside :is()/:not() the outer compound still names this element.
                             subject_key: relational_anchor_key(compound).or_else(|| map.inherited_anchor_key.clone()),
+                            ancestor_keys: map.structural_ancestor_keys.clone(),
                             reaches,
                             inside_relational,
                         });
@@ -2003,10 +2017,28 @@ fn note_selector_dependencies(
     }
     // rbrowser: only the subject compound of a nested argument is the outer element.
     let inherited = map.inherited_anchor_key.take();
+    let inherited_ancestors = map.inherited_ancestor_keys.take();
+    let outer_ancestors = map.structural_ancestor_keys.take();
     let last = compounds.len().saturating_sub(1);
     let mut follows_sibling_combinator = false;
+    let mut previous: Option<(Vec<RelationalSelectorKey>, InvalidationReaches)> = None;
     for (position, (compound, local_reaches)) in compounds.into_iter().enumerate() {
         map.inherited_anchor_key = if position == last { inherited.clone() } else { None };
+        map.structural_ancestor_keys = match previous.take() {
+            Some((keys, reaches))
+                if !keys.is_empty()
+                    && reaches.contains(InvalidationReaches::DESCENDANTS)
+                    && !reaches.contains(InvalidationReaches::SIBLINGS) =>
+            {
+                Some(keys)
+            }
+            Some(_) => None,
+            None if position == last => inherited_ancestors.clone(),
+            None => None,
+        };
+        let mut previous_keys = Vec::new();
+        collect_plain_compound_keys(&compound, &mut previous_keys);
+        previous = Some((previous_keys, local_reaches));
         if std::mem::replace(&mut follows_sibling_combinator, local_reaches.contains(InvalidationReaches::SIBLINGS)) {
             let mut keys = Vec::new();
             collect_plain_compound_keys(&compound, &mut keys);
@@ -2035,6 +2067,8 @@ fn note_selector_dependencies(
         );
     }
     map.inherited_anchor_key = inherited;
+    map.inherited_ancestor_keys = None;
+    map.structural_ancestor_keys = outer_ancestors;
 }
 
 fn note_selector_for_invalidation(
