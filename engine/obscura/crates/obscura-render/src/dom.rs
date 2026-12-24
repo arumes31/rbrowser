@@ -4009,15 +4009,17 @@ fn add_inserted_sibling_scopes(
         return;
     };
     let may_start_sibling_selector = map.node_may_start_sibling_selector(tree, node);
+    let targets = map.sibling_target_filter();
+    let may_be_target = |sibling: NodeId| targets.as_ref().is_none_or(|filter| filter.may_match(tree, sibling));
     if map.has_adjacent_sibling_selectors() {
         if position != 0 || may_start_sibling_selector {
-            if let Some(next) = siblings.get(position + 1).copied() {
+            if let Some(next) = siblings.get(position + 1).copied().filter(|next| may_be_target(*next)) {
                 add_style_subtree(tree, next, dirty);
             }
         }
     }
     if map.has_general_sibling_selectors() && may_start_sibling_selector {
-        for following in siblings.iter().skip(position + 1).copied() {
+        for following in siblings.iter().skip(position + 1).copied().filter(|following| may_be_target(*following)) {
             add_style_subtree(tree, following, dirty);
         }
     }
@@ -4035,9 +4037,12 @@ fn add_removed_sibling_scopes(
     // Removal records intentionally do not retain old sibling pointers. All
     // direct element siblings are the bounded sound recovery set; their clean
     // descendant subtrees remain reusable when no sibling selector reaches
-    // through them.
+    // through them. rbrowser: only siblings that can stand right of a sibling combinator.
+    let targets = map.sibling_target_filter();
     for sibling in element_children(tree, parent) {
-        add_style_subtree(tree, sibling, dirty);
+        if targets.as_ref().is_none_or(|filter| filter.may_match(tree, sibling)) {
+            add_style_subtree(tree, sibling, dirty);
+        }
     }
 }
 
@@ -21156,6 +21161,33 @@ mod tests {
         let id = |name: &str| tree.get_element_by_id(name).unwrap();
         assert!(dirty.contains(&id("leaf")) && dirty.contains(&id("inner")));
         assert!(!dirty.contains(&id("other")) && !dirty.contains(&id("b")));
+    }
+
+    #[test]
+    fn sibling_scopes_restyle_only_possible_combinator_targets() {
+        use RetainedDifferentialExpectation::Incremental;
+        let page = r#"<style>.a + .b{width:5px}:is(.c ~ .d) i{height:4px}.clean{height:7px}</style>
+            <main id=parent><i id=moved class=a></i><b class=b></b><section id=big><p><i id=deep></i></p></section><span class=d><i></i></span><em class=c></em></main><aside class=clean></aside>"#;
+        let tree = parse_html(page);
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let moved = tree.get_element_by_id("moved").unwrap();
+        tree.remove_child(moved);
+        let mutation = TreeStyleMutation::Remove { node: moved, old_parent: parent };
+        let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+            panic!("full plan");
+        };
+        assert!(!dirty.contains(&tree.get_element_by_id("deep").unwrap()));
+
+        for (name, moved_id) in [("removal before an adjacent target", "moved"), ("removal before a general target", "c")] {
+            let tree = parse_html(&page.replace("<em class=c></em>", "").replace("<span class=d>", "<em id=c class=c></em><span class=d>"));
+            let node = tree.get_element_by_id(moved_id).unwrap();
+            let parent = tree.get_element_by_id("parent").unwrap();
+            let mut cache = crate::css::StylesheetCache::default();
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            tree.remove_child(node);
+            finish_retained_tree_case(name, &tree, &mut cache, initial, TreeStyleMutation::Remove { node, old_parent: parent }, Incremental);
+        }
     }
 
     #[test]

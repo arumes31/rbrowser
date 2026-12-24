@@ -321,6 +321,14 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Sibling insertions and removals restyle only possible combinator targets** (`css.rs`
+  `InvalidationMap::sibling_target_filter`, `dom.rs` `add_removed_sibling_scopes`,
+  `add_inserted_sibling_scopes`): once a stylesheet held any `+` or `~`, every removal restyled all
+  element siblings with their subtrees, and every insertion all following siblings. The map now records
+  the plain keys of each compound right of a sibling combinator, also inside `:is()`/`:not()`; only
+  siblings showing all keys of one such compound are restyled, and an unkeyed target keeps the old
+  scope. Twitch restyled 3.5k instead of 8.9k elements in 60 s, YouTube 4.2k instead of 6.0k; the
+  retained-vs-full oracle stayed equal on YouTube (65) and Twitch (120).
 - **Structural pseudos inside `:not()` or `:is()` keep the outer compound's key** (`css.rs`
   `StructuralInvalidation::subject_key`): `.item:not(:last-child)` recorded no subject key, so every
   insertion or removal restyled the whole subtree of the old and new boundary siblings, whatever they

@@ -304,6 +304,10 @@ pub struct InvalidationMap {
     adjacent_sibling_selectors: bool,
     general_sibling_selectors: bool,
     unkeyed_sibling_selectors: bool,
+    /// rbrowser: the plain keys of every compound right of a `+` or `~`, at any nesting level.
+    sibling_targets: Vec<Vec<RelationalSelectorKey>>,
+    /// rbrowser: a compound right of a `+` or `~` has no plain keys.
+    unkeyed_sibling_targets: bool,
     dynamic_attribute_reads: bool,
 }
 
@@ -395,27 +399,22 @@ impl InvalidationMap {
             let facts = self.rule_selectors.get(order)?;
             for keys in facts.subjects.get_or_init(|| rule_subject_plain_keys(&facts.text)).as_ref()? {
                 // Bucket names are lowercased; the exact check runs in `may_match`.
-                let bucket = keys
-                    .iter()
-                    .find(|key| matches!(key, RelationalSelectorKey::Id(_)))
-                    .or_else(|| keys.iter().find(|key| matches!(key, RelationalSelectorKey::Class(_))))
-                    .or_else(|| keys.iter().find(|key| matches!(key, RelationalSelectorKey::Attribute(_))))
-                    .or(keys.first())?;
-                let (RelationalSelectorKey::Id(name)
-                | RelationalSelectorKey::Class(name)
-                | RelationalSelectorKey::Attribute(name)
-                | RelationalSelectorKey::LocalName(name)) = bucket;
-                let index = match bucket {
-                    RelationalSelectorKey::Id(_) => 0,
-                    RelationalSelectorKey::Class(_) => 1,
-                    RelationalSelectorKey::Attribute(_) => 2,
-                    RelationalSelectorKey::LocalName(_) => 3,
-                };
-                let subjects = filter.buckets[index].entry(name.to_ascii_lowercase()).or_default();
-                if !subjects.contains(&keys) {
-                    subjects.push(keys);
-                }
+                filter.add(keys)?;
             }
+        }
+        Some(filter)
+    }
+
+    /// rbrowser: a filter for elements that can stand right of a sibling combinator, the only
+    /// siblings whose match an insertion or removal next to them can change. None when one such
+    /// compound has no plain keys.
+    pub(crate) fn sibling_target_filter(&self) -> Option<RuleSubjectFilter<'_>> {
+        if self.unkeyed_sibling_targets {
+            return None;
+        }
+        let mut filter = RuleSubjectFilter::default();
+        for keys in &self.sibling_targets {
+            filter.add(keys)?;
         }
         Some(filter)
     }
@@ -1266,7 +1265,32 @@ pub(crate) struct RuleSubjectFilter<'a> {
     buckets: [HashMap<String, Vec<&'a Vec<RelationalSelectorKey>>>; 4],
 }
 
-impl RuleSubjectFilter<'_> {
+impl<'a> RuleSubjectFilter<'a> {
+    fn add(&mut self, keys: &'a Vec<RelationalSelectorKey>) -> Option<()> {
+        // Bucket names are lowercased; the exact check runs in `may_match`.
+        let bucket = keys
+            .iter()
+            .find(|key| matches!(key, RelationalSelectorKey::Id(_)))
+            .or_else(|| keys.iter().find(|key| matches!(key, RelationalSelectorKey::Class(_))))
+            .or_else(|| keys.iter().find(|key| matches!(key, RelationalSelectorKey::Attribute(_))))
+            .or(keys.first())?;
+        let (RelationalSelectorKey::Id(name)
+        | RelationalSelectorKey::Class(name)
+        | RelationalSelectorKey::Attribute(name)
+        | RelationalSelectorKey::LocalName(name)) = bucket;
+        let index = match bucket {
+            RelationalSelectorKey::Id(_) => 0,
+            RelationalSelectorKey::Class(_) => 1,
+            RelationalSelectorKey::Attribute(_) => 2,
+            RelationalSelectorKey::LocalName(_) => 3,
+        };
+        let subjects = self.buckets[index].entry(name.to_ascii_lowercase()).or_default();
+        if !subjects.contains(&keys) {
+            subjects.push(keys);
+        }
+        Some(())
+    }
+
     /// Whether `node` shows every plain key of one recorded subject compound.
     pub(crate) fn may_match(&self, tree: &DomTree, node: NodeId) -> bool {
         let Some(names) = tree.with_node(node, |node| {
@@ -1980,8 +2004,18 @@ fn note_selector_dependencies(
     // rbrowser: only the subject compound of a nested argument is the outer element.
     let inherited = map.inherited_anchor_key.take();
     let last = compounds.len().saturating_sub(1);
+    let mut follows_sibling_combinator = false;
     for (position, (compound, local_reaches)) in compounds.into_iter().enumerate() {
         map.inherited_anchor_key = if position == last { inherited.clone() } else { None };
+        if std::mem::replace(&mut follows_sibling_combinator, local_reaches.contains(InvalidationReaches::SIBLINGS)) {
+            let mut keys = Vec::new();
+            collect_plain_compound_keys(&compound, &mut keys);
+            if keys.is_empty() {
+                map.unkeyed_sibling_targets = true;
+            } else if !map.sibling_targets.contains(&keys) {
+                map.sibling_targets.push(keys);
+            }
+        }
         if record_tree_siblings
             && local_reaches.contains(InvalidationReaches::SIBLINGS)
             && !relative_selector_subject_has_key(&compound)
