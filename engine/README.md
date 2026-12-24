@@ -272,6 +272,12 @@ Every change is marked with an `rbrowser:` comment.
   run alone. The first runtime calls `timeBeginPeriod(1)` for the life of the process (Chromium does so on AC
   power while short timers are pending, 4 ms on battery): 54-58 fps
   and about 200 timer turns per second.
+- **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,
+  `paint_shaped_inline_text`): shaped paragraph text was drawn after everything else in its
+  stacking context, so the text of the page showed through fixed banners, dialogs and every
+  other positioned box with `z-index` >= 0 (seen through a cookie banner on theverge.com).
+  CSS paints the in-flow inline content before those layers; the text pass now runs where the
+  z >= 0 layers start and skips their subtrees, which paint their own text.
 - **Text with inline edges or text-indent is shaped once per layout** (`inline.rs`
   `shape_with_text_indent`, `vendor/cosmic-text` `BufferLine::split_off`,
   `ShapeLine::split_at_word`): text whose lines carry inline padding, borders, margins or a

@@ -4906,6 +4906,9 @@ fn paint_laid_dom_scrolled(
     let mut normal: Vec<obscura_dom::tree::NodeId> = Vec::new();
     let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
         std::collections::HashSet::new();
+    // rbrowser: members of the z >= 0 layers. They paint after the in-flow inline text below.
+    let mut late_members: std::collections::HashSet<obscura_dom::tree::NodeId> =
+        std::collections::HashSet::new();
     let mut paint_nodes = paint_root.into_iter().collect::<Vec<_>>();
     paint_nodes.extend(crate::dom::rendered_descendants(
         tree,
@@ -4935,6 +4938,9 @@ fn paint_laid_dom_scrolled(
             }
             // An opacity effect is one atomic paint-order unit. Its internal
             // z-order is resolved while painting its isolated surface.
+            if z.is_some_and(|z| z >= 0) {
+                late_members.extend(sub.iter().copied());
+            }
             match z {
                 Some(z) if z < 0 => neg_layers.push((z, vec![nid])),
                 Some(z) => pos_layers.push((z, vec![nid])),
@@ -4950,6 +4956,7 @@ fn paint_laid_dom_scrolled(
             if z < 0 {
                 neg_layers.push((z, vec![nid]));
             } else {
+                late_members.extend(sub.iter().copied());
                 pos_layers.push((z, vec![nid]));
             }
         } else if is_float_root {
@@ -4962,6 +4969,10 @@ fn paint_laid_dom_scrolled(
     }
     neg_layers.sort_by_key(|(z, _)| *z);
     pos_layers.sort_by_key(|(z, _)| *z);
+    // rbrowser: CSS paints the in-flow inline content of a stacking context before its
+    // positioned layers, so the shaped-text pass runs where the z >= 0 layers start.
+    let text_pass_at = neg_layers.len() + normal.len() + float_layers.len();
+    let mut text_pass_done = false;
     let paint_order: Vec<obscura_dom::tree::NodeId> = neg_layers
         .into_iter()
         .flat_map(|(_, sub)| sub)
@@ -5025,6 +5036,24 @@ fn paint_laid_dom_scrolled(
     }
 
     for (paint_index, nid) in paint_order.into_iter().enumerate() {
+        if paint_index == text_pass_at {
+            text_pass_done = true;
+            paint_shaped_inline_text(
+                &paint_nodes,
+                |nid| {
+                    svg_subtree_skip.contains(&nid)
+                        || opacity_subtree_skip.contains(&nid)
+                        || late_members.contains(&nid)
+                },
+                laid,
+                &scroll_state,
+                viewport,
+                &mut overflow_mask_cache,
+                &mut pixmap,
+                raster_scale,
+                print_economy,
+            );
+        }
         if svg_subtree_skip.contains(&nid) {
             continue;
         }
@@ -6291,12 +6320,41 @@ fn paint_laid_dom_scrolled(
         }
     }
 
-    // Inline formatting contexts shaped by cosmic-text (paragraphs, headings,
-    // cells, labels) draw last, in tree order, so their glyphs sit above the
-    // box backgrounds/borders painted in the loop above. Each item already
-    // carries its final origin and clip from `TextEngine::finalize`.
-    for nid in paint_nodes {
-        if svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid) {
+    if !text_pass_done {
+        paint_shaped_inline_text(
+            &paint_nodes,
+            |nid| svg_subtree_skip.contains(&nid) || opacity_subtree_skip.contains(&nid),
+            laid,
+            &scroll_state,
+            viewport,
+            &mut overflow_mask_cache,
+            &mut pixmap,
+            raster_scale,
+            print_economy,
+        );
+    }
+
+    Some(pixmap)
+}
+
+/// Inline formatting contexts shaped by cosmic-text (paragraphs, headings,
+/// cells, labels) draw after the box backgrounds and borders of their stacking
+/// context, in tree order. Each item already carries its final origin and clip
+/// from `TextEngine::finalize`.
+#[allow(clippy::too_many_arguments)]
+fn paint_shaped_inline_text(
+    paint_nodes: &[obscura_dom::tree::NodeId],
+    skip: impl Fn(obscura_dom::tree::NodeId) -> bool,
+    laid: &mut crate::DomLayout,
+    scroll_state: &ScrollPaintState<'_>,
+    viewport: (f32, f32),
+    overflow_mask_cache: &mut OverflowClipMaskCache,
+    pixmap: &mut Pixmap,
+    raster_scale: f32,
+    print_economy: bool,
+) {
+    for &nid in paint_nodes {
+        if skip(nid) {
             continue;
         }
         let whole = laid.ifc_items.get(&nid).copied();
@@ -6322,7 +6380,7 @@ fn paint_laid_dom_scrolled(
             .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
         let clip_mask = overflow_clip.as_ref().and_then(|clip| {
             cached_overflow_clip_mask(
-                &mut overflow_mask_cache,
+                overflow_mask_cache,
                 pixmap.width(),
                 pixmap.height(),
                 clip,
@@ -6332,7 +6390,7 @@ fn paint_laid_dom_scrolled(
         if let Some(idx) = whole {
             laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                 idx,
-                &mut pixmap,
+                pixmap,
                 off,
                 clip,
                 clip_mask.as_deref(),
@@ -6346,7 +6404,7 @@ fn paint_laid_dom_scrolled(
             for idx in items {
                 laid.text_engine.paint_item_with_clip_mask_scaled_for_print(
                     idx,
-                    &mut pixmap,
+                    pixmap,
                     off,
                     clip,
                     clip_mask.as_deref(),
@@ -6356,8 +6414,6 @@ fn paint_laid_dom_scrolled(
             }
         }
     }
-
-    Some(pixmap)
 }
 
 fn raster_transform(scale: f32) -> Transform {
@@ -17714,6 +17770,23 @@ mod tests {
             covered.blue() > 240 && covered.red() < 20,
             "high-z descendant must stay inside the earlier opacity group: {covered:?}"
         );
+    }
+
+    #[test]
+    fn positioned_z_index_box_covers_earlier_in_flow_text() {
+        for (text_position, box_position) in [("static", "absolute"), ("relative", "fixed")] {
+            let tree = parse_html(&format!(
+                r#"<html><body style="margin:0">
+                    <div style="position:{text_position};font:20px sans-serif;width:200px;color:black">XXXXXXXX XXXXXXXX</div>
+                    <div style="position:{box_position};z-index:10;left:0;top:0;width:200px;height:60px;background:rgb(0,0,255)"></div>
+                </body></html>"#
+            ));
+            let pixmap = paint_dom(&tree, (220.0, 80.0), None).expect("pixmap");
+            let dark = (0..200).flat_map(|x| (0..30).map(move |y| (x, y)))
+                .filter(|&(x, y)| pixmap.pixel(x, y).unwrap().blue() < 128)
+                .count();
+            assert_eq!(dark, 0, "{text_position} text painted over a {box_position} z-index:10 box");
+        }
     }
 
     #[test]
