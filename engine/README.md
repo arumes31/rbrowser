@@ -321,6 +321,16 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Attribute changes restyle only descendants that can be a rule's subject** (`dom.rs`
+  `add_rule_subject_subtrees`, `css.rs` `InvalidationMap::rule_subject_may_match`): a dependency that
+  reaches descendants (`.a .b` when class `a` changes) restyled the changed element's whole subtree.
+  Each rule now records the plain keys of every selector's subject compound; only descendants showing
+  all keys of one subject are restyled, with their subtrees for inheritance. Rules whose subject has no
+  plain keys, and selectors with `::part()`, `::slotted()` or `:host`, keep the whole subtree. Class
+  changes also look up only the classes that were added or removed: a class on both sides matches the
+  same rules before and after, and YouTube's player keeps `html5-video-player` on every change. The
+  retained-vs-full oracle on every prepare stayed equal on YouTube (77) and Twitch (132 of 133, the last
+  an animation time sample).
 - **Insertions and removals under `:has()` look for the argument's subject** (`css.rs`
   `RelationalInvalidation::subtree_node_may_match`): an inserted or removed subtree counted as a possible
   match when any element in it showed any key of the argument, including keys inside `:not()`, so every

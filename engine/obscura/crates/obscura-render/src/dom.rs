@@ -3419,6 +3419,34 @@ enum RetainedStylePlan {
     Full,
 }
 
+/// rbrowser: a change on `root` that the rules reach only through their non-subject compounds
+/// (`.a .b` when class `a` changes) can restyle only descendants that may be a subject; their
+/// subtrees follow through inheritance. A rule whose subject has no plain keys restyles all of them.
+fn add_rule_subject_subtrees(
+    tree: &DomTree,
+    map: &crate::css::InvalidationMap,
+    root: NodeId,
+    rule_orders: &[usize],
+    dirty: &mut HashSet<NodeId>,
+) {
+    if rule_orders.iter().any(|order| map.rule_subject_may_match(*order, tree, root).is_none()) {
+        add_style_subtree(tree, root, dirty);
+        return;
+    }
+    let mut covered = HashSet::new();
+    for node in tree.descendants(root) {
+        let parent = tree.with_node(node, |node| node.parent).flatten();
+        if parent.is_some_and(|parent| covered.contains(&parent)) {
+            covered.insert(node);
+            continue;
+        }
+        if rule_orders.iter().any(|order| map.rule_subject_may_match(*order, tree, node) == Some(true)) {
+            add_style_subtree(tree, node, dirty);
+            covered.insert(node);
+        }
+    }
+}
+
 fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>) {
     dirty.insert(root);
     dirty.extend(tree.descendants(root));
@@ -4263,12 +4291,12 @@ fn retained_style_plan(
                 dependencies.extend_from_slice(map.id_dependencies(new));
             }
         } else if name == "class" {
-            for class in mutation
-                .old_value
-                .iter()
-                .chain(&mutation.new_value)
-                .flat_map(|value| value.split_whitespace())
-            {
+            // rbrowser: a class on both sides of the change matches the same rules before and after.
+            let classes = |value: &Option<String>| {
+                value.as_deref().unwrap_or("").split_whitespace().map(str::to_string).collect::<HashSet<_>>()
+            };
+            let (old, new) = (classes(&mutation.old_value), classes(&mutation.new_value));
+            for class in old.symmetric_difference(&new) {
                 dependencies.extend_from_slice(map.class_dependencies(class));
             }
         }
@@ -4294,6 +4322,7 @@ fn retained_style_plan(
         }
 
         let mut relational_rules = Vec::new();
+        let mut descendant_rules = Vec::new();
         for dependency in dependencies {
             let reaches = dependency.reaches;
             if reaches.contains(crate::css::InvalidationReaches::CONSERVATIVE) {
@@ -4303,14 +4332,17 @@ fn retained_style_plan(
                 }
                 return RetainedStylePlan::Full;
             }
-            if reaches.contains(crate::css::InvalidationReaches::SELF)
-                || reaches.contains(crate::css::InvalidationReaches::DESCENDANTS)
-            {
+            if reaches.contains(crate::css::InvalidationReaches::SELF) {
                 add_style_subtree(tree, mutation.node, &mut dirty);
+            } else if reaches.contains(crate::css::InvalidationReaches::DESCENDANTS) {
+                descendant_rules.push(dependency.rule_order);
             }
             if reaches.contains(crate::css::InvalidationReaches::SIBLINGS) {
                 add_following_sibling_subtrees(tree, mutation.node, &mut dirty);
             }
+        }
+        if !descendant_rules.is_empty() {
+            add_rule_subject_subtrees(tree, map, mutation.node, &descendant_rules, &mut dirty);
         }
         if !relational_rules.is_empty()
             && !add_relational_attribute_invalidation(tree, map, mutation.node, &mutation.name, &relational_rules, &mut dirty)
@@ -20089,6 +20121,30 @@ mod tests {
                 expectation: Incremental,
             },
             RetainedDifferentialCase {
+                name: "descendant rule with subject keys",
+                css: ".scope[data-mode=on] .leaf{width:93px}.scope[data-mode=on] .grand{color:#123456}",
+                target: "scope",
+                attribute: "data-mode",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "descendant rule without subject keys",
+                css: ".scope[data-mode=on] > *{width:92px}",
+                target: "scope",
+                attribute: "data-mode",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
+                name: "descendant rule inherited by the subject's subtree",
+                css: ".scope[data-mode=on] .subject{font-size:30px}.grand{width:2em}",
+                target: "scope",
+                attribute: "data-mode",
+                new_value: "on",
+                expectation: Incremental,
+            },
+            RetainedDifferentialCase {
                 name: "relative attribute on a node without the compound key",
                 css: ".scope:has(>.panel:not([data-state=on])){width:97px}",
                 target: "subject",
@@ -21018,6 +21074,40 @@ mod tests {
             &AttributeStyleMutation { node: clean, name: "class".into(), old_value: None, new_value: Some("x".into()) }.into()));
         assert!(!mutation_may_change_stylesheet_sources(&tree,
             &TreeStyleMutation::Remove { node: id(&tree, "box"), old_parent: id(&tree, "main") }.into()));
+    }
+
+    #[test]
+    fn class_changes_look_up_only_added_and_removed_classes() {
+        let tree = parse_html(
+            r#"<style>.player{color:red}.player .x{width:3px}.player.big .y{width:4px}</style><div id=player class="player small"><i class=x></i><i id=y class=y></i></div>"#,
+        );
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let player = tree.get_element_by_id("player").unwrap();
+        tree.with_node_mut(player, |node| node.set_attribute("class", "player big".into()));
+        let mutation = AttributeStyleMutation { node: player, name: "class".into(), old_value: Some("player small".into()), new_value: Some("player big".into()) };
+        let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+            panic!("full plan");
+        };
+        let y = tree.get_element_by_id("y").unwrap();
+        assert!(dirty.contains(&y));
+        assert_eq!(dirty.iter().filter(|node| tree.with_node(**node, |n| n.is_element()).unwrap_or(false)).count(), 4, "html, body, player and .y");
+    }
+
+    #[test]
+    fn descendant_rules_restyle_only_possible_subjects() {
+        let tree = parse_html(
+            r#"<style>.scope.on .leaf{width:5px}</style><section id=scope class=scope><div id=a><i id=leaf class=leaf><b id=inner></b></i></div><div id=b><span id=other></span></div></section>"#,
+        );
+        let sheet = crate::css::Stylesheet::parse(&tree, &document_stylesheet_sources(&tree, (360.0, 260.0), crate::CssMediaType::Screen));
+        let scope = tree.get_element_by_id("scope").unwrap();
+        tree.with_node_mut(scope, |node| node.set_attribute("class", "scope on".into()));
+        let mutation = AttributeStyleMutation { node: scope, name: "class".into(), old_value: Some("scope".into()), new_value: Some("scope on".into()) };
+        let RetainedStylePlan::Reuse { dirty, .. } = retained_style_plan(&tree, &sheet, &[mutation.into()]) else {
+            panic!("full plan");
+        };
+        let id = |name: &str| tree.get_element_by_id(name).unwrap();
+        assert!(dirty.contains(&id("leaf")) && dirty.contains(&id("inner")));
+        assert!(!dirty.contains(&id("other")) && !dirty.contains(&id("b")));
     }
 
     #[test]

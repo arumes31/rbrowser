@@ -296,6 +296,8 @@ pub struct InvalidationMap {
     /// rbrowser: while noting the arguments of `X:not(...)`, `:is()` or `:where()`, the key of the
     /// element X; a `:has()` in the subject compound of an argument is anchored at that element.
     inherited_anchor_key: Option<RelationalSelectorKey>,
+    /// rbrowser: per rule, the plain keys of each selector's subject compound; None when one has none.
+    rule_subject_keys: HashMap<usize, Option<Vec<Vec<RelationalSelectorKey>>>>,
     adjacent_sibling_selectors: bool,
     general_sibling_selectors: bool,
     unkeyed_sibling_selectors: bool,
@@ -356,6 +358,13 @@ impl InvalidationMap {
 
     pub fn has_unkeyed_relational_rules(&self) -> bool {
         !self.unkeyed_relational_rule_orders.is_empty()
+    }
+
+    /// rbrowser: whether `node` can be a subject of the rule at `rule_order`: it must show every plain
+    /// key of one selector's subject compound. None when the rule has a subject without plain keys.
+    pub(crate) fn rule_subject_may_match(&self, rule_order: usize, tree: &DomTree, node: NodeId) -> Option<bool> {
+        let subjects = self.rule_subject_keys.get(&rule_order)?.as_ref()?;
+        Some(subjects.iter().any(|keys| keys.iter().all(|key| relational_key_shown(key, tree, node))))
     }
 
     pub(crate) fn relational_invalidations(&self) -> &[RelationalInvalidation] {
@@ -1059,6 +1068,28 @@ fn relative_selector_compound_keys(alternatives: &[String]) -> Option<Vec<Vec<Re
     Some(all)
 }
 
+/// rbrowser: the plain keys of the subject compound of each selector in a rule's list. Selectors that
+/// style elements outside the light tree (`::part()`, `::slotted()`, `:host`) have no usable subject.
+fn rule_subject_plain_keys(selector: &str) -> Option<Vec<Vec<RelationalSelectorKey>>> {
+    let mut subjects = Vec::new();
+    for alternative in split_selector_list(selector) {
+        let alternative = alternative.trim();
+        let lower = alternative.to_ascii_lowercase();
+        if lower.contains("::part(") || lower.contains("::slotted(") || lower.contains(":host") {
+            return None;
+        }
+        let (compounds, malformed) = invalidation_compounds(alternative);
+        let (subject, _) = compounds.last().filter(|_| !malformed)?;
+        let mut keys = Vec::new();
+        collect_plain_compound_keys(subject, &mut keys);
+        if keys.is_empty() {
+            return None;
+        }
+        subjects.push(keys);
+    }
+    (!subjects.is_empty()).then_some(subjects)
+}
+
 /// rbrowser: the plain keys of each alternative's subject compound, for
 /// `RelationalInvalidation::subtree_node_may_match`.
 fn relative_selector_subject_keys(alternatives: &[String]) -> Option<Vec<Vec<RelationalSelectorKey>>> {
@@ -1702,6 +1733,22 @@ fn note_selector_for_invalidation(
     selector: &str,
     rule_order: usize,
 ) {
+    let subjects = rule_subject_plain_keys(selector);
+    match map.rule_subject_keys.entry(rule_order) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            let merged = match (entry.get_mut().take(), subjects) {
+                (Some(mut known), Some(more)) => {
+                    known.extend(more);
+                    Some(known)
+                }
+                _ => None,
+            };
+            *entry.get_mut() = merged;
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(subjects);
+        }
+    }
     note_selector_dependencies(
         map,
         selector,
@@ -8459,6 +8506,20 @@ mod tests {
         let style = tree.query_selector("style").unwrap().unwrap();
         assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
         assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
+
+    #[test]
+    fn rule_subject_keys_come_from_each_selectors_last_compound() {
+        assert_eq!(
+            rule_subject_plain_keys(".a .b.c, .x > span"),
+            Some(vec![
+                vec![RelationalSelectorKey::Class("b".into()), RelationalSelectorKey::Class("c".into())],
+                vec![RelationalSelectorKey::LocalName("span".into())],
+            ])
+        );
+        for none in [".a *", ".a :is(.b)", ".a, .b > *", ".host::part(label)", ":host(.a) .b", ".a ::slotted(.b)"] {
+            assert_eq!(rule_subject_plain_keys(none), None, "{none}");
+        }
     }
 
     #[test]
