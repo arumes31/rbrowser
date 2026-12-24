@@ -321,6 +321,13 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **The emoji-font check skips ASCII** (`inline.rs` `text_may_need_emoji_font`): every layout
+  decoded every char of every text node, inline scripts and JSON included, to decide whether to load
+  the color emoji face. Every candidate starts with the UTF-8 lead byte C2, E2, E3, EF or F0, so
+  ASCII text is rejected by one SIMD check and other text decodes only at those bytes. It was 13 %
+  of the engine samples while a YouTube watch page started (V8 `--prof`, symbolized); with the
+  stylesheet continuation the video was ready after 10 to 14 s instead of 14 to 20 s (3 interleaved
+  runs each, headless probe).
 - **`link.href` resolves** (`bootstrap.js` `get href`): `<link>` returned its raw attribute, so
   pages that read their own stylesheet or preload URLs got `/s/a.css` instead of an absolute URL.
 - **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,

@@ -113,7 +113,20 @@ const SYSTEM_FAMILY: &str = "DejaVu Sans";
 /// large, and loading it for every page would spend RSS and startup time even
 /// when no emoji can be shaped.
 pub(crate) fn text_may_need_emoji_font(text: &str) -> bool {
-    text.chars().any(|ch| {
+    // rbrowser: layout asks this of every text node, inline scripts included. Each candidate below
+    // starts with the UTF-8 lead byte C2, E2, E3, EF or F0, so only those positions are decoded.
+    if text.is_ascii() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(at, byte)| {
+        matches!(byte, 0xC2 | 0xE2 | 0xE3 | 0xEF | 0xF0)
+            && text[at..].chars().next().is_some_and(is_emoji_presentation_candidate)
+    })
+}
+
+fn is_emoji_presentation_candidate(ch: char) -> bool {
+    {
         matches!(
             ch,
             '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{2122}' | '\u{2139}'
@@ -144,7 +157,7 @@ pub(crate) fn text_may_need_emoji_font(text: &str) -> bool {
                 | '\u{2B55}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}'
                 | '\u{FE0F}' | '\u{1F000}'..='\u{1FAFF}'
         )
-    })
+    }
 }
 
 /// Map a CSS `font-family` list to a bundled face the way Chromium resolves the
@@ -6081,6 +6094,10 @@ gamma</div>"#,
         assert!(!text_may_need_emoji_font("Plain text and arrows ->"));
         assert!(text_may_need_emoji_font("Add ➕ or remove ➖"));
         assert!(text_may_need_emoji_font("Launch 🚀"));
+        assert!(text_may_need_emoji_font("Grüße © 2026"));
+        assert!(text_may_need_emoji_font("ü✔ok"));
+        assert!(text_may_need_emoji_font("warn\u{FE0F}"));
+        assert!(!text_may_need_emoji_font("Grüße, café, 日本語 — “quotes”"));
 
         let plain = TextEngine::new_with_web_fonts_and_emoji(&[], false);
         assert!(!plain.loaded_families.contains_key("noto color emoji"));
