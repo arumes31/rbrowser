@@ -1327,6 +1327,147 @@ impl Drop for PageInFlightGuard {
     }
 }
 
+// rbrowser: page WebSockets (obscura-net ws.rs). The socket lives on the network runtime; this
+// resource holds the page's ends of its two channels. Dropping it (navigation, a new isolate,
+// op_ws_release) drops the command sender, which closes the socket with 1001.
+struct WebSocketResource {
+    commands: tokio::sync::mpsc::UnboundedSender<obscura_net::ws::WsCommand>,
+    events: deno_core::AsyncRefCell<tokio::sync::mpsc::Receiver<obscura_net::ws::WsEvent>>,
+    cancel: CancelHandle,
+}
+
+impl Resource for WebSocketResource {
+    fn close(self: Rc<Self>) { self.cancel.cancel(); }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum WebSocketNext {
+    Text { data: String },
+    Binary { data: deno_core::ToJsBuffer },
+    Close { code: u16, reason: String, clean: bool },
+}
+
+#[op2]
+#[serde]
+async fn op_ws_connect(
+    state: Rc<RefCell<OpState>>,
+    #[string] url: String,
+    #[serde] protocols: Vec<String>,
+    #[string] origin: String,
+) -> serde_json::Value {
+    let fail = |error: String| serde_json::json!({ "error": error });
+    let Ok(parsed) = url::Url::parse(&url) else { return fail("invalid URL".into()) };
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        return fail("not a WebSocket URL".into());
+    }
+    // Cookies, the SSRF check and blocked-URL patterns use the http(s) form, as Chrome does.
+    let mut http_url = parsed.clone();
+    let _ = http_url.set_scheme(if parsed.scheme() == "wss" { "https" } else { "http" });
+    let (jar, http_client, blocked) = {
+        let state_borrow = state.borrow();
+        let gs = state_borrow.borrow::<SharedState>().borrow();
+        let blocked = gs.blocked_urls.iter().any(|pattern| {
+            pattern == "*" || url.contains(pattern.as_str()) || glob_match(pattern, &url)
+        });
+        (gs.cookie_jar.clone(), gs.http_client.clone(), blocked)
+    };
+    if blocked {
+        return fail("blocked".into());
+    }
+    let allow_private_network = http_client.as_ref().is_some_and(|client| client.allow_private_network);
+    if let Err(reason) = validate_fetch_url(&http_url, allow_private_network) {
+        return fail(reason);
+    }
+    #[cfg(feature = "stealth")]
+    let stealth = state.borrow().borrow::<SharedState>().borrow().stealth_client.clone();
+    #[cfg(feature = "stealth")]
+    let user_agent = match &stealth {
+        Some(stealth) => stealth.user_agent().await,
+        None => match &http_client { Some(client) => client.user_agent.read().await.clone(), None => String::new() },
+    };
+    #[cfg(not(feature = "stealth"))]
+    let user_agent = match &http_client { Some(client) => client.user_agent.read().await.clone(), None => String::new() };
+    let handshake = obscura_net::ws::WsHandshake {
+        url: parsed,
+        origin: origin.clone(),
+        protocols,
+        cookie: jar.as_ref().map(|jar| {
+            let same_site = url::Url::parse(&origin).is_ok_and(|page| obscura_net::same_site(&page, &http_url));
+            let context = if same_site { obscura_net::SameSiteContext::SameSite } else { obscura_net::SameSiteContext::CrossSite };
+            jar.get_cookie_header_in_context(&http_url, context)
+        }).unwrap_or_default(),
+        user_agent,
+        allow_private_network,
+        proxy: http_client.as_ref().and_then(|client| client.proxy_url().map(str::to_string)),
+    };
+    let connecting = obscura_net::client::net_runtime().spawn(async move {
+        #[cfg(feature = "stealth")]
+        if let Some(stealth) = stealth {
+            return stealth.connect_websocket(handshake).await;
+        }
+        obscura_net::ws::connect_rustls(handshake).await
+    });
+    let connection = match connecting.await {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => return fail(error.to_string()),
+        Err(error) => return fail(error.to_string()),
+    };
+    if let Some(jar) = &jar {
+        for set_cookie in &connection.set_cookies {
+            jar.set_cookie(set_cookie, &http_url);
+        }
+    }
+    let rid = state.borrow_mut().resource_table.add(WebSocketResource {
+        commands: connection.commands,
+        events: deno_core::AsyncRefCell::new(connection.events),
+        cancel: CancelHandle::new(),
+    });
+    serde_json::json!({ "rid": rid, "protocol": connection.protocol })
+}
+
+#[op2]
+#[serde]
+async fn op_ws_next(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> WebSocketNext {
+    use obscura_net::ws::WsEvent;
+    let gone = || WebSocketNext::Close { code: 1006, reason: String::new(), clean: false };
+    let Ok(resource) = state.borrow().resource_table.get::<WebSocketResource>(rid) else { return gone() };
+    let mut events = deno_core::RcRef::map(&resource, |resource| &resource.events).borrow_mut().await;
+    let cancel = deno_core::RcRef::map(&resource, |resource| &resource.cancel);
+    match events.recv().or_cancel(cancel).await {
+        Ok(Some(WsEvent::Text(data))) => WebSocketNext::Text { data },
+        Ok(Some(WsEvent::Binary(data))) => WebSocketNext::Binary { data: data.into() },
+        Ok(Some(WsEvent::Closed { code, reason, clean })) => WebSocketNext::Close { code, reason, clean },
+        Ok(None) | Err(_) => gone(),
+    }
+}
+
+#[op2(fast)]
+fn op_ws_send_text(state: &mut OpState, #[smi] rid: u32, #[string] data: String) -> bool {
+    state.resource_table.get::<WebSocketResource>(rid)
+        .is_ok_and(|resource| resource.commands.send(obscura_net::ws::WsCommand::Text(data)).is_ok())
+}
+
+#[op2]
+fn op_ws_send_binary(state: &mut OpState, #[smi] rid: u32, #[buffer] data: JsBuffer) -> bool {
+    state.resource_table.get::<WebSocketResource>(rid)
+        .is_ok_and(|resource| resource.commands.send(obscura_net::ws::WsCommand::Binary(data.to_vec())).is_ok())
+}
+
+#[op2(fast)]
+fn op_ws_close(state: &mut OpState, #[smi] rid: u32, #[smi] code: u32, #[string] reason: String) {
+    if let Ok(resource) = state.resource_table.get::<WebSocketResource>(rid) {
+        let _ = resource.commands.send(obscura_net::ws::WsCommand::Close(code as u16, reason));
+    }
+}
+
+#[op2(fast)]
+fn op_ws_release(state: &mut OpState, #[smi] rid: u32) {
+    if let Ok(resource) = state.resource_table.take::<WebSocketResource>(rid) {
+        resource.close();
+    }
+}
+
 struct FetchCancelResource(Rc<CancelHandle>);
 
 impl Resource for FetchCancelResource {
@@ -9821,6 +9962,12 @@ pub fn build_extension() -> Extension {
         op_report_browser_exception(),
         op_fetch_url(),
         op_fetch_cancel_handle(),
+        op_ws_connect(),
+        op_ws_next(),
+        op_ws_send_text(),
+        op_ws_send_binary(),
+        op_ws_close(),
+        op_ws_release(),
         op_abort_signal_state(),
         op_fetch_body(),
         op_get_cookies(),

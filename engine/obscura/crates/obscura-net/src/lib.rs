@@ -1,5 +1,6 @@
 pub mod client;
 pub mod tls; // rbrowser
+pub mod ws; // rbrowser
 mod document_progress;
 pub use document_progress::{DocumentInterruption, DocumentProgress, DocumentRequest, DocumentResponse, InterruptedDocument};
 pub mod cookies;

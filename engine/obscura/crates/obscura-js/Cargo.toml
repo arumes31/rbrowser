@@ -57,5 +57,10 @@ hkdf = "0.12"
 getrandom = "0.2"
 obscura-render = { workspace = true, optional = true }
 
+[dev-dependencies]
+# rbrowser: local WebSocket server for the page WebSocket tests.
+tokio-tungstenite = { workspace = true }
+futures-util = { version = "0.3", features = ["sink"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 obscura-webgl = { path = "../obscura-webgl", optional = true }

@@ -66,8 +66,8 @@ registry, which only works when both are on the same drive (no symlink privilege
 Pages that open new windows (`target=_blank` links, `window.open`) open them as new tabs, only
 right after a click or key press (Chrome's popup blocker rule). The new tab has no link back to
 its opener: `window.open` returns `null`, so sign-in popups that report back to the page that
-opened them do not work yet. WebSocket is a stand-in that opens no connection, so live chats and
-similar pushed updates do not arrive. A new tab runs on its opener's engine thread, so a busy page in
+opened them do not work yet. WebSocket connects for real (Twitch chat arrives); EventSource is still
+a stand-in that opens no connection. A new tab runs on its opener's engine thread, so a busy page in
 one of the two slows the other. Forms with `target=_blank` still submit in the same tab. Cookies and localStorage (`storage\`, written when a tab closes and
 on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.

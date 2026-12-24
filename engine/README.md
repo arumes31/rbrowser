@@ -135,7 +135,7 @@ Every change is marked with an `rbrowser:` comment.
 
   Measured: document, frames, CSS, images, fonts, classic and module scripts, fetch, sync and async
   XHR, workers and media all carry Chrome's JA4 (`t13d1516h2_8daaf6152771_d8a2da3f94cd`) and
-  HTTP/2 fingerprint. WebSocket and `sendBeacon` are stubs that open no connection.
+  HTTP/2 fingerprint. WebSocket opens over the same client (see below); EventSource is still a stub.
 - **Certificates on the stealth transport** (`wreq_client.rs` `stealth_cert_store`,
   `fetch_missing_intermediates`): wreq trusted only the Mozilla roots. It failed on servers that
   leave out their intermediate certificate (incomplete-chain.badssl.com, ncert.nic.in), which the
@@ -272,3 +272,16 @@ Every change is marked with an `rbrowser:` comment.
   run alone. The first runtime calls `timeBeginPeriod(1)` for the life of the process (Chromium does so on AC
   power while short timers are pending, 4 ms on battery): 54-58 fps
   and about 200 timer turns per second.
+- **WebSocket connects** (`obscura-net` `ws.rs`, `ops.rs` `op_ws_*`, `bootstrap.js`): `WebSocket`
+  faked an open and dropped every `send`, so chats and pushed updates never arrived. It now opens a
+  real socket: with the stealth client through wreq's `ws` feature (Chrome TLS, its certificate
+  store, proxy and SSRF-guarded resolver), otherwise through tokio-tungstenite over rustls with the
+  engine's verifier. The handshake carries Origin, the page User-Agent, the jar's cookies for the
+  same-site context and the subprotocols; Set-Cookie is stored. Blocked-URL patterns and the SSRF
+  check apply to the `http(s)` form of the URL. The class follows the spec: CONNECTING/OPEN/CLOSING/
+  CLOSED, `send` while connecting throws, close codes and reasons are validated, `binaryType`
+  `blob`/`arraybuffer`, `CloseEvent`, `error` then `close` 1006 on failure, and `ws://` from an https
+  page is a SecurityError. Dropping the runtime (navigation, tab close) closes the socket with 1001.
+  The receive op stays referenced like a timer, because the browser stops pumping idle pages.
+  shortcut: `bufferedAmount` is always 0, sockets opened by a child frame live until the page
+  navigates, and the rustls path refuses proxies; revisit if a site depends on one of these.

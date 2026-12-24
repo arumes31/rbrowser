@@ -21163,43 +21163,179 @@ if (typeof EventSource === 'undefined') {
   };
 }
 
-if (typeof WebSocket === 'undefined') {
-  globalThis.WebSocket = class WebSocket {
-    constructor(url, protocols) {
-      // Validate URL scheme per spec: Chrome throws SyntaxError for non-ws/wss URLs
-      if (typeof url !== 'string' || !/^wss?:\/\//i.test(url)) {
-        throw new DOMException(
-          "Failed to construct 'WebSocket': The URL '" + url + "' is invalid.",
-          'SyntaxError'
-        );
-      }
-      this.url = url;
-      this.readyState = 0; // CONNECTING
-      this.bufferedAmount = 0;
-      this.binaryType = 'blob';
-      this.extensions = '';
-      this.protocol = Array.isArray(protocols) ? (protocols[0] || '') : (protocols || '');
-      this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
-      _makeListenerBox(this);
-      Promise.resolve().then(() => {
-        if (this.readyState !== 0) return;
-        this.readyState = 1; // OPEN
-        const ev = new Event('open');
-        if (typeof this.onopen === 'function') { try { this.onopen(ev); } catch (e) {} }
-        try { this.dispatchEvent(ev); } catch (e) {}
-      });
-    }
-    send(data) { /* drop; no real socket */ }
-    close(code, reason) {
-      if (this.readyState >= 2) return;
-      this.readyState = 3; // CLOSED
-      const ev = new Event('close');
-      ev.code = code || 1000; ev.reason = reason || ''; ev.wasClean = true;
-      if (typeof this.onclose === 'function') { try { this.onclose(ev); } catch (e) {} }
-      try { this.dispatchEvent(ev); } catch (e) {}
-    }
-    static CONNECTING = 0; static OPEN = 1; static CLOSING = 2; static CLOSED = 3;
+// rbrowser: a real WebSocket over op_ws_* (obscura-net ws.rs). Events are delivered one per op
+// completion, each as its own task.
+globalThis.CloseEvent = class CloseEvent extends Event {
+  #wasClean; #code; #reason;
+  constructor(type, init = {}) {
+    super(type, init);
+    this.#wasClean = !!init.wasClean;
+    this.#code = init.code == null ? 0 : Number(init.code) & 0xffff;
+    this.#reason = init.reason == null ? '' : String(init.reason);
+  }
+  get wasClean() { return this.#wasClean; }
+  get code() { return this.#code; }
+  get reason() { return this.#reason; }
+};
+{
+  const ops = __obscuraCore.ops;
+  const states = new WeakMap();
+  const tokenPattern = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+  const stateOf = (socket) => {
+    const state = states.get(socket);
+    if (!state) throw new TypeError('Illegal invocation');
+    return state;
   };
+  const trustworthyHost = (host) => host === 'localhost' || host.endsWith('.localhost')
+    || /^127\./.test(host) || host === '[::1]';
+  const fire = (socket, event) => {
+    ops.op_begin_render_task?.();
+    try { socket.dispatchEvent(event); } catch (e) { reportError?.(e); }
+  };
+  const fail = (socket, state) => {
+    state.readyState = 3;
+    fire(socket, new Event('error'));
+    fire(socket, new CloseEvent('close', { code: 1006, reason: '', wasClean: false }));
+  };
+  async function run(socket, state, protocols) {
+    let opened;
+    try { opened = await ops.op_ws_connect(state.url, protocols, String(globalThis.location?.origin ?? 'null')); }
+    catch (e) { opened = { error: String(e) }; }
+    if (opened.error || state.readyState !== 0) {
+      if (opened.rid != null) ops.op_ws_release(opened.rid);
+      if (state.readyState !== 3) fail(socket, state);
+      return;
+    }
+    state.rid = opened.rid;
+    state.protocol = opened.protocol || '';
+    state.readyState = 1;
+    fire(socket, new Event('open'));
+    const origin = new URL(state.url).origin;
+    for (;;) {
+      let next;
+      try { // Kept refed like a timer: the browser stops pumping idle pages, and a message must still arrive.
+      next = await ops.op_ws_next(state.rid); }
+      catch (e) { next = { kind: 'close', code: 1006, reason: '', clean: false }; }
+      if (next.kind === 'close') {
+        state.readyState = 3;
+        ops.op_ws_release(state.rid);
+        if (!next.clean) fire(socket, new Event('error'));
+        fire(socket, new CloseEvent('close', { code: next.code, reason: next.reason, wasClean: next.clean }));
+        return;
+      }
+      if (state.readyState !== 1) continue;
+      let data = next.data;
+      if (next.kind === 'binary') {
+        const bytes = new Uint8Array(next.data);
+        data = state.binaryType === 'arraybuffer' ? bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) : new Blob([bytes]);
+      }
+      fire(socket, new MessageEvent('message', { data, origin }));
+    }
+  }
+  const bytesOf = (data) => {
+    if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+    return null;
+  };
+  class WebSocket extends EventTarget {
+    constructor(url, protocols = undefined) {
+      if (arguments.length === 0) {
+        throw new TypeError("Failed to construct 'WebSocket': 1 argument required, but only 0 present.");
+      }
+      super();
+      let parsed;
+      try { parsed = new URL(String(url), globalThis.document?.baseURI ?? globalThis.location?.href); }
+      catch (e) { throw new DOMException(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`, 'SyntaxError'); }
+      if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
+      else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
+      if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+        throw new DOMException(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${parsed.protocol.slice(0, -1)}' is not allowed.`, 'SyntaxError');
+      }
+      if (parsed.hash) {
+        throw new DOMException(`Failed to construct 'WebSocket': The URL contains a fragment identifier ('${parsed.hash}'). Fragment identifiers are not allowed in WebSocket URLs.`, 'SyntaxError');
+      }
+      if (globalThis.location?.protocol === 'https:' && parsed.protocol === 'ws:' && !trustworthyHost(parsed.hostname)) {
+        throw new DOMException("Failed to construct 'WebSocket': An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.", 'SecurityError');
+      }
+      const list = protocols === undefined ? [] : typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
+      for (const [index, protocol] of list.entries()) {
+        if (!tokenPattern.test(protocol)) {
+          throw new DOMException(`Failed to construct 'WebSocket': The subprotocol '${protocol}' is invalid.`, 'SyntaxError');
+        }
+        if (list.indexOf(protocol) !== index) {
+          throw new DOMException(`Failed to construct 'WebSocket': The subprotocol '${protocol}' is duplicated.`, 'SyntaxError');
+        }
+      }
+      const state = { url: parsed.href, readyState: 0, protocol: '', binaryType: 'blob', rid: null, sending: null };
+      states.set(this, state);
+      run(this, state, list);
+    }
+    get url() { return stateOf(this).url; }
+    get readyState() { return stateOf(this).readyState; }
+    get protocol() { return stateOf(this).protocol; }
+    get extensions() { stateOf(this); return ''; }
+    // shortcut: frames are handed to the socket task at once, so nothing reads as buffered.
+    get bufferedAmount() { stateOf(this); return 0; }
+    get binaryType() { return stateOf(this).binaryType; }
+    set binaryType(value) {
+      if (value === 'blob' || value === 'arraybuffer') stateOf(this).binaryType = value;
+    }
+    send(data) {
+      const state = stateOf(this);
+      if (arguments.length === 0) {
+        throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required, but only 0 present.");
+      }
+      if (state.readyState === 0) {
+        throw new DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+      }
+      if (state.readyState !== 1) return;
+      const rid = state.rid;
+      const deliver = (value) => {
+        const bytes = bytesOf(value);
+        if (bytes) ops.op_ws_send_binary(rid, bytes);
+        else ops.op_ws_send_text(rid, String(value));
+      };
+      // A Blob is read asynchronously; later sends wait behind it to keep their order.
+      if (data instanceof Blob || state.sending) {
+        state.sending = (state.sending || Promise.resolve())
+          .then(() => data instanceof Blob ? data.arrayBuffer() : data)
+          .then(deliver, () => {})
+          .finally(() => { if (state.sending === pending) state.sending = null; });
+        const pending = state.sending;
+        return;
+      }
+      deliver(data);
+    }
+    close(code = undefined, reason = undefined) {
+      const state = stateOf(this);
+      if (code !== undefined) {
+        code = Number(code) & 0xffff;
+        if (code !== 1000 && (code < 3000 || code > 4999)) {
+          throw new DOMException(`Failed to execute 'close' on 'WebSocket': The close code must be either 1000, or between 3000 and 4999. ${code} is neither.`, 'InvalidAccessError');
+        }
+      }
+      reason = reason === undefined ? '' : String(reason);
+      if (new TextEncoder().encode(reason).length > 123) {
+        throw new DOMException("Failed to execute 'close' on 'WebSocket': The close reason must not be greater than 123 UTF-8 bytes.", 'SyntaxError');
+      }
+      if (state.readyState >= 2) return;
+      if (state.readyState === 0) {
+        // Fails the connection once the handshake settles (run() sees the state change).
+        state.readyState = 2;
+        Promise.resolve().then(() => fail(this, state));
+        return;
+      }
+      state.readyState = 2;
+      ops.op_ws_close(state.rid, code ?? 1000, reason);
+    }
+  }
+  for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSING', 2], ['CLOSED', 3]]) {
+    Object.defineProperty(WebSocket, name, { value, enumerable: true });
+    Object.defineProperty(WebSocket.prototype, name, { value, enumerable: true });
+  }
+  _defineHandlers(WebSocket.prototype, ['open', 'message', 'error', 'close']);
+  Object.defineProperty(WebSocket.prototype, Symbol.toStringTag, { value: 'WebSocket', configurable: true });
+  Object.defineProperty(globalThis, 'WebSocket', { value: WebSocket, writable: true, configurable: true, enumerable: false });
 }
 
 if (typeof BroadcastChannel === 'undefined') {

@@ -14279,6 +14279,167 @@ mod tests {
         );
     }
 
+// rbrowser: page WebSockets against a local tungstenite server.
+    fn websocket_runtime(page_url: &str, allow_private_network: bool) -> ObscuraJsRuntime {
+        let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_cookie_jar(jar.clone());
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url(page_url);
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                jar,
+                None,
+                allow_private_network,
+            ),
+        ));
+        rt.run_page_init();
+        rt
+    }
+
+    /// Echoes text and binary, records the handshake headers, answers "bye" with close 4001.
+    async fn websocket_echo_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{handshake::server::{Request, Response}, protocol::CloseFrame, Message};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let seen_tx = seen_tx.clone();
+                tokio::spawn(async move {
+                    let callback = |request: &Request, mut response: Response| {
+                        let get = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        let _ = seen_tx.send(format!("origin={} cookie={} protocol={}", get("origin"), get("cookie"), get("sec-websocket-protocol")));
+                        if !get("sec-websocket-protocol").is_empty() {
+                            response.headers_mut().insert("sec-websocket-protocol", "chat".parse().unwrap());
+                        }
+                        response.headers_mut().insert("set-cookie", "ws=1; Path=/".parse().unwrap());
+                        Ok(response)
+                    };
+                    let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(tcp, callback).await else { return };
+                    while let Some(Ok(message)) = socket.next().await {
+                        match message {
+                            Message::Text(text) if text.as_str() == "bye" => {
+                                let _ = socket.close(Some(CloseFrame { code: 4001.into(), reason: "done".into() })).await;
+                            }
+                            message @ (Message::Text(_) | Message::Binary(_)) => { let _ = socket.send(message).await; }
+                            Message::Close(frame) => {
+                                let _ = seen_tx.send(format!("client-close={}", frame.map_or(0, |f| u16::from(f.code))));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen_rx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_echoes_text_and_binary_and_reports_the_server_close() {
+        let (port, mut seen) = websocket_echo_server().await;
+        let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page"), true);
+        rt.execute_script("ws-echo", &format!(r#"
+            globalThis.log = [];
+            const ws = new WebSocket('ws://127.0.0.1:{port}/chat', ['chat', 'other']);
+            ws.binaryType = 'arraybuffer';
+            log.push('state:' + ws.readyState);
+            try {{ ws.send('early'); }} catch (e) {{ log.push(e.name); }}
+            ws.onopen = () => {{
+                log.push('open:' + ws.protocol + ':' + ws.readyState);
+                ws.send('hi');
+                ws.send(new Uint8Array([1, 2, 3]));
+                ws.send('bye');
+            }};
+            ws.onmessage = (e) => log.push(typeof e.data === 'string' ? 'text:' + e.data : 'bin:' + Array.from(new Uint8Array(e.data)).join(','));
+            ws.onerror = () => log.push('error');
+            ws.onclose = (e) => {{ log.push('close:' + e.code + ':' + e.reason + ':' + e.wasClean + ':' + ws.readyState); log.push('cookie:' + document.cookie); }};
+        "#)).unwrap();
+        // The open socket must not hold settle: quiescence returns well before the budget.
+        let started = std::time::Instant::now();
+        rt.run_event_loop_for_duration(1_500).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(rt.evaluate("log.join('|')").unwrap(), serde_json::json!(
+            "state:0|InvalidStateError|open:chat:1|text:hi|bin:1,2,3|close:4001:done:true:3|cookie:ws=1"));
+        assert_eq!(seen.recv().await.unwrap(), format!("origin=http://127.0.0.1:{port} cookie= protocol=chat, other"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_idle_socket_does_not_hold_quiescence_and_the_page_close_reaches_the_server() {
+        let (port, mut seen) = websocket_echo_server().await;
+        let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page"), true);
+        rt.execute_script("ws-idle", &format!(r#"
+            globalThis.ws = new WebSocket('ws://127.0.0.1:{port}/');
+            ws.onopen = () => {{ globalThis.opened = true; }};
+        "#)).unwrap();
+        rt.run_event_loop_for_duration(500).await.unwrap();
+        assert_eq!(rt.evaluate("globalThis.opened === true").unwrap(), serde_json::json!(true));
+        let started = std::time::Instant::now();
+        rt.run_event_loop_until_quiescent(3_000, 150).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(1_500), "{:?}", started.elapsed());
+        assert!(seen.recv().await.unwrap().starts_with("origin="));
+        rt.execute_script("ws-close", "ws.close(3000, 'later'); globalThis.closing = ws.readyState;").unwrap();
+        rt.run_event_loop_for_duration(500).await.unwrap();
+        assert_eq!(rt.evaluate("closing === WebSocket.CLOSING").unwrap(), serde_json::json!(true));
+        assert_eq!(seen.recv().await.unwrap(), "client-close=3000");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_dropping_the_runtime_closes_the_socket_as_going_away() {
+        let (port, mut seen) = websocket_echo_server().await;
+        let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page"), true);
+        rt.execute_script("ws-drop", &format!("globalThis.ws = new WebSocket('ws://127.0.0.1:{port}/');")).unwrap();
+        rt.run_event_loop_for_duration(500).await.unwrap();
+        assert!(seen.recv().await.unwrap().starts_with("origin="));
+        drop(rt);
+        let close = tokio::time::timeout(std::time::Duration::from_secs(3), seen.recv()).await.unwrap();
+        assert_eq!(close.unwrap(), "client-close=1001");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_failures_fire_error_then_close_1006() {
+        // A refused port, then a private address while private networks are not allowed.
+        let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for (allow, target) in [(true, format!("ws://127.0.0.1:{unused}/")), (false, "ws://127.0.0.1:9/".to_string())] {
+            if !allow && obscura_net::env_allows_private_network() {
+                continue;
+            }
+            let mut rt = websocket_runtime("http://example.test/page", allow);
+            rt.execute_script("ws-fail", &format!(r#"
+                globalThis.log = [];
+                const ws = new WebSocket('{target}');
+                ws.onopen = () => log.push('open');
+                ws.onerror = () => log.push('error:' + ws.readyState);
+                ws.onclose = (e) => log.push('close:' + e.code + ':' + e.wasClean);
+            "#)).unwrap();
+            rt.run_event_loop_for_duration(3_000).await.unwrap();
+            assert_eq!(rt.evaluate("log.join('|')").unwrap(), serde_json::json!("error:3|close:1006:false"), "{target}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_constructor_validates_like_chrome() {
+        let mut rt = websocket_runtime("https://example.test/page", false);
+        let result = rt.evaluate(r#"(() => {
+            const name = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+            return [
+                name(() => new WebSocket('ws://example.test/')),
+                name(() => new WebSocket('ftp://example.test/')),
+                name(() => new WebSocket('wss://example.test/#x')),
+                name(() => new WebSocket('wss://example.test/', ['a', 'a'])),
+                name(() => new WebSocket('wss://example.test/', 'a b')),
+                name(() => new WebSocket('wss://127.0.0.1:9/').close(1001)),
+                new WebSocket('https://example.test/x').url,
+                WebSocket.CLOSING + WebSocket.prototype.OPEN,
+                Object.prototype.toString.call(new WebSocket('wss://example.test/')),
+                typeof CloseEvent, new CloseEvent('close', { code: 4000 }).code,
+            ].join('|');
+        })()"#).unwrap();
+        assert_eq!(result, serde_json::json!(
+            "SecurityError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|InvalidAccessError|wss://example.test/x|3|[object WebSocket]|function|4000"));
+    }
+
     fn delayed_fetch_runtime(
         response_delay: std::time::Duration,
     ) -> (ObscuraJsRuntime, std::sync::mpsc::Receiver<()>) {
@@ -27809,8 +27970,8 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn custom_event_targets_demote_redispatched_browser_events() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn custom_event_targets_demote_redispatched_browser_events() {
         let mut rt = setup_runtime("<html><body></body></html>");
         let result = rt.evaluate(r#"(() => {
             const targets = [new XMLHttpRequest(), new AbortController().signal,

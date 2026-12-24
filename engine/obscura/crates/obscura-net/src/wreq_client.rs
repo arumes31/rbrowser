@@ -467,7 +467,7 @@ impl StealthHttpClient {
             .map_err(|err| ObscuraNetError::Network(format!("failed to build wreq stealth client: {err}")))
     }
 
-    fn client(&self) -> Result<wreq::Client, ObscuraNetError> {
+    pub(crate) fn client(&self) -> Result<wreq::Client, ObscuraNetError> {
         if let Some(client) = self.rebuilt.lock().ok().and_then(|rebuilt| rebuilt.0.clone()) {
             return Ok(client);
         }
