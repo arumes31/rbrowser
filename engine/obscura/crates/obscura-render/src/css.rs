@@ -1656,6 +1656,10 @@ struct Rule {
     important_decls: String,
     normal_flags: DeclarationStreamFlags,
     important_flags: DeclarationStreamFlags,
+    /// rbrowser: the `--x: value` declarations of each stream, split once at parse time; the
+    /// cascade reads them for every element the rule matches.
+    normal_custom: Box<[(String, String)]>,
+    important_custom: Box<[(String, String)]>,
     candidate_slot: u32,
     /// Source order, for breaking specificity ties (later wins).
     order: usize,
@@ -1709,6 +1713,20 @@ struct DeclarationStreamFlags {
 /// walk or an allocated substituted copy for every matching element. This is
 /// computed once while the stylesheet is indexed; false positives would only
 /// cost work, while exact declaration-name checks keep the skip paths sound.
+fn custom_declarations(css: &str) -> impl Iterator<Item = (&str, &str)> {
+    crate::style::split_declarations(css).filter_map(|declaration| {
+        let (name, value) = declaration.split_once(':')?;
+        let name = name.trim();
+        (name.starts_with("--") && name.len() > 2).then(|| (name, value.trim()))
+    })
+}
+
+fn owned_custom_declarations(css: &str) -> Box<[(String, String)]> {
+    custom_declarations(css)
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
     let mut flags = DeclarationStreamFlags::default();
     let mut only_custom = true;
@@ -2675,18 +2693,25 @@ thread_local! {
     static CUSTOM_PROPERTY_SOURCES_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn custom_property_source_matches(parent: &HashMap<String, String>, own: &[(String, String)]) -> bool {
+fn same_custom_declarations(source: &[(String, String)], own: &[(&str, &str)]) -> bool {
+    source.len() == own.len()
+        && source.iter().zip(own).all(|((name, value), (own_name, own_value))| name == own_name && value == own_value)
+}
+
+fn custom_property_source_matches(parent: &HashMap<String, String>, own: &[(&str, &str)]) -> bool {
     CUSTOM_PROPERTY_SOURCES.with(|sources| {
-        sources.borrow().get(&(parent as *const _ as usize)).is_some_and(|(_, source)| source.as_slice() == own)
+        sources.borrow().get(&(parent as *const _ as usize)).is_some_and(|(_, source)| same_custom_declarations(source, own))
     })
 }
 
-fn remember_custom_property_source(own: &[(String, String)]) {
+fn remember_custom_property_source(own: &[(&str, &str)]) {
     // Siblings and descendants usually carry the same list; share one copy.
     let shared = CUSTOM_PROPERTY_SOURCES.with(|sources| {
-        sources.borrow().values().next().filter(|(_, source)| source.as_slice() == own).map(|(_, source)| source.clone())
+        sources.borrow().values().next().filter(|(_, source)| same_custom_declarations(source, own)).map(|(_, source)| source.clone())
     });
-    let source = shared.unwrap_or_else(|| std::rc::Rc::new(own.to_vec()));
+    let source = shared.unwrap_or_else(|| {
+        std::rc::Rc::new(own.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect())
+    });
     PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| *pending.borrow_mut() = Some(source));
 }
 
@@ -3507,6 +3532,8 @@ impl Stylesheet {
                 sheet.rules.push(Rule {
                     sel,
                     specificity,
+                    normal_custom: owned_custom_declarations(&normal_decls),
+                    important_custom: owned_custom_declarations(&important_decls),
                     normal_decls,
                     important_decls,
                     normal_flags,
@@ -4331,40 +4358,24 @@ impl Stylesheet {
         let effective = if !has_own_custom_properties && !registrations_change_parent {
             None
         } else {
-            let mut own: Vec<(String, String)> = Vec::new();
-            let mut collect_custom = |css: &str| {
-                for decl in crate::style::split_declarations(css) {
-                    if let Some((name, val)) = decl.split_once(':') {
-                        let name = name.trim();
-                        if name.starts_with("--") && name.len() > 2 {
-                            own.push((name.to_string(), val.trim().to_string()));
-                        }
-                    }
-                }
-            };
+            let mut own: Vec<(&str, &str)> = Vec::new();
             if shadow_normal_flags.has_custom_properties {
-                collect_custom(&shadow_scope_declarations.normal);
+                own.extend(custom_declarations(&shadow_scope_declarations.normal));
             }
             for &(_, _, i) in &normal_matched {
-                let rule = &self.rules[i];
-                if rule.normal_flags.has_custom_properties {
-                    collect_custom(&rule.normal_decls);
-                }
+                own.extend(self.rules[i].normal_custom.iter().map(|(name, value)| (name.as_str(), value.as_str())));
             }
             if inline_normal_flags.has_custom_properties {
-                collect_custom(&inline_normal);
+                own.extend(custom_declarations(&inline_normal));
             }
             for &(_, _, i) in &important_matched {
-                let rule = &self.rules[i];
-                if rule.important_flags.has_custom_properties {
-                    collect_custom(&rule.important_decls);
-                }
+                own.extend(self.rules[i].important_custom.iter().map(|(name, value)| (name.as_str(), value.as_str())));
             }
             if inline_important_flags.has_custom_properties {
-                collect_custom(&inline_important);
+                own.extend(custom_declarations(&inline_important));
             }
             if shadow_important_flags.has_custom_properties {
-                collect_custom(&shadow_scope_declarations.important);
+                own.extend(custom_declarations(&shadow_scope_declarations.important));
             }
 
             // rbrowser: `:root,:where(:root *){--x:...}` gives every element the declarations its parent
@@ -4378,8 +4389,8 @@ impl Stylesheet {
             // custom properties its parent already holds. Resolving would rebuild the parent's map, so
             // share it instead; with no var(), keyword or registration involved the result is equal.
             let unchanged = !registrations_change_parent
-                && own.iter().all(|(name, value)| {
-                    parent_props.get(name) == Some(value)
+                && own.iter().all(|&(name, value)| {
+                    parent_props.get(name).is_some_and(|parent| parent == value)
                         && !value.contains("var(")
                         && !self.registered_custom_properties.contains_key(name)
                         && !["initial", "inherit", "unset", "revert", "revert-layer"]
@@ -4407,6 +4418,7 @@ impl Stylesheet {
             let has_own = !own.is_empty();
             let mut own_names = std::collections::HashSet::new();
             for (k, v) in own {
+                let (k, v) = (k.to_string(), v.to_string());
                 own_names.insert(k.clone());
                 let registration = self.registered_custom_properties.get(&k);
                 let set_initial = |props: &mut HashMap<String, String>| {
@@ -4460,22 +4472,25 @@ impl Stylesheet {
             if own_names.iter().any(|name| {
                 resolved_props.get(name).is_some_and(|value| value.contains("var("))
             }) {
-                let resolution_environment = resolved_props.clone();
-                for name in own_names {
-                    let Some(value) = resolution_environment.get(&name) else {
-                        continue;
+                // rbrowser: every value resolves against the map before any is written back, so
+                // compute them all first instead of cloning the map as the environment.
+                let computed: Vec<(String, Option<String>)> = own_names
+                    .into_iter()
+                    .filter_map(|name| {
+                        let value = resolved_props.get(&name)?;
+                        let computed = substitute_var_value(value, &resolved_props, 0).or_else(|| {
+                            self.registered_custom_properties
+                                .get(&name)
+                                .and_then(|entry| entry.initial_value.clone())
+                        });
+                        Some((name, computed))
+                    })
+                    .collect();
+                for (name, value) in computed {
+                    match value {
+                        Some(value) => resolved_props.insert(name, value),
+                        None => resolved_props.remove(&name),
                     };
-                    if let Some(computed) = substitute_var_value(value, &resolution_environment, 0) {
-                        resolved_props.insert(name, computed);
-                    } else if let Some(initial) = self
-                        .registered_custom_properties
-                        .get(&name)
-                        .and_then(|entry| entry.initial_value.clone())
-                    {
-                        resolved_props.insert(name, initial);
-                    } else {
-                        resolved_props.remove(&name);
-                    }
                 }
             }
             if has_own || registration_changed_props {

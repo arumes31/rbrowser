@@ -293,6 +293,15 @@ Every change is marked with an `rbrowser:` comment.
   property, decision or animation state. It showed one older bug: a same-size image swap updates
   only the final layout's ratio, and a later layout from the query seed kept the first image's
   ratio. The intrinsic loop now also replaces a ratio it installed itself.
+- **Custom properties are split once per rule** (`css.rs` `Rule::normal_custom`,
+  `apply_internal`): for every element the cascade re-split the declaration text of each matched
+  rule with custom properties and copied every `--x: value` pair into two new strings, then
+  cloned the whole resolved map again as the environment for `var()` inside its own values.
+  Rules now keep their custom declarations split at parse time, the element borrows them and
+  allocates only when it builds a new map, and its own values are resolved against the map before
+  any is written back. nytimes.com's snapshot (5,962 elements, 6,142 rules): full cascade 1.9 to
+  2.4 s before, 1.08 to 1.31 s after (interleaved runs); styles, custom properties and rects are
+  identical on it and on the theverge.com, nova and tgju.ir snapshots.
 - **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,
   `paint_shaped_inline_text`): shaped paragraph text was drawn after everything else in its
   stacking context, so the text of the page showed through fixed banners, dialogs and every
