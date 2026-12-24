@@ -144,6 +144,9 @@ pub(crate) struct RelationalInvalidation {
     pub structural_side_effect: bool,
     pub text_side_effect: bool,
     pub unrepresentable_outer_path: bool,
+    /// rbrowser: the argument holds a selector list with a combinator, whose left compounds can
+    /// match the anchor itself or elements outside its subtree.
+    pub escapes_anchor: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1098,6 +1101,40 @@ fn selector_contains_pseudo(selector: &str, names: &[&str]) -> bool {
     false
 }
 
+/// rbrowser: whether a `:has()` argument nests `:is()`, `:where()`, `:not()` or `:matches()` /
+/// `:any()` with a combinator inside. `:has(:is(.outer .inner))` matches `.outer` anywhere above
+/// `.inner`, the anchor and its ancestors included, which neither the relative keys nor the anchor
+/// candidates of a change describe.
+fn relative_selector_escapes_anchor(selector: &str) -> bool {
+    let chars = selector.to_ascii_lowercase().chars().collect::<Vec<_>>();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != ':' {
+            index += 1;
+            continue;
+        }
+        let (name, next) = consume_css_identifier(&chars, index + 1);
+        let listed = matches!(
+            name.trim_start_matches("-webkit-").trim_start_matches("-moz-"),
+            "is" | "where" | "not" | "matches" | "any"
+        );
+        if listed && chars.get(next) == Some(&'(') {
+            let Some(close) = matching_delimiter(&chars, next, '(', ')') else {
+                return true;
+            };
+            let arguments: String = chars[next + 1..close].iter().collect();
+            if split_selector_list(&arguments)
+                .iter()
+                .any(|alternative| invalidation_compounds(alternative.trim()).0.len() > 1)
+            {
+                return true;
+            }
+        }
+        index = next.max(index + 1);
+    }
+    false
+}
+
 fn selector_contains_adjacent_combinator(selector: &str) -> bool {
     let chars = selector.chars().collect::<Vec<_>>();
     let mut index = 0usize;
@@ -1359,6 +1396,9 @@ fn note_compound_dependencies(
                             text_side_effect,
                             unrepresentable_outer_path: reaches
                                 .contains(InvalidationReaches::CONSERVATIVE),
+                            escapes_anchor: alternatives
+                                .iter()
+                                .any(|alternative| relative_selector_escapes_anchor(alternative)),
                         });
                         for alternative in alternatives {
                             note_selector_dependencies(
@@ -8237,6 +8277,16 @@ mod tests {
         let style = tree.query_selector("style").unwrap().unwrap();
         assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
         assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
+
+    #[test]
+    fn relative_selector_lists_with_combinators_escape_the_anchor() {
+        for escaping in [":is(.outer .inner)", "> :where(.a > .b)", ".x:not(.a + .b)", ":-webkit-any(.a ~ .b)", ".x :is(.y, .a .b)"] {
+            assert!(relative_selector_escapes_anchor(escaping), "{escaping}");
+        }
+        for local in [".signal", "> .a .b", ".a:not([hidden])", ":is(.a, .b)", "[data-x=\"a b\"]", ".a:not(.b):is(.c)", "+ .a ~ .b"] {
+            assert!(!relative_selector_escapes_anchor(local), "{local}");
+        }
     }
 
     #[test]

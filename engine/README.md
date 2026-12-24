@@ -335,8 +335,10 @@ Every change is marked with an `rbrowser:` comment.
   turned every inline-style write in the document into a full cascade. Such dependencies now also carry
   RELATIONAL, and the planner restyles only that rule's anchors among the ancestors and preceding
   siblings of the changed element. Nested `:has()` and anchors behind a mixed outer path keep the full
-  fallback. On a YouTube watch page the full-cascade fallbacks during start-up went from 50 to 1 in 16 s
-  and the cascade took 23 % fewer page-thread cycles.
+  fallback. On a YouTube watch page the full-cascade fallbacks during start-up went from 50 to 1 in 16 s.
+  A `:has()` argument with a selector list that holds a combinator (`:has(:is(.outer .inner))`) can
+  match the anchor or elements outside its subtree; `RelationalInvalidation::escapes_anchor` sends it,
+  and the same shape after a DOM insert or removal (a gap that predates this change), to the full cascade.
 - **The emoji-font check skips ASCII** (`inline.rs` `text_may_need_emoji_font`): every layout
   decoded every char of every text node, inline scripts and JSON included, to decide whether to load
   the color emoji face. Every candidate starts with the UTF-8 lead byte C2, E2, E3, EF or F0, so

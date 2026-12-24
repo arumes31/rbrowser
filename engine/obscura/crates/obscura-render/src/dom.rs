@@ -3667,6 +3667,10 @@ fn add_relational_tree_invalidation(
         if !triggered {
             continue;
         }
+        // rbrowser: the anchor need not be among the candidates.
+        if invalidation.escapes_anchor {
+            return false;
+        }
         for anchor in candidates.iter().copied() {
             if !invalidation.anchor_may_match(tree, anchor) {
                 continue;
@@ -3705,6 +3709,9 @@ fn add_relational_attribute_invalidation(
         .iter()
         .filter(|invalidation| rule_orders.contains(&invalidation.rule_order))
     {
+        if invalidation.escapes_anchor {
+            return false;
+        }
         for anchor in candidates.iter().copied() {
             if !invalidation.anchor_may_match(tree, anchor) {
                 continue;
@@ -3722,6 +3729,8 @@ fn add_relational_attribute_invalidation(
 /// rbrowser: whether a removed subtree may no longer show the keys the retained styles saw: it is
 /// gone or back in the document, or another change of this batch (before or after the removal)
 /// touched a node inside it.
+// shortcut: trusts that a removed NodeId still names the removed node. Only tests and a failed shadow
+// attach free slots (DomTree::remove); carry node_allocation_generation in Remove if that changes.
 fn removed_subtree_changed(tree: &DomTree, root: NodeId, batch: &[RetainedStyleMutation]) -> bool {
     if tree.borrow_node(root).is_none() || tree.is_connected(root) {
         return true;
@@ -20048,6 +20057,22 @@ mod tests {
                 expectation: Incremental,
             },
             RetainedDifferentialCase {
+                name: "relative selector list reaching an anchor ancestor",
+                css: ".subject:has(:is(.scope[data-mode=on] .grand)){width:99px}",
+                target: "scope",
+                attribute: "data-mode",
+                new_value: "on",
+                expectation: ConservativeFallback,
+            },
+            RetainedDifferentialCase {
+                name: "relative selector list reaching the anchor",
+                css: ".subject:has(:is(.subject[data-state=on] > .child)){width:98px}",
+                target: "subject",
+                attribute: "data-state",
+                new_value: "on",
+                expectation: ConservativeFallback,
+            },
+            RetainedDifferentialCase {
                 name: "nested relative selector keeps full fallback",
                 css: ".scope:has(.subject:has(.grand[data-x=on])){width:95px}",
                 target: "grand",
@@ -20906,6 +20931,23 @@ mod tests {
         finish_retained_tree_case(
             "removed relative match", &tree, &mut cache, initial,
             TreeStyleMutation::Remove { node: signal, old_parent: section }, Incremental,
+        );
+
+        // A selector list inside the argument reaches a sibling of an anchor ancestor, outside the
+        // candidates of the removal.
+        let tree = parse_html(
+            r#"<style>.subject:has(:is(.mark ~ * .grand)){width:177px}.clean{height:7px}</style>
+               <main id=parent><b id=mark class=mark></b><div><section class=subject><span><i class=grand></i></span></section></div><aside class=clean></aside></main>"#,
+        );
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let mark = tree.get_element_by_id("mark").unwrap();
+        tree.remove_child(mark);
+        finish_retained_tree_case(
+            "removal under a selector list in has", &tree, &mut cache, initial,
+            TreeStyleMutation::Remove { node: mark, old_parent: parent },
+            RetainedDifferentialExpectation::ConservativeFallback,
         );
 
         // The key left the subtree in the same batch, before and after the removal.
