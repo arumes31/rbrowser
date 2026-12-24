@@ -92,6 +92,9 @@ impl InvalidationReaches {
     /// The selector needs a correctness-first fallback which phase 2 must not
     /// narrow to a local traversal.
     pub const CONSERVATIVE: Self = Self(1 << 3);
+    /// rbrowser: set together with CONSERVATIVE on dependencies inside a `:has()` argument. The
+    /// retained planner can then limit an attribute change to that rule's `:has()` anchors.
+    pub const RELATIONAL: Self = Self(1 << 4);
 
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -1361,7 +1364,8 @@ fn note_compound_dependencies(
                             note_selector_dependencies(
                                 map,
                                 alternative.trim(),
-                                InvalidationReaches::CONSERVATIVE,
+                                InvalidationReaches::CONSERVATIVE
+                                    .union(InvalidationReaches::RELATIONAL),
                                 rule_order,
                                 false,
                             );

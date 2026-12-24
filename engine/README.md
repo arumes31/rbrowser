@@ -321,6 +321,14 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Attribute changes under `:has()` stay incremental** (`css.rs` `InvalidationReaches::RELATIONAL`,
+  `dom.rs` `add_relational_attribute_invalidation`): a dependency inside a `:has()` argument was
+  only CONSERVATIVE, so one rule such as `.ytp-volume-area:has(>.ytp-mute-button[style*="display: none"])`
+  turned every inline-style write in the document into a full cascade. Such dependencies now also carry
+  RELATIONAL, and the planner restyles only that rule's anchors among the ancestors and preceding
+  siblings of the changed element. Nested `:has()` and anchors behind a mixed outer path keep the full
+  fallback. On a YouTube watch page the full-cascade fallbacks during start-up went from 50 to 1 in 16 s
+  and the cascade took 23 % fewer page-thread cycles.
 - **The emoji-font check skips ASCII** (`inline.rs` `text_may_need_emoji_font`): every layout
   decoded every char of every text node, inline scripts and JSON included, to decide whether to load
   the color emoji face. Every candidate starts with the UTF-8 lead byte C2, E2, E3, EF or F0, so
