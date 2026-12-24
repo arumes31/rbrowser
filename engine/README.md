@@ -311,6 +311,16 @@ Every change is marked with an `rbrowser:` comment.
   runs). Rules, index and invalidation maps are identical on it, on the nytimes, theverge, nova and
   tgju styles and on a fixture with escapes, namespaces, Unicode whitespace and unclosed nested
   blocks.
+- **Appended stylesheets continue the cached sheet** (`css.rs` `StylesheetCache::get_or_parse`,
+  `Stylesheet::append_sources`, `ParseContinuation`): every stylesheet miss parsed all sources again,
+  although pages that add `<style>` elements only append to them. The cache now keeps the parse
+  state that crosses sources (rule order, layer names, winning `@keyframes`) and continues the
+  cached sheet with just the new sources; edits elsewhere still parse in full. A YouTube watch
+  page adds a few KB to 3.8 MB of CSS: such a miss took ~700 ms and now 4.7 ms live. A sheet still
+  shared with a layout is cloned first (61 ms for 25,736 rules). Checked by a unit test that
+  resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
+  `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
+  theverge, tgju and nova styles: all equal to a full parse.
 - **`link.href` resolves** (`bootstrap.js` `get href`): `<link>` returned its raw attribute, so
   pages that read their own stylesheet or preload URLs got `/s/a.css` instead of an absolute URL.
 - **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,

@@ -237,7 +237,7 @@ impl RelationalInvalidation {
 /// look up the changed id/class/attribute/local-name/state and receive one or
 /// more traversal reaches. The renderer uses those reaches to retain clean
 /// computed styles, with a full-cascade fallback for unrepresentable paths.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InvalidationMap {
     quirks: bool,
     ids: HashMap<String, Vec<InvalidationDependency>>,
@@ -1674,6 +1674,7 @@ struct ParsedRule {
     layer: Option<LayerOrder>,
 }
 
+#[derive(Clone)]
 struct Rule {
     sel: CompiledSelector,
     specificity: u32,
@@ -1786,6 +1787,7 @@ fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
     flags
 }
 
+#[derive(Clone)]
 struct PseudoRule {
     sel: CompiledSelector,
     specificity: u32,
@@ -1799,7 +1801,7 @@ struct PseudoRule {
     layer: Option<LayerOrder>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PseudoRuleMap {
     quirks: bool,
     rules: Vec<PseudoRule>,
@@ -1940,7 +1942,7 @@ struct LayerOrder(Vec<u32>);
 /// Global author-layer name table for one `Stylesheet` parse. Layer ordering
 /// spans all style sources in document order, so this registry must outlive
 /// each individual `<style>`/linked stylesheet source.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct LayerRegistry {
     named: HashMap<(Vec<u32>, String), LayerOrder>,
     next_child: HashMap<Vec<u32>, u32>,
@@ -2663,6 +2665,7 @@ fn evaluate_container_query_expr(
 }
 
 /// An indexed set of author rules ready for fast per-element matching.
+#[derive(Clone)]
 pub struct Stylesheet {
     rules: Vec<Rule>,
     /// Rules whose subject can match this stylesheet's featureless shadow
@@ -2764,6 +2767,7 @@ pub struct StylesheetCache {
     hits: u64,
     misses: u64,
     delta_reuses: u64,
+    continuations: u64,
 }
 
 /// rbrowser: the rules that differ between the cached stylesheet and its replacement when a page
@@ -2913,6 +2917,16 @@ fn changed_rule_region<'a, 'b>(a: &'a str, b: &'b str) -> Option<(&'a str, &'b s
         .then(|| (&a[start..a_end], &b[start..b_end]))
 }
 
+/// rbrowser: the parse state that outlives one source (rule order, layer names, the winning
+/// `@keyframes` of each name). Kept with a cached sheet, so a miss whose sources only append to
+/// the cached ones parses just the new sources.
+#[derive(Clone, Default)]
+struct ParseContinuation {
+    order: usize,
+    layers: LayerRegistry,
+    keyframe_winners: HashMap<String, (Option<LayerOrder>, bool, usize)>,
+}
+
 struct CachedStylesheet {
     sources: Vec<String>,
     viewport_bits: (u32, u32),
@@ -2922,6 +2936,7 @@ struct CachedStylesheet {
     external_generation: u64,
     source_bytes: usize,
     sheet: Arc<Stylesheet>,
+    continuation: ParseContinuation,
 }
 
 impl StylesheetCache {
@@ -2979,16 +2994,30 @@ impl StylesheetCache {
         }
 
         self.misses = self.misses.saturating_add(1);
-        self.previous_sources = self.entry.take()
+        let old = self.entry.take()
             .filter(|old| old.viewport_bits == viewport_bits && old.media_type == media_type
-                && old.quirks == tree.is_quirks())
-            .map(|old| old.sources);
-        let sheet = Arc::new(Stylesheet::parse_for_viewport_and_media(
-            tree,
-            sources,
-            viewport,
-            media_type,
-        ));
+                && old.quirks == tree.is_quirks());
+        // rbrowser: pages that add style elements only append sources (YouTube adds a few KB to
+        // 3.8 MB of CSS); those continue the cached sheet instead of parsing everything again.
+        let mut continuation = ParseContinuation::default();
+        let mut continued = None;
+        self.previous_sources = old.map(|old| {
+            if sources.len() > old.sources.len() && sources.starts_with(&old.sources) {
+                // shortcut: a sheet still shared with a layout is cloned (61 ms for 25,736 rules against
+                // ~600 ms to parse them); share rule text if that clone shows up in profiles.
+                let mut sheet = Arc::try_unwrap(old.sheet).unwrap_or_else(|shared| (*shared).clone());
+                continuation = old.continuation;
+                sheet.append_sources(tree, &sources[old.sources.len()..], viewport, media_type, &mut continuation);
+                continued = Some(sheet);
+                self.continuations = self.continuations.saturating_add(1);
+            }
+            old.sources
+        });
+        let sheet = Arc::new(continued.unwrap_or_else(|| {
+            let mut sheet = Stylesheet::parse_for_viewport_and_media(tree, &[], viewport, media_type);
+            sheet.append_sources(tree, sources, viewport, media_type, &mut continuation);
+            sheet
+        }));
         let source_bytes = sources
             .iter()
             .try_fold(0usize, |total, source| total.checked_add(source.len()));
@@ -3009,6 +3038,7 @@ impl StylesheetCache {
                 external_generation: tree.external_stylesheet_generation(),
                 source_bytes,
                 sheet: Arc::clone(&sheet),
+                continuation,
             });
         } else {
             self.entry = None;
@@ -3029,6 +3059,11 @@ impl StylesheetCache {
 
     pub fn delta_reuse_count(&self) -> u64 {
         self.delta_reuses
+    }
+
+    /// rbrowser: misses served by continuing the cached sheet with appended sources.
+    pub fn continuation_count(&self) -> u64 {
+        self.continuations
     }
 
     pub fn hit_count(&self) -> u64 {
@@ -3314,9 +3349,25 @@ impl Stylesheet {
             after_rules: PseudoRuleMap { quirks, ..Default::default() },
             placeholder_rules: PseudoRuleMap { quirks, ..Default::default() },
         };
-        let mut order = 0usize;
-        let mut layers = LayerRegistry::default();
-        let mut keyframe_winners = HashMap::<String, (Option<LayerOrder>, bool, usize)>::new();
+        sheet.append_sources(tree, sources, viewport, media_type, &mut ParseContinuation::default());
+        sheet
+    }
+
+    /// rbrowser: parse `sources` after the ones that left `state`. Nothing runs on the sheet after
+    /// its last source, so a cached sheet continued with its state equals a parse of all sources.
+    fn append_sources(
+        &mut self,
+        tree: &DomTree,
+        sources: &[String],
+        viewport: (f32, f32),
+        media_type: CssMediaType,
+        state: &mut ParseContinuation,
+    ) {
+        let quirks = tree.is_quirks();
+        let sheet = self;
+        let mut order = state.order;
+        let mut layers = std::mem::take(&mut state.layers);
+        let mut keyframe_winners = std::mem::take(&mut state.keyframe_winners);
         for src in sources {
             let parsed = parse_stylesheet_for_viewport_preserving_containers_in_layer(
                 src,
@@ -3571,7 +3622,7 @@ impl Stylesheet {
                 order += 1;
             }
         }
-        sheet
+        *state = ParseContinuation { order, layers, keyframe_winners };
     }
 
     pub fn pseudo_styles(
@@ -8210,6 +8261,111 @@ mod tests {
         let sheet = Stylesheet::parse(&tree, &[".p { color: red; .q { content: '}' ; left: 1pxü }".to_string()]);
         let decls: Vec<_> = sheet.rules.iter().map(|rule| rule.normal_decls.as_str()).collect();
         assert_eq!(decls, ["content:'}';left:1px;", "color:red;"]);
+    }
+
+    /// Everything a parse produces except compiled selectors (their keys, specificity and
+    /// invalidation entries stand in for them), with hash maps sorted.
+    fn sheet_fingerprint(sheet: &Stylesheet) -> String {
+        fn sorted<V: std::fmt::Debug>(name: &str, map: &HashMap<String, V>) -> Vec<String> {
+            let mut lines: Vec<_> = map.iter().map(|(key, value)| format!("{name} {key} {value:?}")).collect();
+            lines.sort();
+            lines
+        }
+        fn pseudo(name: &str, map: &PseudoRuleMap) -> Vec<String> {
+            let mut lines: Vec<_> = map.rules.iter().map(|r| format!(
+                "{name} {} {:?} {:?} {:?} {:?} {} {} {:?} {:?}",
+                r.specificity, r.normal_decls, r.important_decls, r.normal_flags, r.important_flags,
+                r.candidate_slot, r.order, r.container_condition_id, r.layer,
+            )).collect();
+            for (key, index) in [("id", &map.by_id), ("class", &map.by_class), ("attr", &map.by_attribute), ("local", &map.by_local)] {
+                lines.extend(sorted(&format!("{name} {key}"), index));
+            }
+            lines.push(format!("{name} {:?} {:?} {}", map.by_root, map.universal, map.candidate_slot_count));
+            lines
+        }
+        let mut lines: Vec<String> = sheet.rules.iter().map(|r| format!(
+            "R {} {:?} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?}",
+            r.specificity, r.normal_decls, r.important_decls, r.normal_flags, r.important_flags,
+            r.normal_custom, r.important_custom, r.candidate_slot, r.order, r.container_condition_id, r.layer,
+        )).collect();
+        for (key, index) in [("id", &sheet.by_id), ("class", &sheet.by_class), ("attr", &sheet.by_attribute), ("local", &sheet.by_local)] {
+            lines.extend(sorted(key, index));
+        }
+        lines.push(format!("U {:?} {:?} {:?} {:?} {}", sheet.universal, sheet.by_root, sheet.host_rules, sheet.slotted_rules, sheet.candidate_slot_count));
+        let mut keyframes: Vec<_> = sheet.keyframes.iter().map(|(name, frames)| {
+            let mut tracks: Vec<_> = frames.tracks.iter().map(|track| format!("{track:?}")).collect();
+            tracks.sort();
+            format!("K {name} {:?} {tracks:?}", frames.stops)
+        }).collect();
+        keyframes.sort();
+        lines.extend(keyframes);
+        lines.extend(sorted("P", &sheet.registered_custom_properties));
+        lines.push(format!("C {:?}", sheet.container_conditions));
+        for (name, map) in [("before", &sheet.before_rules), ("after", &sheet.after_rules), ("placeholder", &sheet.placeholder_rules)] {
+            lines.extend(pseudo(name, map));
+        }
+        let map = &sheet.invalidation_map;
+        for (key, index) in [("Iid", &map.ids), ("Iclass", &map.classes), ("Iattr", &map.attributes), ("Ilocal", &map.local_names), ("Istate", &map.states)] {
+            lines.extend(sorted(key, index));
+        }
+        lines.push(format!(
+            "I {:?} {:?} {:?} {:?} {:?} {} {} {} {} {}",
+            map.conservative_rule_orders, map.relational_rule_orders, map.unkeyed_relational_rule_orders,
+            map.relational_invalidations, map.structural_invalidations, map.adjacent_sibling_selectors,
+            map.general_sibling_selectors, map.unkeyed_sibling_selectors, map.dynamic_attribute_reads, map.quirks,
+        ));
+        lines.join("\n")
+    }
+
+    /// Splits after every source: the cache continues the first k sources with the rest and
+    /// must give the full parse (an empty prefix continues too). Returns how many splits continued.
+    fn assert_continuation_matches_full_parse(tree: &DomTree, sources: &[String]) -> u64 {
+        let viewport = (1280.0, 800.0);
+        let full = sheet_fingerprint(&Stylesheet::parse_for_viewport_and_media(tree, sources, viewport, CssMediaType::Screen));
+        let mut continued = 0;
+        for split in 0..sources.len() {
+            let mut cache = StylesheetCache::default();
+            cache.get_or_parse(tree, &sources[..split], viewport, CssMediaType::Screen);
+            let (sheet, hit) = cache.get_or_parse(tree, sources, viewport, CssMediaType::Screen);
+            assert!(!hit);
+            let got = sheet_fingerprint(&sheet);
+            if let Some((a, b)) = got.lines().zip(full.lines()).find(|(a, b)| a != b) {
+                panic!("continuing after {split} of {} sources differs:\n{}\n{}", sources.len(), &a[..a.len().min(300)], &b[..b.len().min(300)]);
+            }
+            assert!(got == full, "continuing after {split} of {} sources differs in length", sources.len());
+            continued += cache.continuation_count();
+        }
+        continued
+    }
+
+    #[test]
+    fn appended_sources_continue_the_cached_sheet_like_a_full_parse() {
+        // Later sources override or extend state earlier ones left: keyframes of the same name
+        // (prefixed, layered), layer statements naming earlier layers, @property, @container,
+        // pseudo-element rules and multi-key selectors that take candidate slots.
+        let sources: Vec<String> = [
+            "@layer base, theme; @keyframes spin { to { opacity: 0 } } .a, #b { color: red }",
+            "@layer theme { .a { color: blue } @keyframes spin { to { opacity: .5 } } }",
+            "@-webkit-keyframes spin { to { opacity: 1 } } @property --x { syntax: '<length>'; inherits: false; initial-value: 1px }",
+            "@container card (min-width: 400px) { .c::before { content: 'x' } } input::placeholder { color: gray }",
+            "@layer base { .d.e { --y: 2; width: var(--y) } .f::after { content: attr(data-f) } } @keyframes spin { to { opacity: .25 } }",
+            "div.g > span.h ~ p:hover { left: 1px !important } :host(.i) { top: 0 } ::slotted(.j) { top: 1px }",
+        ].iter().map(|source| source.to_string()).collect();
+        for quirks_doc in ["<!DOCTYPE html><html><body></body></html>", "<html><body></body></html>"] {
+            let tree = obscura_dom::parse_html(quirks_doc);
+            assert_eq!(assert_continuation_matches_full_parse(&tree, &sources), sources.len() as u64);
+        }
+
+        // Sources that change rather than append are parsed again in full.
+        let tree = obscura_dom::parse_html("<!DOCTYPE html><html><body></body></html>");
+        let mut cache = StylesheetCache::default();
+        cache.get_or_parse(&tree, &sources[..3], (1280.0, 800.0), CssMediaType::Screen);
+        let mut edited = sources.clone();
+        edited[1] = ".a { color: green }".to_string();
+        let (sheet, _) = cache.get_or_parse(&tree, &edited, (1280.0, 800.0), CssMediaType::Screen);
+        assert_eq!(cache.continuation_count(), 0);
+        let full = Stylesheet::parse_for_viewport_and_media(&tree, &edited, (1280.0, 800.0), CssMediaType::Screen);
+        assert!(sheet_fingerprint(&sheet) == sheet_fingerprint(&full));
     }
 
     fn test_invalidation_map(css: &str) -> InvalidationMap {
