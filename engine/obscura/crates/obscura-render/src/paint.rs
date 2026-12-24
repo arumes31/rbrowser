@@ -15042,6 +15042,38 @@ mod tests {
     }
 
     #[test]
+    fn query_seed_replaces_the_ratio_of_a_swapped_image() {
+        // A same-size image swap patches only the final layout, so the query seed still carries
+        // the first image's ratio. The next flush starts from that seed and its query passes
+        // reuse the image's style; the ratio must still follow the selected image.
+        let resources = || RenderResourceCache::with_loader(|url: &str| {
+            let (width, height) = match url {
+                "https://assets.test/a.svg" => (20, 10),
+                "https://assets.test/b.svg" => (40, 30),
+                _ => panic!("unexpected resource: {url}"),
+            };
+            Some(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"/>"#).into_bytes())
+        });
+        let filler = (0..20).map(|index| format!("<p>filler {index}</p>")).collect::<String>();
+        let tree = parse_html(&format!(r#"<style>
+            #container {{container-type:inline-size;width:200px}}
+            img {{display:block;width:80px;height:40px}}
+            @container (min-width:100px) {{#marker {{height:10px}}}}
+            </style><div id=container><img id=image src='https://assets.test/a.svg'><div id=marker></div></div>{filler}"#));
+        let image = tree.get_element_by_id("image").unwrap();
+        let mut case = QuerySeedCase::new(resources(), resources());
+        case.flush(&tree, &[], 0.0);
+        assert_eq!(case.previous.as_ref().unwrap().layout.rects[&image].height, 40.0);
+        case.set_attribute(&tree, image, "src", "https://assets.test/b.svg", 1.0);
+        assert_eq!(case.previous.as_ref().unwrap().layout.styles[&image].aspect_ratio, Some(40.0 / 30.0));
+        let marker = tree.get_element_by_id("marker").unwrap();
+        case.set_attribute(&tree, marker, "style", "width:50px", 2.0);
+        let current = case.previous.as_ref().unwrap();
+        assert_eq!(current.layout.rects[&image].height, 40.0);
+        assert_eq!(current.layout.styles[&image].aspect_ratio, Some(40.0 / 30.0));
+    }
+
+    #[test]
     fn query_seed_clears_cancelled_waapi_samples_after_unrelated_damage() {
         let tree = parse_html(r#"<style>
             #container {container-type:inline-size;width:200px}

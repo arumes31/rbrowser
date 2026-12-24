@@ -2211,6 +2211,18 @@ impl AnimationTimelineState {
         }
     }
 
+    /// rbrowser: every node this timeline holds state for. A cascade that reuses a node's
+    /// retained style does not touch the timeline, so query passes recascade these.
+    pub(crate) fn animated_nodes(&self) -> impl Iterator<Item = obscura_dom::tree::NodeId> + '_ {
+        self.instances
+            .keys()
+            .chain(&self.display_suppressed)
+            .chain(self.start_candidates.keys())
+            .chain(self.subtree_start_candidates.keys())
+            .copied()
+            .chain(self.waapi.values().map(|animation| animation.node))
+    }
+
     pub fn register_waapi(&mut self, animation: WaapiAnimation) {
         self.waapi.insert(animation.id, animation);
     }

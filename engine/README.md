@@ -281,6 +281,18 @@ Every change is marked with an `rbrowser:` comment.
   The bar now builds its floats only when it has inline flow, and after the box tree is built
   the map keeps only boxes the root reaches, for any other builder that falls back the same
   way. Snapshots of tgju.ir, nova and theverge.com give identical rects in five layouts each.
+- **Container query passes recascade only what their rules reach** (`dom.rs` the pass loop in
+  `layout_dom_with_web_fonts_pass_limit_and_query_seed`, the intrinsic-image loop in
+  `layout_dom_once`): every pass after the first ran the whole cascade again, about 65 ms on
+  theverge.com's snapshot. A pass can only change elements a conditional rule's selector matches,
+  their subtrees and ancestor chains, so those and the nodes with animation state are cascaded
+  and every other element keeps the previous pass's style (unless they are half the document, or
+  with shadow sheets or style queries). Average cascade time per layout: theverge.com 76 to 37 ms,
+  nova 295 to 65 ms (whole layout 619 to 409 ms). A full-cascade comparison on both snapshots and
+  across the render suite (137 passes, reuse forced) found no differing style, rect, custom
+  property, decision or animation state. It showed one older bug: a same-size image swap updates
+  only the final layout's ratio, and a later layout from the query seed kept the first image's
+  ratio. The intrinsic loop now also replaces a ratio it installed itself.
 - **In-flow text paints under positioned layers** (`paint.rs` `paint_laid_dom_scrolled`,
   `paint_shaped_inline_text`): shaped paragraph text was drawn after everything else in its
   stacking context, so the text of the page showed through fixed banners, dialogs and every

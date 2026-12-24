@@ -5482,8 +5482,42 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             .clamp(4, CONTAINER_LAYOUT_SAFETY_LIMIT)
     });
     let mut needs_fallback = false;
+    // rbrowser: a query pass changes only what a conditional rule can reach: the elements its
+    // selectors match (wherever a container may appear), their subtrees and ancestor chains.
+    // Every other element keeps the previous pass's style instead of a whole-document cascade.
+    // Nodes with animation state are recascaded too, so each pass registers them as before.
+    let query_pass_fresh = (shadow_sheets.is_empty() && !sheet.has_style_container_queries())
+        .then(|| {
+            let mut fresh = HashSet::new();
+            let mut matcher = tree.matcher();
+            add_container_query_reset_scopes(
+                tree, tree.document(), &sheet, &mut matcher, &HashSet::new(), true, false,
+                &mut fresh,
+            );
+            let animated: Vec<NodeId> = animation_timeline
+                .animated_nodes()
+                .chain(animation_before.iter().flat_map(|before| before.animated_nodes()))
+                .collect();
+            for node in animated {
+                if tree.get_node(node).is_some() {
+                    add_style_subtree(tree, node, &mut fresh);
+                }
+            }
+            fresh
+        })
+        .filter(|fresh| fresh.len().saturating_mul(2) < laid.styles.len());
     for pass in 2..=max_passes {
         *animation_timeline = animation_before.as_ref().expect("query timeline").clone();
+        let retained = query_pass_fresh.as_ref().map(|fresh| {
+            let previous = previous_candidate.as_ref().map_or(&laid, |(layout, _, _)| layout);
+            (
+                RetainedStyleMaps {
+                    styles: previous.styles.clone(),
+                    custom_properties: previous.custom_properties.clone(),
+                },
+                fresh.clone(),
+            )
+        });
         let (next, signature, pass_query, pass_cascade) = layout_dom_once(
                 tree,
                 viewport,
@@ -5492,7 +5526,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
                 &sheet,
                 &shadow_sheets,
                 Some(&snapshot),
-                None,
+                retained,
                 animation_sample,
                 animation_timeline,
             );
@@ -7351,10 +7385,14 @@ fn layout_dom_once(
                 continue;
             }
             if let Some(s) = styles.get_mut(&nid) {
+                // rbrowser: a retained style already carries the ratio this loop installed from
+                // the previous image; a fresh cascade never sets replaced_intrinsic.
+                let installed_ratio = s.replaced_intrinsic.is_some()
+                    && s.aspect_ratio_is_intrinsic && !s.aspect_ratio_is_mapped;
                 s.intrinsic_size = metadata.natural_size();
                 s.replaced_intrinsic = Some(metadata);
                 s.ratio_only_available_width = ratio_only_available_widths.get(&nid).copied();
-                if (s.aspect_ratio.is_none() || s.aspect_ratio_is_mapped)
+                if (s.aspect_ratio.is_none() || s.aspect_ratio_is_mapped || installed_ratio)
                     && metadata.ratio.is_some()
                 {
                     s.aspect_ratio = metadata.ratio;
@@ -17695,6 +17733,81 @@ mod tests {
         let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
         assert!((laid.rects[&tree.get_element_by_id("leaf").unwrap()].width - 150.0).abs() < 0.1);
         assert_eq!(telemetry.passes, 3);
+    }
+
+    #[test]
+    fn container_query_passes_recascade_only_what_conditional_rules_reach() {
+        // Three passes over a document where most elements match no conditional rule: those
+        // keep the previous pass's style, while subjects, their subtrees and a custom property
+        // set inside @container still resolve as in a whole-document cascade.
+        let filler = (0..60)
+            .map(|index| format!(r#"<p class="filler" style="margin:{index}px 0">text {index}</p>"#))
+            .collect::<String>();
+        let tree = parse_html(&format!(r#"<html><head><style>
+                body {{ color: rgb(1, 2, 3) }}
+                #outer {{ container-type:inline-size; width:400px }}
+                #inner {{ container:inner / inline-size; width:100px }}
+                #leaf {{ width:10px; height:10px }}
+                #leaf span {{ display:block; width:var(--w, 1px); height:1px }}
+                @keyframes pulse {{ from {{ opacity:0.5 }} to {{ opacity:1 }} }}
+                .filler:first-child {{ animation: pulse 1s infinite }}
+                @container (min-width:300px) {{ #inner {{ width:250px }} }}
+                @container inner (min-width:200px) {{ #leaf {{ width:150px; --w:7px; color: rgb(9, 9, 9) }} }}
+            </style></head><body>
+                <div id="outer"><div id="inner"><div id="leaf"><span id="child"></span></div></div></div>
+                <div id="fillers">{filler}</div>
+            </body></html>"#));
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        assert_eq!(telemetry.passes, 3);
+        let leaf = tree.get_element_by_id("leaf").unwrap();
+        let child = tree.get_element_by_id("child").unwrap();
+        assert!((laid.rects[&leaf].width - 150.0).abs() < 0.1);
+        assert!((laid.rects[&child].width - 7.0).abs() < 0.1);
+        assert_eq!(laid.styles[&child].color, Some([9, 9, 9, 255]));
+        let fillers: Vec<NodeId> = tree.query_selector_all(".filler").unwrap();
+        assert_eq!(fillers.len(), 60);
+        for (index, filler) in fillers.iter().enumerate() {
+            assert_eq!(laid.styles[filler].color, Some([1, 2, 3, 255]));
+            assert!((laid.rects[filler].height - laid.rects[&fillers[0]].height).abs() < 0.1, "filler {index}");
+        }
+        assert!(laid.styles[&fillers[0]].animation_name.is_some());
+    }
+
+    #[test]
+    fn container_query_passes_resize_reused_sibling_subtrees() {
+        // #b matches no conditional rule, so query passes reuse its subtree's styles while a
+        // query on #outer shrinks it from 500px to 300px. Percentages, calc(), aspect-ratio and
+        // a native control inside it must still resolve against the new width.
+        let filler = (0..80).map(|index| format!("<p>filler {index}</p>")).collect::<String>();
+        let tree = parse_html(&format!(r#"<html><head><style>
+                #outer {{ container-type:inline-size; width:600px; display:flex }}
+                #a {{ container:a / inline-size; width:100px; flex:none }}
+                #a span {{ display:block; height:1px }}
+                #b {{ flex:1; min-width:0 }}
+                .half {{ width:50%; height:1px }}
+                .calc {{ width:calc(100% - 20px); height:1px }}
+                .ratio {{ width:50%; aspect-ratio:2 }}
+                .row {{ display:flex }}
+                .row div {{ flex:none; width:25%; height:1px }}
+                @container (min-width:500px) {{ #a {{ width:300px }} }}
+                @container a (min-width:200px) {{ #a span {{ height:5px }} }}
+            </style></head><body>
+                <div id="outer"><div id="a"><span id="s"></span></div><div id="b">
+                    <div class="half" id="half"></div><div class="calc" id="calc"></div>
+                    <div class="ratio" id="ratio"></div><button id="button">go</button>
+                    <div class="row"><div id="quarter"></div></div>
+                </div></div>
+                {filler}
+            </body></html>"#));
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        assert_eq!(telemetry.passes, 3);
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!((rect("s").height - 5.0).abs() < 0.1);
+        assert!((rect("half").width - 150.0).abs() < 0.1, "{:?}", rect("half"));
+        assert!((rect("calc").width - 280.0).abs() < 0.1, "{:?}", rect("calc"));
+        assert!((rect("ratio").height - 75.0).abs() < 0.1, "{:?}", rect("ratio"));
+        assert!((rect("quarter").width - 75.0).abs() < 0.1, "{:?}", rect("quarter"));
+        assert!(rect("button").width < 300.0);
     }
 
     #[test]
