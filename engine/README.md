@@ -243,4 +243,15 @@ Every change is marked with an `rbrowser:` comment.
   animation ran, so one spinner cost a full layout per frame. An animation whose keyframes set
   only `transform` and `opacity`, without `var()` and without `!important` on the element, now
   replays from the values it was cascaded over, as Web Animations already did. Anything else keeps
-  the full path.
+  the full path. Finished and paused animations only advance their local time. Set
+  `OBSCURA_ANIMATION_ORACLE=1` to compare every replay with a full layout (stderr).
+- **Document, image and module bodies on the network runtime** (`client.rs`
+  `read_body_on_net_runtime`, used by `fetch_request` in both clients): the navigation and
+  subresource path still read bodies on the calling task, so the same one-chunk-per-poll stall hit
+  HTTP/1.1 documents and images while the page thread was busy. A task on the network runtime now
+  reads and hands each chunk back over a channel; a cancelled navigation keeps what arrived.
+- **Cyclic percentage widths deferred deepest first** (`dom.rs` `defer_cyclic_flex_inline_sizes`):
+  the candidates came in HashMap order and each write was visible to later ones, so a
+  `width:100%` inline-flex around a `width:100%` SVG in an auto-width flex row got 20px or 0px
+  at random on every layout (Twitch icon buttons flickered). Children are now deferred before
+  their parents, the order the intrinsic pass sees them in.

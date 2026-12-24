@@ -142,7 +142,7 @@ transport in turn, both reach `complete` alike (46 and 45 of 48 loads, median 3.
 same images). With this transport the browser reports itself as Chrome 145 (rustls: 143). It
 trusts Mozilla's root certificates, the Windows certificate store and `SSL_CERT_FILE`, and fetches
 an intermediate certificate a server leaves out, as Chrome does. A live Twitch channel used to
-stop at 2 s in 8 of 16 loads with this transport (a streamed video segment came in at about
+stop at 2 s in 9 of 16 loads with this transport (a streamed video segment came in at about
 16 KB/s while the page was busy); since that fix it plays in 6 of 6 loads, 22-27 s of video in
 45 s, as with rustls (21-23 s). The engine fixes from that
 run are listed in [engine/README.md](engine/README.md). On 100 sites that had thrown exceptions, old

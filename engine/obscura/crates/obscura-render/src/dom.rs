@@ -13012,7 +13012,7 @@ fn defer_cyclic_flex_inline_sizes(
     vw: f32,
     vh: f32,
 ) -> Vec<DeferredCyclicInlineSize> {
-    let candidates: Vec<(NodeId, usize, DeferredCyclicInlineSource)> = styles
+    let mut candidates: Vec<(NodeId, usize, DeferredCyclicInlineSource)> = styles
         .iter()
         .filter(|(_, style)| !style.ignores_used_box_sizes())
         .flat_map(|(&id, style)| {
@@ -13042,6 +13042,18 @@ fn defer_cyclic_flex_inline_sizes(
             })
         })
         .collect();
+    // rbrowser: deepest first, as the intrinsic pass sees them. A row's definite intrinsic width
+    // reads its children's deferred widths, so children must be deferred before their parents.
+    // `candidates` came in HashMap order: Twitch's icons got 20px or 0px on alternate layouts.
+    let depth = |mut node: NodeId| {
+        let mut depth = 0usize;
+        while let Some(parent) = rendered_parent(tree, node) {
+            depth += 1;
+            node = parent;
+        }
+        depth
+    };
+    candidates.sort_by_cached_key(|(id, slot, _)| (std::cmp::Reverse(depth(*id)), id.raw(), *slot));
     let mut deferred = Vec::new();
 
     for (id, slot, source) in candidates {

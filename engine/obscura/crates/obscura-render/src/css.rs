@@ -4386,9 +4386,8 @@ impl Stylesheet {
                                 && track.iter().all(|stop| !stop.declaration.value.contains("var("))
                         });
                     css_visual_state = visual_only.then(|| crate::css::CssAnimationSampleState {
-                        name: name.to_string(),
                         keyframes: keyframes.clone(),
-                        timing: animation_style.animation_timing.clone(),
+                        timing: animation_style.animation_timing,
                         underlying_transform_ops: style.transform_ops.clone(),
                         underlying_opacity: style.opacity,
                         underlying_transform_cb: style.containing_block_triggers
@@ -4478,7 +4477,6 @@ impl Stylesheet {
 /// `opacity`, with the values it was sampled over.
 #[derive(Clone, Debug)]
 pub(crate) struct CssAnimationSampleState {
-    pub name: String,
     keyframes: Keyframes,
     pub timing: crate::AnimationTiming,
     underlying_transform_ops: Vec<crate::TransformOp>,

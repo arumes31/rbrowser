@@ -1532,6 +1532,7 @@ impl PreparedRender {
         self.has_active_waapi_animations || self.layout.styles.values().any(css_animation_is_active)
     }
 
+    #[cfg(test)]
     fn has_active_declarative_css_animations(&self) -> bool {
         self.layout.styles.values().any(css_animation_is_active)
     }
@@ -1539,7 +1540,10 @@ impl PreparedRender {
     /// Advance opacity/transform Web Animations without rebuilding normal-flow
     /// layout. Eligibility is intentionally strict: every target is sampled
     /// from retained pre-WAAPI cascade provenance, and every update passes
-    /// preflight before the prepared render is mutated.
+    /// preflight before the prepared render is mutated. rbrowser: CSS animations
+    /// take their local time from `sample_for` during preflight, which records
+    /// the instance in the timeline; if preflight then fails, the full restyle
+    /// calls `sample_for` for the same sample and gets the same time.
     fn try_advance_visual_waapi_sample(
         &mut self,
         tree: &DomTree,
@@ -1554,32 +1558,38 @@ impl PreparedRender {
         // ones. Any other animated element keeps the full restyle.
         let mut css_nodes = Vec::new();
         for (node, style) in &self.layout.styles {
-            // A finished animation's value no longer changes with the sample.
-            if !css_animation_is_active(style) {
+            if style.animation_name.is_none() || !style.animation_has_render_effect {
                 continue;
             }
-            if self.query_seed.is_some()
-                || style.css_animation_sample_state.is_none()
-                || timeline.waapi_for_node(*node, sample.time).next().is_some()
-            {
+            // A finished or paused animation's value no longer changes with the
+            // sample, so only its local time moves on.
+            let replay = style.css_animation_sample_state.is_some()
+                && timeline.waapi_for_node(*node, sample.time).next().is_none();
+            if css_animation_is_active(style) && (self.query_seed.is_some() || !replay) {
                 return false;
             }
             if connected(*node) {
-                css_nodes.push(*node);
+                css_nodes.push((*node, replay));
             }
         }
         let mut updates = Vec::new();
         let mut has_transform_effect = false;
         let mut has_opacity_effect = false;
-        for node in css_nodes {
+        let mut local_times = Vec::new();
+        for (node, replay) in css_nodes {
             let style = &self.layout.styles[&node];
-            let state = style.css_animation_sample_state.as_deref().expect("checked above");
+            let Some(name) = style.animation_name.clone() else { continue };
             let local = timeline.sample_for(
                 node,
-                crate::AnimationInstanceKey { name: state.name.clone() },
-                state.timing.play_state,
+                crate::AnimationInstanceKey { name },
+                style.animation_timing.play_state,
                 sample,
             );
+            local_times.push((node, local.milliseconds));
+            if !replay {
+                continue;
+            }
+            let state = style.css_animation_sample_state.as_deref().expect("replay has state");
             let sampled = crate::css::resample_visual_css_animation(state, style, local);
             if sampled.establishes_transform_cb
                 != (style.containing_block_triggers & crate::CB_TRIGGER_TRANSFORM != 0)
@@ -1588,7 +1598,7 @@ impl PreparedRender {
             }
             has_transform_effect |= sampled.has_transform_effect;
             has_opacity_effect |= sampled.has_opacity_effect;
-            updates.push((node, sampled, Some(local.milliseconds)));
+            updates.push((node, sampled));
         }
         for node in timeline
             .waapi_nodes()
@@ -1609,12 +1619,12 @@ impl PreparedRender {
             }
             has_transform_effect |= sampled.has_transform_effect;
             has_opacity_effect |= sampled.has_opacity_effect;
-            updates.push((node, sampled, None));
+            updates.push((node, sampled));
         }
         if updates.is_empty() {
             return false;
         }
-        for (node, sampled, local_ms) in updates {
+        for (node, sampled) in updates {
             let style = self
                 .layout
                 .styles
@@ -1622,7 +1632,9 @@ impl PreparedRender {
                 .expect("animation target passed preflight");
             style.transform_ops = sampled.transform_ops;
             style.opacity = sampled.opacity;
-            if let Some(local_ms) = local_ms {
+        }
+        for (node, local_ms) in local_times {
+            if let Some(style) = self.layout.styles.get_mut(&node) {
                 style.animation_local_time_ms = local_ms;
             }
         }
@@ -3682,6 +3694,23 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         && mutations.is_empty()
         && previous.try_advance_visual_waapi_sample(tree, animation_sample, animation_timeline)
     {
+        // rbrowser: OBSCURA_ANIMATION_ORACLE=1 checks every replayed sample against a full
+        // prepare on a copy of the timeline and reports nodes whose geometry differs.
+        static ORACLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ORACLE.get_or_init(|| std::env::var_os("OBSCURA_ANIMATION_ORACLE").is_some()) {
+            let mut timeline = animation_timeline.clone();
+            if let Some(full) = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                tree, viewport, base_url, resources, dynamic_fonts, stylesheet_cache,
+                animation_sample, &mut timeline,
+            ) {
+                // Debug text so NaN rects compare equal.
+                let differ = |a: &HashMap<NodeId, crate::Rect>, b: &HashMap<NodeId, crate::Rect>| a.len().abs_diff(b.len())
+                    + a.iter().filter(|(n, r)| format!("{r:?}") != format!("{:?}", b.get(n).unwrap_or(&crate::Rect::default()))).count();
+                eprintln!("[animation-oracle] t={} rects_differ={} transforms_equal={}",
+                    animation_sample.time.milliseconds, differ(&full.layout.rects, &previous.layout.rects),
+                    full.layout.transforms == previous.layout.transforms);
+            }
+        }
         return Some(previous);
     }
     if previous.viewport == viewport
@@ -21434,6 +21463,127 @@ mod tests {
         let oracle_pixels = paint_prepared(&tree, &mut oracle, &mut oracle_resources, (0.0, 0.0))
             .expect("oracle pixels");
         assert_eq!(candidate_pixels.data(), oracle_pixels.data());
+    }
+
+    #[test]
+    fn visual_css_animation_refresh_matches_full_layout_over_successive_samples() {
+        // rbrowser: one prepared render advanced step by step against a fresh full prepare
+        // per step: a delay, alternate iterations, an end without fill, a child under a fade.
+        let tree = parse_html(
+            r#"<html style="margin:0;background:white"><head><style>
+                @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
+                @keyframes fade { from { opacity: 0.2 } to { opacity: 1 } }
+                @keyframes slide { from { transform: translateX(0px) } to { transform: translateX(40px) } }
+                #spin { animation: spin 1s linear infinite }
+                #fade { animation: fade 2s ease-in }
+                #slide { animation: slide 1s ease-out 500ms 3 alternate }
+            </style></head><body style="margin:0">
+                <div id="spin" style="position:absolute;left:20px;top:20px;width:60px;height:20px;background:blue"></div>
+                <div id="fade" style="position:absolute;left:120px;top:20px;width:40px;height:40px;background:red">
+                    <div id="child" style="width:20px;height:20px;background:green"></div></div>
+                <div id="slide" style="position:absolute;left:20px;top:70px;width:30px;height:20px;background:black"></div>
+            </body></html>"#,
+        );
+        let ids = ["spin", "fade", "child", "slide"].map(|id| tree.get_element_by_id(id).unwrap());
+        let viewport = (220.0, 100.0);
+        let prepare = |time: f32, timeline: &mut crate::AnimationTimelineState,
+                       resources: &mut RenderResourceCache| {
+            let mut cache = crate::css::StylesheetCache::default();
+            prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &tree, viewport, None, resources, &[], &mut cache,
+                crate::AnimationSample::document(time), timeline,
+            )
+            .expect("prepared")
+        };
+        let mut candidate_resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut candidate_timeline = crate::AnimationTimelineState::default();
+        let mut candidate = prepare(0.0, &mut candidate_timeline, &mut candidate_resources);
+        let mut candidate_cache = crate::css::StylesheetCache::default();
+        let mut replayed = Vec::new();
+        for time in [375.0, 750.0, 1100.0, 1700.0, 2100.0, 2600.0, 3700.0] {
+            // As in production: a rejected replay (here #slide gaining a transform when its
+            // delay ends) takes the retained full path.
+            if candidate.try_advance_visual_waapi_sample(
+                &tree,
+                crate::AnimationSample::document(time),
+                &mut candidate_timeline,
+            ) {
+                replayed.push(time);
+            } else {
+                candidate = prepare_dom_with_retained_styles_with_animation_state(
+                    &tree, viewport, None, &mut candidate_resources, &[], &mut candidate_cache,
+                    candidate, &[], crate::AnimationSample::document(time), &mut candidate_timeline,
+                )
+                .expect("full path");
+            }
+            let mut oracle_resources = RenderResourceCache::with_loader(|_url: &str| None);
+            let mut oracle_timeline = crate::AnimationTimelineState::default();
+            let mut oracle = prepare(time, &mut oracle_timeline, &mut oracle_resources);
+            assert_eq!(candidate.layout.rects, oracle.layout.rects, "{time}");
+            assert_eq!(candidate.layout.transforms, oracle.layout.transforms, "{time}");
+            assert_eq!(candidate.active_animation_impact, oracle.active_animation_impact, "{time}");
+            for node in ids {
+                assert_eq!(
+                    format!("{:?}", candidate.layout.styles[&node]),
+                    format!("{:?}", oracle.layout.styles[&node]),
+                    "{time}"
+                );
+            }
+            let candidate_pixels = paint_prepared(&tree, &mut candidate, &mut candidate_resources, (0.0, 0.0))
+                .expect("candidate pixels");
+            let oracle_pixels = paint_prepared(&tree, &mut oracle, &mut oracle_resources, (0.0, 0.0))
+                .expect("oracle pixels");
+            assert!(candidate_pixels.data() == oracle_pixels.data(), "pixels at {time}");
+        }
+        assert!(replayed.len() >= 4, "replayed only at {replayed:?}");
+    }
+
+    #[test]
+    fn percentage_icon_in_inline_flex_keeps_its_size_across_prepares() {
+        // rbrowser: Twitch icon buttons: an inline-flex wrapper with width:100% inside a fixed
+        // 20px box, in an auto-width flex row, got 20px or 0px depending on HashMap order.
+        let icon = r#"<div class="host"><div><div class="fig"><div class="wrap"><svg width="24" height="24"
+            viewBox="0 0 24 24"><path d="M10 5a2 2 0 1 1 4 0Z"></path></svg></div></div></div></div>"#;
+        let tree = parse_html(&format!(
+            r#"<html><head><style>
+                body {{ margin: 0 }}
+                .host {{ display: inline-flex }}
+                .fig {{ width: 20px; height: 20px }}
+                .wrap {{ display: inline-flex; width: 100%; height: 100% }}
+                .wrap svg {{ height: 100%; width: 100% }}
+            </style></head><body>{}</body></html>"#,
+            icon.repeat(30)
+        ));
+        let nodes = |tag: &str| {
+            tree.descendants(tree.document())
+                .into_iter()
+                .filter(|id| tree.get_node(*id).is_some_and(|node| match &node.data {
+                    obscura_dom::NodeData::Element { name, attrs, .. } => &*name.local == tag
+                        || attrs.iter().any(|a| &*a.name.local == "class" && &*a.value == tag),
+                    _ => false,
+                }))
+                .collect::<Vec<_>>()
+        };
+        let (wraps, svgs) = (nodes("wrap"), nodes("svg"));
+        assert_eq!((wraps.len(), svgs.len()), (30, 30));
+        let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let mut timeline = crate::AnimationTimelineState::default();
+            let prepared = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &tree, (400.0, 200.0), None, &mut resources, &[], &mut cache,
+                crate::AnimationSample::document(0.0), &mut timeline,
+            )
+            .expect("prepared");
+            for node in wraps.iter().chain(&svgs) {
+                let rect = prepared.layout.rects[node];
+                seen.push((*node, rect.width, if wraps.contains(node) { rect.height } else { 20.0 }));
+            }
+        }
+        // The svg's used height stays 0 here (a separate gap), so only its width is checked.
+        let bad = |list: &Vec<NodeId>| seen.iter().filter(|(n, w, h)| list.contains(n) && (*w, *h) != (20.0, 20.0)).count();
+        assert!(bad(&wraps) + bad(&svgs) == 0, "wraps off {} svgs off {} of {}", bad(&wraps), bad(&svgs), seen.len());
     }
 
     #[test]
