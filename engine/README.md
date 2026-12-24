@@ -321,6 +321,18 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **DOM changes away from style elements reuse the sheet without collecting it** (`dom.rs`
+  `mutation_may_change_stylesheet_sources`): every retained layout after a DOM change walked the document
+  and copied all `<style>` and `<link>` sources (3.2 MB on a YouTube watch page) only to find them equal
+  to the cached ones. A batch that touches no `<style>` or `<link>` element, no child of one and no
+  subtree holding one, and has no CSSOM edit, now takes the cached sheet; loaded external sheets still
+  invalidate it through the external generation. On YouTube the stylesheet step went from 14 to 15 M to
+  10 M cycles per layout and the whole prepare from 60 to 66 M to 55 to 57 M (three interleaved runs); the
+  retained-vs-full oracle on every prepare stayed equal on YouTube (77 of 77) and Twitch (171 of 172, the
+  last an animation time sample).
+- **Keyframe tracks are ordered** (`css.rs` `Keyframes::tracks`): a `BTreeMap` instead of a
+  `HashMap`, so sampling order and the stylesheet oracle's Debug comparison no longer depend on hash
+  seeds (65 of 73 oracle differences on Twitch were this order).
 - **Removals check the removed subtree against `:has()`** (`dom.rs` `add_relational_tree_invalidation`,
   `removed_subtree_changed`): every removal counted as a possible `:has()` match, and a rule with an
   unkeyed anchor (`:not(:has(...))`, `:has(>[role=dialog])`) then restyled the whole document from

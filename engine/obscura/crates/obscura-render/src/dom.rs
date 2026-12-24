@@ -5009,6 +5009,35 @@ pub fn accessibility_styles_without_layout(
     Some(result)
 }
 
+/// rbrowser: whether a retained mutation can change `document_stylesheet_sources`: a CSSOM edit, or
+/// a DOM change on a `<style>` or `<link>` element, under one, or of a subtree holding one. Loaded
+/// external sheets are covered by the cache's external generation.
+fn mutation_may_change_stylesheet_sources(tree: &DomTree, mutation: &RetainedStyleMutation) -> bool {
+    let owner = |node: NodeId| {
+        tree.with_node(node, |node| {
+            node.as_element().is_some_and(|element| matches!(element.local.as_ref(), "style" | "link"))
+        })
+        .unwrap_or(true)
+    };
+    let subtree = |node: NodeId| owner(node) || tree.descendants(node).into_iter().any(owner);
+    match mutation {
+        RetainedStyleMutation::Resource
+        | RetainedStyleMutation::Animation { .. }
+        | RetainedStyleMutation::WaapiAnimation { .. } => false,
+        RetainedStyleMutation::Stylesheet => true,
+        RetainedStyleMutation::Attribute(mutation) => owner(mutation.node),
+        RetainedStyleMutation::Tree(TreeStyleMutation::Insert { node, old_parent, new_parent }) => {
+            owner(*new_parent) || old_parent.is_some_and(owner) || subtree(*node)
+        }
+        RetainedStyleMutation::Tree(TreeStyleMutation::Remove { node, old_parent }) => {
+            owner(*old_parent) || subtree(*node)
+        }
+        RetainedStyleMutation::Tree(TreeStyleMutation::Text { node, parent }) => parent
+            .or_else(|| tree.with_node(*node, |node| node.parent).flatten())
+            .is_none_or(owner),
+    }
+}
+
 fn document_stylesheet_sources(
     tree: &DomTree,
     viewport: (f32, f32),
@@ -5287,11 +5316,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     let timing = std::env::var("OBSCURA_RENDER_TIMING").is_ok();
 
     let t0 = std::time::Instant::now();
+    // rbrowser: DOM changes away from <style> and <link> reuse the sheet without collecting its
+    // sources again (3.2 MB of text per layout on a YouTube watch page).
     let unchanged_sources = retained.is_some() && !mutations.is_empty()
-        && mutations.iter().all(|mutation| matches!(mutation,
-            RetainedStyleMutation::Resource
-                | RetainedStyleMutation::Animation { .. }
-                | RetainedStyleMutation::WaapiAnimation { .. }));
+        && !mutations.iter().any(|mutation| mutation_may_change_stylesheet_sources(tree, mutation));
     let cached = unchanged_sources.then(|| stylesheet_cache.as_deref_mut()
         .and_then(|cache| cache.get_for_unchanged_sources(tree, viewport, media_type))).flatten();
     let mut sheet_delta = None;
@@ -20898,6 +20926,62 @@ mod tests {
             assert_eq!(telemetry.retained_fallback, 0, "{operation}: {telemetry:?}");
             assert!(telemetry.retained_reused >= 1_000, "{operation}: {telemetry:?}");
         }
+    }
+
+    #[test]
+    fn retained_dom_changes_to_style_sources_reparse_the_sheet() {
+        let html = r#"<style id=sheet>.a{width:71px}</style><main id=main><div id=wrap><style id=inner>.b{height:9px}</style></div>
+               <link id=link rel=stylesheet href=x.css><div id=box class="a b"></div><aside id=clean class=clean></aside></main>"#;
+        let run = |name: &str, change: &dyn Fn(&DomTree) -> RetainedStyleMutation| {
+            let tree = parse_html(html);
+            let mut cache = crate::css::StylesheetCache::default();
+            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let mutation = change(&tree);
+            assert!(mutation_may_change_stylesheet_sources(&tree, &mutation), "{name}");
+            let retained = RetainedStyleMaps {
+                styles: std::mem::take(&mut initial.styles),
+                custom_properties: std::mem::take(&mut initial.custom_properties),
+            };
+            let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
+                &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained), &[mutation],
+            );
+            let full = layout_dom(&tree, (360.0, 260.0));
+            assert_computed_styles_match(name, &incremental, &full);
+            assert_eq!(incremental.rects, full.rects, "{name}: border boxes");
+        };
+        let id = |tree: &DomTree, id: &str| tree.get_element_by_id(id).unwrap();
+        run("remove a style element", &|tree| {
+            let (sheet, parent) = (id(tree, "sheet"), tree.with_node(id(tree, "sheet"), |n| n.parent).flatten().unwrap());
+            tree.remove_child(sheet);
+            TreeStyleMutation::Remove { node: sheet, old_parent: parent }.into()
+        });
+        run("remove a subtree holding a style element", &|tree| {
+            let (wrap, main) = (id(tree, "wrap"), id(tree, "main"));
+            tree.remove_child(wrap);
+            TreeStyleMutation::Remove { node: wrap, old_parent: main }.into()
+        });
+        run("remove the text of a style element", &|tree| {
+            let sheet = id(tree, "sheet");
+            let text = tree.descendants(sheet)[0];
+            tree.remove_child(text);
+            TreeStyleMutation::Remove { node: text, old_parent: sheet }.into()
+        });
+        run("move a style element into the document", &|tree| {
+            let (inner, wrap, clean) = (id(tree, "inner"), id(tree, "wrap"), id(tree, "clean"));
+            tree.append_child(clean, inner);
+            TreeStyleMutation::Insert { node: inner, old_parent: Some(wrap), new_parent: clean }.into()
+        });
+        run("media attribute on a style element", &|tree| {
+            let sheet = id(tree, "sheet");
+            tree.with_node_mut(sheet, |node| node.set_attribute("media", "print".into()));
+            AttributeStyleMutation { node: sheet, name: "media".into(), old_value: None, new_value: Some("print".into()) }.into()
+        });
+        let tree = parse_html(html);
+        let clean = id(&tree, "clean");
+        assert!(!mutation_may_change_stylesheet_sources(&tree,
+            &AttributeStyleMutation { node: clean, name: "class".into(), old_value: None, new_value: Some("x".into()) }.into()));
+        assert!(!mutation_may_change_stylesheet_sources(&tree,
+            &TreeStyleMutation::Remove { node: id(&tree, "box"), old_parent: id(&tree, "main") }.into()));
     }
 
     #[test]
