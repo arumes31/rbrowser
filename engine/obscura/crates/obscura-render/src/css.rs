@@ -2105,7 +2105,7 @@ struct KeyframeStop {
     source_order: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum AnimatedProperty {
     Transform,
     Translate,
@@ -2201,7 +2201,8 @@ struct PropertyTrackStop {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Keyframes {
     stops: Vec<KeyframeStop>,
-    tracks: HashMap<AnimatedProperty, Vec<PropertyTrackStop>>,
+    // rbrowser: ordered, so sampling and Debug output do not depend on hash seeds.
+    tracks: std::collections::BTreeMap<AnimatedProperty, Vec<PropertyTrackStop>>,
 }
 
 #[derive(Clone, Debug)]
@@ -5157,7 +5158,7 @@ fn compile_keyframe_body(css: &str) -> Keyframes {
         return Keyframes::default();
     }
 
-    let mut tracks = HashMap::<AnimatedProperty, Vec<PropertyTrackStop>>::new();
+    let mut tracks = std::collections::BTreeMap::<AnimatedProperty, Vec<PropertyTrackStop>>::new();
     for (offset, stop) in normalized_keyframe_offsets(&stops) {
         // CSS Animations ignores important declarations in keyframes.
         let (normal, _) = crate::style::partition_declarations(&stop.declarations);
