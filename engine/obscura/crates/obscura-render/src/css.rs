@@ -4338,6 +4338,7 @@ impl Stylesheet {
                 .any(|&(_, _, i)| self.rules[i].important_flags.has_animation);
         style.animation_has_render_effect = false;
         style.animation_effect_impact = crate::AnimationEffectImpact::None;
+        let mut css_visual_state = None;
         if !self.keyframes.is_empty() && (style.animation_name.is_some() || important_has_animation)
         {
             let mut animation_style = style.clone();
@@ -4377,6 +4378,23 @@ impl Stylesheet {
                         animation_sample,
                     );
                     style.animation_local_time_ms = local_sample.milliseconds;
+                    // rbrowser: keep what a later sample needs to replay a
+                    // transform/opacity-only animation without a restyle.
+                    let visual_only = !keyframes.tracks.is_empty()
+                        && keyframes.tracks.iter().all(|(property, track)| {
+                            matches!(property, AnimatedProperty::Transform | AnimatedProperty::Opacity)
+                                && track.iter().all(|stop| !stop.declaration.value.contains("var("))
+                        });
+                    css_visual_state = visual_only.then(|| crate::css::CssAnimationSampleState {
+                        name: name.to_string(),
+                        keyframes: keyframes.clone(),
+                        timing: animation_style.animation_timing.clone(),
+                        underlying_transform_ops: style.transform_ops.clone(),
+                        underlying_opacity: style.opacity,
+                        underlying_transform_cb: style.containing_block_triggers
+                            & crate::CB_TRIGGER_TRANSFORM
+                            != 0,
+                    });
                     sample_animation_properties(
                         keyframes,
                         style,
@@ -4433,6 +4451,16 @@ impl Stylesheet {
             shadow_important_flags.has_var,
         );
         crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
+        // Important declarations apply after the animation origin; a replay
+        // could not reproduce them, so such elements keep the full restyle.
+        style.css_animation_sample_state = css_visual_state
+            .filter(|_| {
+                !has_waapi
+                    && important_matched.is_empty()
+                    && inline_important.is_empty()
+                    && shadow_scope_declarations.important.is_empty()
+            })
+            .map(Box::new);
         style.waapi_sample_state =
             waapi_underlying_transform_ops.map(|underlying_transform_ops| {
                 Box::new(crate::WaapiSampleState {
@@ -4443,6 +4471,55 @@ impl Stylesheet {
                 })
             });
         effective
+    }
+}
+
+/// rbrowser: a CSS animation whose keyframes touch only `transform` and
+/// `opacity`, with the values it was sampled over.
+#[derive(Clone, Debug)]
+pub(crate) struct CssAnimationSampleState {
+    pub name: String,
+    keyframes: Keyframes,
+    pub timing: crate::AnimationTiming,
+    underlying_transform_ops: Vec<crate::TransformOp>,
+    underlying_opacity: Option<f32>,
+    underlying_transform_cb: bool,
+}
+
+impl CssAnimationSampleState {
+    pub(crate) fn has_transform_effect(&self) -> bool {
+        self.keyframes.tracks.contains_key(&AnimatedProperty::Transform)
+    }
+
+    pub(crate) fn has_opacity_effect(&self) -> bool {
+        self.keyframes.tracks.contains_key(&AnimatedProperty::Opacity)
+    }
+}
+
+/// rbrowser: replay a visual-only CSS animation at `local` from its
+/// underlying values, as the cascade's sampler would.
+pub(crate) fn resample_visual_css_animation(
+    state: &CssAnimationSampleState,
+    style: &LayoutStyle,
+    local: crate::AnimationSampleTime,
+) -> ResampledVisualWaapi {
+    let mut sampled = style.clone();
+    sampled.transform_ops = state.underlying_transform_ops.clone();
+    sampled.opacity = state.underlying_opacity;
+    set_animation_containing_block_trigger(
+        &mut sampled,
+        crate::CB_TRIGGER_TRANSFORM,
+        state.underlying_transform_cb,
+    );
+    sample_animation_properties(&state.keyframes, &mut sampled, &state.timing, local, &HashMap::new());
+    ResampledVisualWaapi {
+        transform_ops: sampled.transform_ops,
+        opacity: sampled.opacity,
+        has_transform_effect: state.has_transform_effect(),
+        has_opacity_effect: state.has_opacity_effect(),
+        establishes_transform_cb: sampled.containing_block_triggers
+            & crate::CB_TRIGGER_TRANSFORM
+            != 0,
     }
 }
 

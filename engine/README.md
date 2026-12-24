@@ -232,3 +232,15 @@ Every change is marked with an `rbrowser:` comment.
   format is requested only after the current one fails, as in Chrome. The warmup and the renderer
   used to fetch every listed format at once (woff2, woff and ttf of the same font). A failed font
   load now triggers a new layout so the next format is found.
+- **Script fetch bodies on the network runtime** (`wreq_client.rs`
+  `send_single_headers_with_context`): the stealth transport read a `fetch()`/XHR body from the
+  page thread, as the rustls path no longer does. hyper hands an HTTP/1.1 body over one chunk per
+  poll, so while layout or script kept that thread busy a streamed Twitch video segment came in
+  at ~16 KB/s and the player stalled at 2 s. The body is now read on the network runtime.
+- **CSS animations of transform and opacity skip the restyle** (`obscura-render` `css.rs`
+  `CssAnimationSampleState`, `paint.rs` `try_advance_visual_waapi_sample`): a new animation
+  sample used to rerun style, box tree, text shaping and taffy for the whole page whenever any CSS
+  animation ran, so one spinner cost a full layout per frame. An animation whose keyframes set
+  only `transform` and `opacity`, without `var()` and without `!important` on the element, now
+  replays from the values it was cascaded over, as Web Animations already did. Anything else keeps
+  the full path.

@@ -1544,18 +1544,52 @@ impl PreparedRender {
         &mut self,
         tree: &DomTree,
         sample: crate::AnimationSample,
-        timeline: &crate::AnimationTimelineState,
+        timeline: &mut crate::AnimationTimelineState,
     ) -> bool {
-        if self.has_active_declarative_css_animations() {
-            return false;
-        }
         let connected = |node: obscura_dom::tree::NodeId| {
             tree.get_node(node).is_some()
                 && (node == tree.document() || tree.ancestors(node).contains(&tree.document()))
         };
+        // rbrowser: CSS animations of only transform/opacity replay like WAAPI
+        // ones. Any other animated element keeps the full restyle.
+        let mut css_nodes = Vec::new();
+        for (node, style) in &self.layout.styles {
+            // A finished animation's value no longer changes with the sample.
+            if !css_animation_is_active(style) {
+                continue;
+            }
+            if self.query_seed.is_some()
+                || style.css_animation_sample_state.is_none()
+                || timeline.waapi_for_node(*node, sample.time).next().is_some()
+            {
+                return false;
+            }
+            if connected(*node) {
+                css_nodes.push(*node);
+            }
+        }
         let mut updates = Vec::new();
         let mut has_transform_effect = false;
         let mut has_opacity_effect = false;
+        for node in css_nodes {
+            let style = &self.layout.styles[&node];
+            let state = style.css_animation_sample_state.as_deref().expect("checked above");
+            let local = timeline.sample_for(
+                node,
+                crate::AnimationInstanceKey { name: state.name.clone() },
+                state.timing.play_state,
+                sample,
+            );
+            let sampled = crate::css::resample_visual_css_animation(state, style, local);
+            if sampled.establishes_transform_cb
+                != (style.containing_block_triggers & crate::CB_TRIGGER_TRANSFORM != 0)
+            {
+                return false;
+            }
+            has_transform_effect |= sampled.has_transform_effect;
+            has_opacity_effect |= sampled.has_opacity_effect;
+            updates.push((node, sampled, Some(local.milliseconds)));
+        }
         for node in timeline
             .waapi_nodes()
             .into_iter()
@@ -1575,19 +1609,22 @@ impl PreparedRender {
             }
             has_transform_effect |= sampled.has_transform_effect;
             has_opacity_effect |= sampled.has_opacity_effect;
-            updates.push((node, sampled));
+            updates.push((node, sampled, None));
         }
         if updates.is_empty() {
             return false;
         }
-        for (node, sampled) in updates {
+        for (node, sampled, local_ms) in updates {
             let style = self
                 .layout
                 .styles
                 .get_mut(&node)
-                .expect("WAAPI target passed preflight");
+                .expect("animation target passed preflight");
             style.transform_ops = sampled.transform_ops;
             style.opacity = sampled.opacity;
+            if let Some(local_ms) = local_ms {
+                style.animation_local_time_ms = local_ms;
+            }
         }
         if has_opacity_effect {
             self.layout.refresh_effective_visibility(tree);
@@ -1608,7 +1645,15 @@ impl PreparedRender {
         }
         self.animation_sample = sample;
         self.has_active_waapi_animations = timeline.has_active_waapi(sample.time);
-        self.active_animation_impact = timeline.active_waapi_effect_impact(sample.time);
+        self.active_animation_impact = self
+            .layout
+            .styles
+            .values()
+            .filter(|style| css_animation_is_active(style))
+            .map(|style| style.animation_effect_impact)
+            .chain(std::iter::once(timeline.active_waapi_effect_impact(sample.time)))
+            .max()
+            .unwrap_or_default();
         true
     }
 
@@ -21233,7 +21278,7 @@ mod tests {
         assert!(candidate.try_advance_visual_waapi_sample(
             &tree,
             crate::AnimationSample::document(500.0),
-            &candidate_timeline,
+            &mut candidate_timeline,
         ));
         assert_ne!(candidate.layout.transforms, initial_transforms);
 
@@ -21334,6 +21379,93 @@ mod tests {
     }
 
     #[test]
+    fn visual_css_animation_refresh_matches_forced_full_layout_and_pixels() {
+        // rbrowser: a spinner and a fade replay without a restyle.
+        let tree = parse_html(
+            r#"<html style="margin:0;background:white"><head><style>
+                @keyframes spin { from { transform: rotate(0deg) } to { transform: rotate(360deg) } }
+                @keyframes fade { 0% { opacity: 0 } 100% { opacity: 1 } }
+                #spin { animation: spin 1s linear infinite }
+                #fade { animation: fade 2s ease-in forwards }
+            </style></head><body style="margin:0">
+                <div id="spin" style="position:absolute;left:20px;top:20px;width:60px;height:20px;background:blue"></div>
+                <div id="fade" style="position:absolute;left:120px;top:20px;width:40px;height:40px;background:red">
+                    <span>text</span></div>
+            </body></html>"#,
+        );
+        let spin = tree.get_element_by_id("spin").unwrap();
+        let fade = tree.get_element_by_id("fade").unwrap();
+        let viewport = (200.0, 100.0);
+        let prepare = |time: f32, timeline: &mut crate::AnimationTimelineState,
+                       resources: &mut RenderResourceCache| {
+            let mut cache = crate::css::StylesheetCache::default();
+            prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &tree, viewport, None, resources, &[], &mut cache,
+                crate::AnimationSample::document(time), timeline,
+            )
+            .expect("prepared")
+        };
+        let mut candidate_resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut candidate_timeline = crate::AnimationTimelineState::default();
+        let mut candidate = prepare(0.0, &mut candidate_timeline, &mut candidate_resources);
+        let initial_transforms = candidate.layout.transforms.clone();
+        assert!(candidate.try_advance_visual_waapi_sample(
+            &tree,
+            crate::AnimationSample::document(375.0),
+            &mut candidate_timeline,
+        ));
+        assert_ne!(candidate.layout.transforms, initial_transforms);
+
+        let mut oracle_resources = RenderResourceCache::with_loader(|_url: &str| None);
+        let mut oracle_timeline = crate::AnimationTimelineState::default();
+        let mut oracle = prepare(375.0, &mut oracle_timeline, &mut oracle_resources);
+        assert_eq!(candidate.layout.rects, oracle.layout.rects);
+        assert_eq!(candidate.layout.transforms, oracle.layout.transforms);
+        assert_eq!(candidate.content_size, oracle.content_size);
+        assert_eq!(candidate.active_animation_impact, oracle.active_animation_impact);
+        for node in [spin, fade] {
+            assert_eq!(
+                format!("{:?}", candidate.layout.styles[&node]),
+                format!("{:?}", oracle.layout.styles[&node]),
+            );
+        }
+        let candidate_pixels = paint_prepared(&tree, &mut candidate, &mut candidate_resources, (0.0, 0.0))
+            .expect("candidate pixels");
+        let oracle_pixels = paint_prepared(&tree, &mut oracle, &mut oracle_resources, (0.0, 0.0))
+            .expect("oracle pixels");
+        assert_eq!(candidate_pixels.data(), oracle_pixels.data());
+    }
+
+    #[test]
+    fn visual_css_animation_refresh_rejects_layout_and_var_keyframes() {
+        for css in [
+            "@keyframes grow { from { width: 10px } to { width: 90px } } #a { animation: grow 1s infinite }",
+            "#a { --to: 1; animation: f 1s infinite } @keyframes f { from { opacity: 0 } to { opacity: var(--to) } }",
+            "@keyframes f { from { opacity: 0 } to { opacity: 1 } } #a { animation: f 1s infinite; opacity: 1 !important }",
+        ] {
+            let tree = parse_html(&format!(
+                r#"<html><head><style>{css}</style></head><body><div id="a" style="width:10px;height:10px;background:red"></div></body></html>"#
+            ));
+            let mut resources = RenderResourceCache::with_loader(|_url: &str| None);
+            let mut cache = crate::css::StylesheetCache::default();
+            let mut timeline = crate::AnimationTimelineState::default();
+            let mut prepared = prepare_dom_with_dynamic_fonts_and_stylesheet_cache_with_animation_state(
+                &tree, (100.0, 100.0), None, &mut resources, &[], &mut cache,
+                crate::AnimationSample::document(0.0), &mut timeline,
+            )
+            .expect("prepared");
+            assert!(
+                !prepared.try_advance_visual_waapi_sample(
+                    &tree,
+                    crate::AnimationSample::document(300.0),
+                    &mut timeline,
+                ),
+                "{css}"
+            );
+        }
+    }
+
+    #[test]
     fn visual_waapi_refresh_rejects_unsupported_effect_atomically() {
         let tree = parse_html(
             r#"<div id="pure" style="transform:translateX(0px)"></div>
@@ -21385,7 +21517,7 @@ mod tests {
         assert!(!prepared.try_advance_visual_waapi_sample(
             &tree,
             crate::AnimationSample::document(500.0),
-            &timeline,
+            &mut timeline,
         ));
         assert_eq!(prepared.animation_sample, sample_before);
         assert_eq!(
@@ -21441,7 +21573,7 @@ mod tests {
         assert!(!prepared.try_advance_visual_waapi_sample(
             &tree,
             crate::AnimationSample::document(500.0),
-            &timeline,
+            &mut timeline,
         ));
         assert_eq!(
             prepared.animation_sample,

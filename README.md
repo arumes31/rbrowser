@@ -141,7 +141,10 @@ depends on other signals. On 24 sites that loaded cleanly in that crawl, loaded 
 transport in turn, both reach `complete` alike (46 and 45 of 48 loads, median 3.3 and 2.9 s, the
 same images). With this transport the browser reports itself as Chrome 145 (rustls: 143). It
 trusts Mozilla's root certificates, the Windows certificate store and `SSL_CERT_FILE`, and fetches
-an intermediate certificate a server leaves out, as Chrome does. The engine fixes from that
+an intermediate certificate a server leaves out, as Chrome does. A live Twitch channel used to
+stop at 2 s in 8 of 16 loads with this transport (a streamed video segment came in at about
+16 KB/s while the page was busy); since that fix it plays in 6 of 6 loads, 22-27 s of video in
+45 s, as with rustls (21-23 s). The engine fixes from that
 run are listed in [engine/README.md](engine/README.md). On 100 sites that had thrown exceptions, old
 and new builds run side by side (6 workers each) give 603-695 exceptions before and 140 after; the
 share of pages that reach `complete` did not change (single runs vary by about 10%).
@@ -152,7 +155,11 @@ Cloudflare Turnstile's), `document.all` was missing, faces of unused font famili
 all tabs shared one engine thread. Still open: bot walls that remain with Chrome's fingerprint, YouTube's
 stream refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
 inserts nodes one at a time (theverge.com fills its ad slots so, as in Chromium) pays a full
-layout of about 0.7 s each. On 23 slow sites, loaded by the build before these fixes and the build
+layout of about 0.7 s each. The CSS cascade is no longer what costs: on a synthetic page of 9,000
+nodes it takes about 15 ms of a 300 ms layout, the rest goes to building the box tree, shaping
+text and taffy. A running CSS animation of only `transform` or `opacity` (a loading spinner)
+no longer causes a layout per frame: on a page of 3,000 rows with one spinner a frame costs about
+45 ms instead of 370 ms. Other animated properties still cost a full layout per frame. On 23 slow sites, loaded by the build before these fixes and the build
 after them in turn (2 rounds, one site per process, with other builds running on the machine),
 the clear changes are per site: nova.rs completes in about 8 s in both rounds (before: never) and
 theguardian.com in 3 s instead of 10 s. The overall count, 35 of 46 loads reaching `complete`

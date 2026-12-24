@@ -1645,6 +1645,8 @@ pub struct LayoutStyle {
     /// the registered effects, so sparse keyframes never compound on the
     /// previously sampled transform.
     pub(crate) waapi_sample_state: Option<Box<WaapiSampleState>>,
+    /// rbrowser: replay state of a transform/opacity-only CSS animation.
+    pub(crate) css_animation_sample_state: Option<Box<crate::css::CssAnimationSampleState>>,
     /// Individual CSS `translate` property. This composes independently with
     /// the legacy `transform` property, so `transform:none` must not clear it.
     /// Functional values are retained separately until the final border box
