@@ -934,7 +934,12 @@ impl StealthHttpClient {
             headers: response_headers,
             body: Box::pin(async move {
                 let _in_flight = in_flight;
-                read_wreq_body_limited(resp, &body_url, max_body_bytes).await
+                // rbrowser: read on the network runtime, as the rustls path does. Polled from
+                // the page thread, an HTTP/1.1 body advances one chunk per wake-up of that thread,
+                // so a streamed video segment arrived at ~16 KB/s while layout or script ran.
+                crate::client::on_net_runtime(async move { read_wreq_body_limited(resp, &body_url, max_body_bytes).await })
+                    .await
+                    .map_err(|e| ObscuraNetError::Network(format!("body task failed: {e}")))?
             }),
         })
     }
@@ -1482,6 +1487,50 @@ mod tests {
             .expect("a folded header must not fail the response");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.text(), "folded");
+    }
+
+    #[tokio::test]
+    async fn stealth_script_body_keeps_reading_while_the_page_thread_is_busy() {
+        // A chunked body, consumed the way a page thread busy in layout does: a short poll,
+        // then 100 ms of synchronous work. Read on the page thread it advanced one chunk per poll.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let listener = listener.into_std().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut buf);
+            let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n");
+            stream.set_nodelay(true).unwrap();
+            let mut chunk = format!("{:x}\r\n", 16 * 1024).into_bytes();
+            chunk.extend(std::iter::repeat_n(b'x', 16 * 1024));
+            chunk.extend_from_slice(b"\r\n");
+            for _ in 0..64 {
+                let _ = std::io::Write::write_all(&mut stream, &chunk);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::io::Write::write_all(&mut stream, b"0\r\n\r\n");
+        });
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let response = client
+            .send_single_headers_with_context("GET", &url, &std::collections::HashMap::new(), &[], None, false, 4 << 20)
+            .await
+            .unwrap();
+        let mut body = response.body;
+        // The server takes ~0.7 s; one poll per 50 ms turn needs ~15 turns if the body is read
+        // independently, 64 if each turn moves one chunk.
+        let mut polls = 0;
+        let bytes = loop {
+            polls += 1;
+            assert!(polls <= 32, "body still unread after {polls} busy turns");
+            if let Some(result) = futures_util::FutureExt::now_or_never(&mut body) {
+                break result.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(bytes.len(), 64 * 16 * 1024);
     }
 
     #[tokio::test]
