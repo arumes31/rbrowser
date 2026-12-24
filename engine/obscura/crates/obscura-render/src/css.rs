@@ -2021,30 +2021,33 @@ fn note_selector_dependencies(
     let outer_ancestors = map.structural_ancestor_keys.take();
     let last = compounds.len().saturating_sub(1);
     let mut follows_sibling_combinator = false;
-    let mut previous: Option<(Vec<RelationalSelectorKey>, InvalidationReaches)> = None;
+    let mut previous: Option<(String, InvalidationReaches)> = None;
     for (position, (compound, local_reaches)) in compounds.into_iter().enumerate() {
         map.inherited_anchor_key = if position == last { inherited.clone() } else { None };
+        // Only structural pseudos read these keys, directly or through a nested subject; leaving
+        // them None elsewhere only drops a filter, so the scan is skipped for most compounds.
+        let may_read = compound.contains('(') || compound.contains("child") || compound.contains("type");
         map.structural_ancestor_keys = match previous.take() {
-            Some((keys, reaches))
-                if !keys.is_empty()
+            Some((text, reaches))
+                if may_read
                     && reaches.contains(InvalidationReaches::DESCENDANTS)
                     && !reaches.contains(InvalidationReaches::SIBLINGS) =>
             {
-                Some(keys)
+                let mut keys = Vec::new();
+                collect_plain_compound_keys(&text, &mut keys);
+                (!keys.is_empty()).then_some(keys)
             }
             Some(_) => None,
             None if position == last => inherited_ancestors.clone(),
             None => None,
         };
-        let mut previous_keys = Vec::new();
-        collect_plain_compound_keys(&compound, &mut previous_keys);
-        previous = Some((previous_keys, local_reaches));
         if std::mem::replace(&mut follows_sibling_combinator, local_reaches.contains(InvalidationReaches::SIBLINGS)) {
             let mut keys = Vec::new();
             collect_plain_compound_keys(&compound, &mut keys);
+            // Duplicates are merged when a filter is built.
             if keys.is_empty() {
                 map.unkeyed_sibling_targets = true;
-            } else if !map.sibling_targets.contains(&keys) {
+            } else {
                 map.sibling_targets.push(keys);
             }
         }
@@ -2065,6 +2068,7 @@ fn note_selector_dependencies(
             rule_order,
             !record_tree_siblings,
         );
+        previous = Some((compound, local_reaches));
     }
     map.inherited_anchor_key = inherited;
     map.inherited_ancestor_keys = None;

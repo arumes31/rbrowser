@@ -328,6 +328,8 @@ Every change is marked with an `rbrowser:` comment.
   `:not()` subject, and a candidate must have an ancestor showing them all; without one the selector
   stays false under any boolean nesting. Twitch restyled 1.3k instead of 3.5k elements in 60 s, YouTube
   2.2k instead of 4.2k; the retained-vs-full oracle stayed equal on YouTube (59) and Twitch (85).
+  The keys are read only for compounds that hold a structural or functional pseudo, so stylesheet
+  parsing stays at its earlier cost.
 - **Sibling insertions and removals restyle only possible combinator targets** (`css.rs`
   `InvalidationMap::sibling_target_filter`, `dom.rs` `add_removed_sibling_scopes`,
   `add_inserted_sibling_scopes`): once a stylesheet held any `+` or `~`, every removal restyled all
