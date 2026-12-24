@@ -21038,6 +21038,20 @@ mod tests {
             TreeStyleMutation::Remove { node: plain, old_parent: section }, Incremental,
         );
 
+        // A :has() inside :not() is anchored at the outer compound, not at every ancestor.
+        let negated = r#"<style>.box:not(:has(>.signal)){width:173px}.clean{height:7px}</style>
+               <main id=parent><section id=box class=box><i id=signal class=signal></i></section><aside class=clean></aside></main>"#;
+        let tree = parse_html(negated);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let section = tree.get_element_by_id("box").unwrap();
+        let signal = tree.get_element_by_id("signal").unwrap();
+        tree.remove_child(signal);
+        finish_retained_tree_case(
+            "removal under a negated relative selector", &tree, &mut cache, initial,
+            TreeStyleMutation::Remove { node: signal, old_parent: section }, Incremental,
+        );
+
         // Removing the matching element changes the anchor.
         // The rule subject sits beside the removal, outside the ordinary removal scope.
         let keyed = r#"<style>.box:has(.signal) .desc{width:173px}.clean{height:7px}</style>

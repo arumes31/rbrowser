@@ -321,6 +321,13 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **`:has()` inside `:not()`, `:is()` or `:where()` keeps the outer element's key** (`css.rs`
+  `InvalidationMap::inherited_anchor_key`): the nested argument was noted as a selector of its own, so
+  `ytd-app[masthead-hidden]:not(:has(...))` got no anchor key and every ancestor of a change, up to
+  `html`, counted as an anchor. A `:has()` in the subject compound of such an argument now uses the
+  outer compound's key; inside a `:has()` argument, an `:nth-child(of ...)` list or `:host()` the
+  key is dropped. The retained-vs-full oracle on every prepare stayed equal on YouTube (73) and Twitch
+  (133).
 - **Attribute changes under `:has()` check the changed element against the argument's keys**
   (`css.rs` `RelationalInvalidation::attribute_change_may_match`): an attribute change that a `:has()`
   argument depends on restyled every anchor candidate, and an unkeyed anchor

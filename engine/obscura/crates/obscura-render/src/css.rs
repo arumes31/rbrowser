@@ -278,6 +278,9 @@ pub struct InvalidationMap {
     unkeyed_relational_rule_orders: Vec<usize>,
     relational_invalidations: Vec<RelationalInvalidation>,
     structural_invalidations: Vec<StructuralInvalidation>,
+    /// rbrowser: while noting the arguments of `X:not(...)`, `:is()` or `:where()`, the key of the
+    /// element X; a `:has()` in the subject compound of an argument is anchored at that element.
+    inherited_anchor_key: Option<RelationalSelectorKey>,
     adjacent_sibling_selectors: bool,
     general_sibling_selectors: bool,
     unkeyed_sibling_selectors: bool,
@@ -1446,7 +1449,10 @@ fn note_compound_dependencies(
                 let arguments: String = chars[next + 1..close].iter().collect();
                 match name.as_str() {
                     "is" | "where" | "not" => {
+                        let outer = map.inherited_anchor_key.take();
+                        let anchor = relational_anchor_key(compound).or_else(|| outer.clone());
                         for alternative in split_selector_list(&arguments) {
+                            map.inherited_anchor_key = anchor.clone();
                             note_selector_dependencies(
                                 map,
                                 alternative.trim(),
@@ -1455,6 +1461,7 @@ fn note_compound_dependencies(
                                 !inside_relational,
                             );
                         }
+                        map.inherited_anchor_key = outer;
                     }
                     "has" => {
                         // Relative selectors invalidate anchors upwards, which
@@ -1505,7 +1512,8 @@ fn note_compound_dependencies(
                         });
                         map.push_relational_invalidation(RelationalInvalidation {
                             rule_order,
-                            anchor_key: relational_anchor_key(compound),
+                            anchor_key: relational_anchor_key(compound)
+                                .or_else(|| map.inherited_anchor_key.clone()),
                             relative_keys,
                             anchor_reaches: reaches,
                             unkeyed_subject: unkeyed,
@@ -1519,6 +1527,8 @@ fn note_compound_dependencies(
                                 .any(|alternative| relative_selector_escapes_anchor(alternative)),
                             compound_keys: relative_selector_compound_keys(&alternatives),
                         });
+                        // The argument's compounds name other elements than the anchor.
+                        let outer = map.inherited_anchor_key.take();
                         for alternative in alternatives {
                             note_selector_dependencies(
                                 map,
@@ -1529,6 +1539,7 @@ fn note_compound_dependencies(
                                 false,
                             );
                         }
+                        map.inherited_anchor_key = outer;
                     }
                     "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
                         map.push_state(name.clone(), rule_order, reaches);
@@ -1543,6 +1554,7 @@ fn note_compound_dependencies(
                         // need sibling-wide bookkeeping not present in phase 1.
                         map.mark_conservative(rule_order);
                         if let Some(of_selector) = nth_of_selector(&arguments) {
+                            let outer = map.inherited_anchor_key.take();
                             for alternative in split_selector_list(of_selector) {
                                 note_selector_dependencies(
                                     map,
@@ -1552,6 +1564,7 @@ fn note_compound_dependencies(
                                     !inside_relational,
                                 );
                             }
+                            map.inherited_anchor_key = outer;
                         }
                     }
                     "dir" | "lang" => {
@@ -1573,6 +1586,7 @@ fn note_compound_dependencies(
                         // take the full fallback.
                         map.push_state(name, rule_order, reaches);
                         map.mark_conservative(rule_order);
+                        let outer = map.inherited_anchor_key.take();
                         for alternative in split_selector_list(&arguments) {
                             note_selector_dependencies(
                                 map,
@@ -1582,6 +1596,7 @@ fn note_compound_dependencies(
                                 !inside_relational,
                             );
                         }
+                        map.inherited_anchor_key = outer;
                     }
                     _ => {
                         // A compiled functional pseudo outside the explicitly
@@ -1614,7 +1629,11 @@ fn note_selector_dependencies(
     if malformed {
         map.mark_conservative(rule_order);
     }
-    for (compound, local_reaches) in compounds {
+    // rbrowser: only the subject compound of a nested argument is the outer element.
+    let inherited = map.inherited_anchor_key.take();
+    let last = compounds.len().saturating_sub(1);
+    for (position, (compound, local_reaches)) in compounds.into_iter().enumerate() {
+        map.inherited_anchor_key = if position == last { inherited.clone() } else { None };
         if record_tree_siblings
             && local_reaches.contains(InvalidationReaches::SIBLINGS)
             && !relative_selector_subject_has_key(&compound)
@@ -1633,6 +1652,7 @@ fn note_selector_dependencies(
             !record_tree_siblings,
         );
     }
+    map.inherited_anchor_key = inherited;
 }
 
 fn note_selector_for_invalidation(
@@ -8397,6 +8417,22 @@ mod tests {
         let style = tree.query_selector("style").unwrap().unwrap();
         assert!(tree.replace_external_stylesheet(style, "div { height: 20px }".to_string(), true));
         assert!(cache.get_for_unchanged_sources(&tree, viewport, CssMediaType::Screen).is_none());
+    }
+
+    #[test]
+    fn has_inside_not_is_anchored_at_the_outer_compound() {
+        let anchors = |css: &str| {
+            let tree = obscura_dom::parse_html("<html><body></body></html>");
+            let sheet = Stylesheet::parse(&tree, &[css.to_string()]);
+            sheet.invalidation_map().relational_invalidations().iter().map(|inv| inv.anchor_key.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(anchors("ytd-app:not(:has(#m:focus-within)){color:red}"), vec![Some(RelationalSelectorKey::LocalName("ytd-app".into()))]);
+        assert_eq!(anchors("[dialog]:not(:is(.a :has(.b))){color:red}"), vec![Some(RelationalSelectorKey::Attribute("dialog".into()))]);
+        // Not the subject of the argument: the anchor is another element.
+        assert_eq!(anchors(".x:is(:has(.b) .c){color:red}"), vec![None]);
+        // Inside a :has() argument the outer key does not apply.
+        assert_eq!(anchors(".x:not(:has(:has(.b))){color:red}").len(), 2);
+        assert!(anchors(".x:not(:has(:has(.b))){color:red}").contains(&None));
     }
 
     #[test]
