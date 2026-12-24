@@ -3614,11 +3614,16 @@ fn add_relational_tree_invalidation(
     tree: &DomTree,
     map: &crate::css::InvalidationMap,
     mutation: &TreeStyleMutation,
+    batch: &[RetainedStyleMutation],
     dirty: &mut HashSet<NodeId>,
 ) -> bool {
     if map.relational_invalidations().is_empty() {
         return true;
     }
+    let removed_subtree_changed = match *mutation {
+        TreeStyleMutation::Remove { node, .. } => removed_subtree_changed(tree, node, batch),
+        _ => false,
+    };
     let mut candidates = HashSet::new();
     match *mutation {
         TreeStyleMutation::Insert {
@@ -3642,7 +3647,15 @@ fn add_relational_tree_invalidation(
 
     for invalidation in map.relational_invalidations() {
         let triggered = match mutation {
-                TreeStyleMutation::Remove { .. } => true,
+                // rbrowser: the detached subtree still holds the keys it was matched with, so a
+                // removal is checked like the insertion it undoes.
+                TreeStyleMutation::Remove { node, .. } => {
+                    removed_subtree_changed
+                        || subtree_may_match_relational_path(tree, invalidation, *node)
+                        || invalidation.unkeyed_subject
+                        || invalidation.sibling_side_effect
+                        || invalidation.structural_side_effect
+                }
                 TreeStyleMutation::Insert { node, .. } => {
                     subtree_may_match_relational_path(tree, invalidation, *node)
                         || invalidation.unkeyed_subject
@@ -3704,6 +3717,29 @@ fn add_relational_attribute_invalidation(
         }
     }
     true
+}
+
+/// rbrowser: whether a removed subtree may no longer show the keys the retained styles saw: it is
+/// gone or back in the document, or another change of this batch (before or after the removal)
+/// touched a node inside it.
+fn removed_subtree_changed(tree: &DomTree, root: NodeId, batch: &[RetainedStyleMutation]) -> bool {
+    if tree.borrow_node(root).is_none() || tree.is_connected(root) {
+        return true;
+    }
+    let inside = |id: NodeId| id == root || tree.ancestors(id).contains(&root);
+    batch.iter().any(|mutation| match mutation {
+        RetainedStyleMutation::Attribute(attribute) => inside(attribute.node),
+        RetainedStyleMutation::Tree(TreeStyleMutation::Insert { node, old_parent, new_parent }) => {
+            (*node != root && inside(*node)) || inside(*new_parent) || old_parent.is_some_and(inside)
+        }
+        RetainedStyleMutation::Tree(TreeStyleMutation::Remove { node, old_parent }) => {
+            (*node != root && inside(*node)) || inside(*old_parent)
+        }
+        RetainedStyleMutation::Tree(TreeStyleMutation::Text { node, parent }) => {
+            inside(*node) || parent.is_some_and(inside)
+        }
+        _ => false,
+    })
 }
 
 fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
@@ -4105,7 +4141,7 @@ fn retained_style_plan(
                         }
                         return RetainedStylePlan::Full;
                     }
-                    if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                    if !add_relational_tree_invalidation(tree, map, mutation, mutations, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
                     add_style_subtree(tree, node, &mut dirty);
@@ -4143,7 +4179,7 @@ fn retained_style_plan(
                         }
                         return RetainedStylePlan::Full;
                     }
-                    if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                    if !add_relational_tree_invalidation(tree, map, mutation, mutations, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
                     add_style_context_chain(tree, old_parent, &mut dirty);
@@ -4164,7 +4200,7 @@ fn retained_style_plan(
                         }
                         return RetainedStylePlan::Full;
                     }
-                    if !add_relational_tree_invalidation(tree, map, mutation, &mut dirty) {
+                    if !add_relational_tree_invalidation(tree, map, mutation, mutations, &mut dirty) {
                         return RetainedStylePlan::Full;
                     }
                     if let Some(parent) = parent {
@@ -20836,6 +20872,76 @@ mod tests {
             assert_eq!(incremental.rects[&leaf].width, if operation == "insert" { 90.0 } else { 30.0 });
             assert_eq!(telemetry.retained_fallback, 0, "{operation}: {telemetry:?}");
             assert!(telemetry.retained_reused >= 1_000, "{operation}: {telemetry:?}");
+        }
+    }
+
+    #[test]
+    fn retained_has_removals_check_the_removed_subtree() {
+        use RetainedDifferentialExpectation::Incremental;
+        // An unkeyed anchor reaches html and body, so treating every removal as a match restyled the
+        // whole document even when the removed subtree cannot match the relative selector.
+        let page = r#"<style>:has(>.signal){width:173px}.clean{height:7px}</style>
+               <main id=parent><section id=box><i id=signal class=signal></i><b id=plain></b></section><aside class=clean></aside></main>"#;
+        let tree = parse_html(page);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let section = tree.get_element_by_id("box").unwrap();
+        let plain = tree.get_element_by_id("plain").unwrap();
+        tree.remove_child(plain);
+        finish_retained_tree_case(
+            "removed subtree without a relative key", &tree, &mut cache, initial,
+            TreeStyleMutation::Remove { node: plain, old_parent: section }, Incremental,
+        );
+
+        // Removing the matching element changes the anchor.
+        // The rule subject sits beside the removal, outside the ordinary removal scope.
+        let keyed = r#"<style>.box:has(.signal) .desc{width:173px}.clean{height:7px}</style>
+               <main id=parent><section id=box class=box><div id=holder><i id=signal class=signal></i></div><span class=desc></span></section><aside class=clean></aside></main>"#;
+        let tree = parse_html(keyed);
+        let mut cache = crate::css::StylesheetCache::default();
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let section = tree.get_element_by_id("holder").unwrap();
+        let signal = tree.get_element_by_id("signal").unwrap();
+        tree.remove_child(signal);
+        finish_retained_tree_case(
+            "removed relative match", &tree, &mut cache, initial,
+            TreeStyleMutation::Remove { node: signal, old_parent: section }, Incremental,
+        );
+
+        // The key left the subtree in the same batch, before and after the removal.
+        for class_first in [true, false] {
+            let tree = parse_html(keyed);
+            let mut cache = crate::css::StylesheetCache::default();
+            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let section = tree.get_element_by_id("holder").unwrap();
+            let signal = tree.get_element_by_id("signal").unwrap();
+            let class_change: RetainedStyleMutation = AttributeStyleMutation {
+                node: signal,
+                name: "class".into(),
+                old_value: Some("signal".into()),
+                new_value: Some(String::new()),
+            }
+            .into();
+            let removal: RetainedStyleMutation = TreeStyleMutation::Remove { node: signal, old_parent: section }.into();
+            let mutations = if class_first {
+                tree.with_node_mut(signal, |node| node.set_attribute("class", String::new()));
+                tree.remove_child(signal);
+                vec![class_change, removal]
+            } else {
+                tree.remove_child(signal);
+                tree.with_node_mut(signal, |node| node.set_attribute("class", String::new()));
+                vec![removal, class_change]
+            };
+            let retained = RetainedStyleMaps {
+                styles: std::mem::take(&mut initial.styles),
+                custom_properties: std::mem::take(&mut initial.custom_properties),
+            };
+            let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
+                &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained), &mutations,
+            );
+            let full = layout_dom(&tree, (360.0, 260.0));
+            assert_computed_styles_match("key changed around a removal", &incremental, &full);
+            assert_eq!(incremental.rects, full.rects, "key changed around a removal");
         }
     }
 

@@ -321,6 +321,14 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Removals check the removed subtree against `:has()`** (`dom.rs` `add_relational_tree_invalidation`,
+  `removed_subtree_changed`): every removal counted as a possible `:has()` match, and a rule with an
+  unkeyed anchor (`:not(:has(...))`, `:has(>[role=dialog])`) then restyled the whole document from
+  `html`. A removal is now checked like the insertion it undoes: the detached subtree must show one of
+  the relative selector's keys, unless a sibling, structural or unkeyed side effect applies. The
+  subtree counts as changed, and so as a match, when it is gone, back in the document, or touched by any
+  other change of the same batch. On YouTube the cascade took 15 to 34 % fewer cycles per layout (three
+  interleaved runs).
 - **Attribute changes under `:has()` stay incremental** (`css.rs` `InvalidationReaches::RELATIONAL`,
   `dom.rs` `add_relational_attribute_invalidation`): a dependency inside a `:has()` argument was
   only CONSERVATIVE, so one rule such as `.ytp-volume-area:has(>.ytp-mute-button[style*="display: none"])`
