@@ -12590,19 +12590,25 @@ mod tests {
     #[test]
     fn render_resource_warmup_skips_unused_font_faces_on_large_and_shadow_dom_pages() {
         let rows = "<div class=row>row</div>".repeat(400);
-        for shadow_css in ["", "<style>:host{font-family:Unused}</style>"] {
+        // What runs on the closed shadow root `root`; only the first case leaves Unused unused.
+        for shadow_setup in [
+            "root.innerHTML = '<span>plain</span>'",
+            "root.innerHTML = '<style>:host{font-family:Unused}</style>'",
+            "const sheet = new CSSStyleSheet(); sheet.replaceSync(':host{font-family:Unused}'); root.adoptedStyleSheets = [sheet]",
+        ] {
             let mut page = page_with_transport_and_body("unused-font-shadow", "https://example.test/page",
                 &format!(r#"<style>
                     @font-face{{font-family:Unused;src:url('/unused.ttf')}}
                     @font-face{{font-family:Used;src:url('/used.ttf')}}
                     p{{font-family:Used}}
                 </style><p>Visible text</p><div id=host></div>{rows}"#));
-            page.js.as_mut().unwrap().evaluate(&format!("document.getElementById('host').attachShadow({{mode:'closed'}}).innerHTML = {shadow_css:?}")).unwrap();
+            page.js.as_mut().unwrap().evaluate(&format!(
+                "(() => {{ const root = document.getElementById('host').attachShadow({{mode:'closed'}}); {shadow_setup}; }})()")).unwrap();
             let mut urls = page.render_resource_candidates().0.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
             urls.sort();
             let mut expected = vec!["https://example.test/used.ttf"];
-            if !shadow_css.is_empty() { expected.insert(0, "https://example.test/unused.ttf"); }
-            assert_eq!(urls, expected, "{shadow_css}");
+            if !shadow_setup.contains("plain") { expected.insert(0, "https://example.test/unused.ttf"); }
+            assert_eq!(urls, expected, "{shadow_setup}");
         }
     }
 

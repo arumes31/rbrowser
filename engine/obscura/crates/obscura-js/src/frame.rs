@@ -1775,6 +1775,11 @@ mod tests {
             return [parent.document.URL, top === parent, parent === window, frameElement];
         })()"#).unwrap(), serde_json::json!(["https://parent.example/", true, false, null]));
         assert_eq!(parent.evaluate("globalThis.fromChild").unwrap(), serde_json::json!("/child"));
+        // Messages still leave from the frame: the page sees the frame as their source.
+        frame.execute_script(&mut parent, "parent.postMessage('up', '*'); top.postMessage('top', '*');").unwrap();
+        assert_eq!(parent.take_pending_frame_messages().iter().map(|message| (
+            message.target_frame_id, message.source_frame_id,
+        )).collect::<Vec<_>>(), vec![(0, 1), (0, 1)]);
         // A cross-origin frame keeps the stand-in.
         let other = FrameRealm::new(&mut parent, 2, 0, "https://other.example/child",
             "<html><body></body></html>").expect("frame realm");
