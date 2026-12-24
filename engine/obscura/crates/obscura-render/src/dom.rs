@@ -3381,6 +3381,8 @@ enum ContainerLayoutTermination {
     NoMatchingRules,
     GeometryStable,
     SignatureStable,
+    // rbrowser: the decisions of the last pass hold for the geometry it produced.
+    DecisionsStable,
     OscillationFallback,
     PassCapFallback,
 }
@@ -5535,6 +5537,16 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             } else {
                 next
             };
+            break;
+        }
+        // rbrowser: re-evaluating the applied decisions against the geometry they produced
+        // replaces the confirming whole-document pass when they all hold (cq units are not
+        // supported, so decisions are the only snapshot input to the cascade).
+        if shadow_sheets.is_empty() && !sheet.has_style_container_queries()
+            && signature.holds_for(tree, &sheet, &next_snapshot)
+        {
+            termination = ContainerLayoutTermination::DecisionsStable;
+            laid = next;
             break;
         }
         if seen_signatures.contains(&signature) {
@@ -17631,6 +17643,31 @@ mod tests {
             telemetry.termination,
             ContainerLayoutTermination::GeometryStable
         );
+    }
+
+    #[test]
+    fn container_query_resized_inner_container_ends_when_its_decisions_still_hold() {
+        // #inner is a container whose width a query on #outer sets. The second pass resizes it;
+        // the decisions it used still hold for that geometry, so no confirming pass runs.
+        let page = |inner_query: &str| parse_html(&format!(r#"<html><head><style>
+                #outer {{ container-type:inline-size; width:400px }}
+                #inner {{ container:inner / inline-size; width:100px }}
+                #leaf {{ width:10px; height:10px }}
+                @container (min-width:300px) {{ #inner {{ width:250px }} }}
+                {inner_query}
+            </style></head><body>
+                <div id="outer"><div id="inner"><div id="leaf"></div></div></div>
+            </body></html>"#));
+        let tree = page("");
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        assert!((laid.rects[&tree.get_element_by_id("inner").unwrap()].width - 250.0).abs() < 0.1);
+        assert_eq!((telemetry.passes, telemetry.termination), (2, ContainerLayoutTermination::DecisionsStable));
+
+        // A query on the resized container flips, so the next pass must run.
+        let tree = page("@container inner (min-width:200px) { #leaf { width:150px } }");
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        assert!((laid.rects[&tree.get_element_by_id("leaf").unwrap()].width - 150.0).abs() < 0.1);
+        assert_eq!(telemetry.passes, 3);
     }
 
     #[test]

@@ -272,6 +272,15 @@ Every change is marked with an `rbrowser:` comment.
   run alone. The first runtime calls `timeBeginPeriod(1)` for the life of the process (Chromium does so on AC
   power while short timers are pending, 4 ms on battery): 54-58 fps
   and about 200 timer turns per second.
+- **One container-query pass fewer** (`dom.rs` container loop, `css.rs`
+  `ContainerDecisionSignature::holds_for`): when a query-enabled pass resized a query container,
+  the loop ran another whole-document pass (cascade, boxes, text, taffy) only to confirm it. The
+  decisions that pass applied are now re-evaluated against the geometry it produced; when all
+  hold, its layout is the fixed point and the loop ends. Size queries of the document sheet only
+  (style queries and shadow sheets keep the confirming pass); `cq*` units are not supported, so
+  decisions are the cascade's only snapshot input. theverge.com did 3 passes on 15 of 17 live
+  layouts; on its snapshot a one-text-node change takes 482 instead of 783 ms (median of 6) with
+  identical rects and styles.
 - **Unused font faces on real pages** (`dom.rs` `document_may_use_font_families`, `page.rs`
   warmup): the warmup skipped a face no rule uses only on documents of at most 256 nodes without
   shadow roots, and checked at most 2 families, so on real pages every face was fetched. The check

@@ -2213,6 +2213,17 @@ pub(crate) struct ContainerDecisionSignature {
     decisions: HashMap<ContainerQueryCacheKey, ContainerQueryDecision>,
 }
 
+impl ContainerDecisionSignature {
+    /// rbrowser: whether every recorded decision comes out the same against `snapshot`, so a
+    /// cascade evaluated against that snapshot would repeat this one. Size queries of one sheet
+    /// only: style queries read the cascade's container stack and condition ids are per sheet.
+    pub(crate) fn holds_for(&self, tree: &DomTree, sheet: &Stylesheet, snapshot: &ContainerSnapshot) -> bool {
+        let mut evaluator = ContainerQueryEvaluator::new(tree, snapshot);
+        self.decisions.iter().all(|(key, decision)|
+            evaluator.evaluate_condition_chain(sheet, key.subject, key.condition, key.kind) == *decision)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ContainerQueryStats {
     pub(crate) evaluations: usize,
