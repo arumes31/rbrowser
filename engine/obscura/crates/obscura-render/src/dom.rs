@@ -2905,6 +2905,7 @@ fn cascade_node_style(
         );
         if let Some(m) = effective_props {
             this_props = std::rc::Rc::new(m);
+            crate::css::record_custom_property_source(&this_props);
         }
         custom_properties.insert(id, this_props.clone());
         style.is_replaced_box |= style.content_image.is_some();
@@ -5621,6 +5622,7 @@ fn layout_dom_once(
     std::time::Duration,
 ) {
     let t1 = std::time::Instant::now();
+    crate::css::clear_custom_property_sources();
     let mut matcher = tree.matcher();
     let (mut styles, mut custom_properties, fresh_styles) = match retained {
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
@@ -5662,6 +5664,7 @@ fn layout_dom_once(
         false,
         fresh_styles.as_ref(),
     );
+    crate::css::clear_custom_property_sources();
     resolve_css_counters(tree, &mut styles);
     let cascade_time = t1.elapsed();
     let (signature, query_stats) = evaluator.map_or_else(
@@ -16915,6 +16918,28 @@ mod tests {
             "unassigned light child is not slotted"
         );
         assert!(!laid.rects.contains_key(&unslotted));
+    }
+
+    #[test]
+    fn universal_custom_declarations_share_the_parent_map_only_when_the_lists_match() {
+        let tree = parse_html(r#"<style>
+            :root,:where(:root *){--size:var(--base);--gone:initial;--font:var(--weight) var(--size)}
+            :root{--base:10px;--weight:400;--gone:1px}
+            .five{--size:5px}
+            #d{width:var(--size)}
+        </style><div id=a><div id=b class=five><div id=c><div id=d></div></div></div></div>"#);
+        let laid = layout_dom(&tree, (200.0, 200.0));
+        let props = |id: &str| laid.custom_properties[&tree.get_element_by_id(id).unwrap()].clone();
+        let get = |id: &str, name: &str| props(id).get(name).cloned();
+        assert_eq!(get("a", "--size").as_deref(), Some("10px"));
+        assert_eq!(get("b", "--size").as_deref(), Some("5px"));
+        // c applies only the universal list, unlike its parent b, so it resolves on its own.
+        assert_eq!(get("c", "--size").as_deref(), Some("10px"));
+        assert_eq!(get("c", "--font").as_deref(), Some("400 10px"));
+        assert_eq!(get("c", "--gone"), None);
+        assert_eq!(get("d", "--size").as_deref(), Some("10px"));
+        assert!(std::rc::Rc::ptr_eq(&props("c"), &props("d")), "d applies the list c applied and shares its map");
+        assert_eq!(laid.styles[&tree.get_element_by_id("d").unwrap()].width, crate::Dimension::Px(10.0));
     }
 
     #[test]

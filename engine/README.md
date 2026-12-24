@@ -257,3 +257,12 @@ Every change is marked with an `rbrowser:` comment.
   `true` and sent nothing. It now POSTs through the page fetch path (cookies included, interception
   and the ad blocker see it as `Ping`), refuses non-HTTP(S) URLs with a `TypeError` and returns
   `false` above 64 KiB, as Chrome does.
+- **Custom properties declared on every element** (`css.rs` `apply_internal`,
+  `record_custom_property_source`, `DeclarationStreamFlags::only_custom_properties`): design systems
+  declare hundreds of `--x: initial` / `--x: var(--y)` on `:root,:where(:root *)`, so each element
+  cloned and re-resolved a 600-entry map, then substituted and parsed the same 182 declarations
+  again in the property pass. An element whose custom declaration list equals the one its parent's
+  map was built from now shares that map (no `@property` registrations, no `inherit`/`unset`/
+  `revert` values), and rules made only of custom properties skip the property pass. The cascade
+  of a saved nytimes.com page went from 5.3 s to 1.2 s; every style, custom property and box of
+  its 5962 elements is unchanged.

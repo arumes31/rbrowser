@@ -1701,6 +1701,8 @@ struct DeclarationStreamFlags {
     has_animation: bool,
     has_transform: bool,
     has_opacity: bool,
+    // Every declaration is a custom property: nothing for the property pass to apply.
+    only_custom_properties: bool,
 }
 
 /// Cache the declaration features which otherwise require an extra stream
@@ -1709,12 +1711,16 @@ struct DeclarationStreamFlags {
 /// cost work, while exact declaration-name checks keep the skip paths sound.
 fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
     let mut flags = DeclarationStreamFlags::default();
+    let mut only_custom = true;
     for declaration in crate::style::split_declarations(css) {
         let Some((name, value)) = declaration.split_once(':') else {
+            only_custom &= declaration.trim().is_empty();
             continue;
         };
         let name = name.trim();
-        flags.has_custom_properties |= name.starts_with("--") && name.len() > 2;
+        let custom = name.starts_with("--") && name.len() > 2;
+        only_custom &= custom;
+        flags.has_custom_properties |= custom;
         flags.has_var |= value.contains("var(");
         if name.eq_ignore_ascii_case("color-scheme") {
             flags.has_color_scheme = true;
@@ -1733,6 +1739,7 @@ fn declaration_stream_flags(css: &str) -> DeclarationStreamFlags {
             flags.has_opacity = true;
         }
     }
+    flags.only_custom_properties = only_custom && flags.has_custom_properties;
     flags
 }
 
@@ -2647,6 +2654,43 @@ const MAX_STYLESHEET_CACHE_RULES: usize = 100_000;
 /// Keeping a single exact-key entry prevents cross-document growth and avoids
 /// hash-collision correctness risks. Pathological source sets above the byte
 /// bound are parsed normally but never retained.
+type CustomPropertySource = std::rc::Rc<Vec<(String, String)>>;
+thread_local! {
+    // rbrowser: custom-property maps of this cascade, by address, with the declarations they applied.
+    // The Rc keeps each map alive, so an address cannot be reused while it is listed.
+    static CUSTOM_PROPERTY_SOURCES: std::cell::RefCell<HashMap<usize, (std::rc::Rc<HashMap<String, String>>, CustomPropertySource)>> = std::cell::RefCell::new(HashMap::new());
+    static PENDING_CUSTOM_PROPERTY_SOURCE: std::cell::RefCell<Option<CustomPropertySource>> = const { std::cell::RefCell::new(None) };
+}
+
+fn custom_property_source_matches(parent: &HashMap<String, String>, own: &[(String, String)]) -> bool {
+    CUSTOM_PROPERTY_SOURCES.with(|sources| {
+        sources.borrow().get(&(parent as *const _ as usize)).is_some_and(|(_, source)| source.as_slice() == own)
+    })
+}
+
+fn remember_custom_property_source(own: &[(String, String)]) {
+    // Siblings and descendants usually carry the same list; share one copy.
+    let shared = CUSTOM_PROPERTY_SOURCES.with(|sources| {
+        sources.borrow().values().next().filter(|(_, source)| source.as_slice() == own).map(|(_, source)| source.clone())
+    });
+    let source = shared.unwrap_or_else(|| std::rc::Rc::new(own.to_vec()));
+    PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| *pending.borrow_mut() = Some(source));
+}
+
+/// Records the declarations behind a map the last apply built, once the cascade holds it in an Rc.
+pub(crate) fn record_custom_property_source(map: &std::rc::Rc<HashMap<String, String>>) {
+    if let Some(source) = PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take()) {
+        CUSTOM_PROPERTY_SOURCES.with(|sources| {
+            sources.borrow_mut().insert(std::rc::Rc::as_ptr(map) as usize, (map.clone(), source));
+        });
+    }
+}
+
+pub(crate) fn clear_custom_property_sources() {
+    CUSTOM_PROPERTY_SOURCES.with(|sources| sources.borrow_mut().clear());
+    PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
+}
+
 #[derive(Default)]
 pub struct StylesheetCache {
     entry: Option<CachedStylesheet>,
@@ -4068,6 +4112,7 @@ impl Stylesheet {
         animation_timeline: &mut crate::AnimationTimelineState,
         ancestor_display_none: bool,
     ) -> Option<HashMap<String, String>> {
+        PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
         let shadow_host_declarations = shadow_host_sheet
             .map(|sheet| {
                 sheet.shadow_host_declarations(tree, matcher, nid, evaluator.as_deref_mut())
@@ -4307,6 +4352,13 @@ impl Stylesheet {
                 collect_custom(&shadow_scope_declarations.important);
             }
 
+            // rbrowser: `:root,:where(:root *){--x:...}` gives every element the declarations its parent
+            // applied. With no registrations or inherit-like keywords the result is the parent map.
+            let simple_sources = self.registered_custom_properties.is_empty()
+                && !own.iter().any(|(_, value)| {
+                    ["inherit", "unset", "revert", "revert-layer"].iter().any(|keyword| value.eq_ignore_ascii_case(keyword))
+                });
+            let same_as_parent = simple_sources && custom_property_source_matches(parent_props, &own);
             // rbrowser: universal rules (`*,::before,::after{--tw-x:0;...}`) give every element the
             // custom properties its parent already holds. Resolving would rebuild the parent's map, so
             // share it instead; with no var(), keyword or registration involved the result is equal.
@@ -4319,9 +4371,12 @@ impl Stylesheet {
                             .iter()
                             .any(|keyword| value.eq_ignore_ascii_case(keyword))
                 });
-            if unchanged {
+            if unchanged || same_as_parent {
                 None
             } else {
+            if simple_sources {
+                remember_custom_property_source(&own);
+            }
             let mut resolved_props = parent_props.clone();
             for (name, registration) in &self.registered_custom_properties {
                 if registration.inherits && resolved_props.contains_key(name) {
@@ -4501,6 +4556,9 @@ impl Stylesheet {
         crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
         for &(_, _, i) in &normal_matched {
             let rule = &self.rules[i];
+            if rule.normal_flags.only_custom_properties {
+                continue;
+            }
             let expanded =
                 substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
@@ -4619,6 +4677,9 @@ impl Stylesheet {
 
         for &(_, _, i) in &important_matched {
             let rule = &self.rules[i];
+            if rule.important_flags.only_custom_properties {
+                continue;
+            }
             let expanded =
                 substitute_declarations(&rule.important_decls, props, rule.important_flags.has_var);
             crate::style::apply_declarations_with_locked_color_scheme(style, &expanded);
@@ -8093,6 +8154,14 @@ mod tests {
         dependencies
             .iter()
             .any(|dependency| dependency.reaches.contains(reaches))
+    }
+
+    #[test]
+    fn only_custom_property_rules_are_flagged() {
+        assert!(declaration_stream_flags("--a:1; --b:var(--a);").only_custom_properties);
+        assert!(!declaration_stream_flags("--a:1;color:red").only_custom_properties);
+        assert!(!declaration_stream_flags("--a:1;color").only_custom_properties);
+        assert!(!declaration_stream_flags("").only_custom_properties);
     }
 
     #[test]
