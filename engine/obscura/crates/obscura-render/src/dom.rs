@@ -4968,7 +4968,7 @@ fn document_stylesheet_sources(
 /// through to the normal cascade path.
 #[cfg(feature = "paint")]
 pub fn document_may_use_font_families(tree: &DomTree, families: &[String]) -> bool {
-    if tree.has_shadow_roots() || families.len() > 8 || families.iter().any(|family| {
+    if families.len() > 8 || families.iter().any(|family| {
         family.is_empty() || family.starts_with(' ') || family.ends_with(' ')
             || family.contains("  ")
             || !family.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b' '))
@@ -4978,7 +4978,14 @@ pub fn document_may_use_font_families(tree: &DomTree, families: &[String]) -> bo
         return true;
     }
     let needles = families.iter().map(|family| family.as_bytes()).collect::<Vec<_>>();
-    for id in tree.descendants(tree.document()) {
+    // rbrowser: shadow trees are searched like the document instead of counting as a use; their
+    // styles (adopted sheets included, which bootstrap.js keeps as <style> nodes) live inside them.
+    let mut scopes = vec![tree.document()];
+    while let Some(scope) = scopes.pop() {
+    for id in tree.descendants(scope) {
+        if let Some(root) = tree.shadow_root(id) {
+            scopes.push(root);
+        }
         let (is_style, is_link, inline) = tree.with_node(id, |node| {
             let tag = node.as_element().map(|element| element.local.as_ref());
             let linked = tag == Some("link") && node.get_attribute("rel").is_some_and(|rel| {
@@ -5004,6 +5011,7 @@ pub fn document_may_use_font_families(tree: &DomTree, families: &[String]) -> bo
         if is_style && css_may_use_font_families(tree, &tree.text_content(id), &needles) {
             return true;
         }
+    }
     }
     false
 }
@@ -16256,6 +16264,23 @@ mod tests {
         assert!(document_may_use_font_families(&tree, &family));
         let tree = parse_html("<!doctype html><style>@font-face{font-family:UnusedFace;src:url(/font.ttf)}.UnusedFace{background:url(/UnusedFace.png)}</style><p>text</p>");
         assert!(!document_may_use_font_families(&tree, &family));
+        // Shadow trees are searched, not treated as a use; nested ones too.
+        for (shadow, used) in [
+            ("<div id=source><p>plain</p></div>", false),
+            ("<div id=source><style>p{font-family:UnusedFace}</style><p>styled</p></div>", true),
+            ("<div id=source><p style='font-family:UnusedFace'>inline</p></div>", true),
+            ("<div id=source><span id=inner></span><div id=deep><style>:host{font-family:UnusedFace}</style></div></div>", true),
+        ] {
+            let tree = parse_html(&format!("<!doctype html><style>@font-face{{font-family:UnusedFace;src:url(/font.ttf)}}</style><div id=host></div>{shadow}"));
+            let nested = tree.get_element_by_id("inner").zip(tree.get_element_by_id("deep"));
+            let root = attach_programmatic_shadow(&tree, tree.get_element_by_id("host").unwrap(), tree.get_element_by_id("source").unwrap());
+            if let Some((inner, deep)) = nested {
+                let nested_root = attach_programmatic_shadow(&tree, inner, deep);
+                assert!(tree.containing_shadow_root(nested_root).is_some() || tree.is_shadow_root(nested_root));
+            }
+            assert!(tree.is_shadow_root(root));
+            assert_eq!(document_may_use_font_families(&tree, &family), used, "{shadow}");
+        }
     }
 
     #[cfg(feature = "paint")]

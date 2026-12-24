@@ -5223,18 +5223,24 @@ impl Page {
             .with_dom(|dom| {
                 let mut urls = Vec::new();
                 let filter_simple_rules = !dom.has_shadow_roots();
-                let filter_font_faces = filter_simple_rules && dom.len() <= 256;
+                // rbrowser: the font check searches shadow trees itself and costs about 1 ms per
+                // family on a 7,000-node page, so it runs on large and shadow-DOM pages under a
+                // time budget instead of only on documents of at most 256 nodes without shadow roots.
+                let filter_font_faces = dom.len() <= 65_536;
+                let mut font_scan_time = std::time::Duration::ZERO;
                 let filter_compound_rules = filter_simple_rules && dom.len() <= 4096;
                 let quirks = dom.is_quirks();
                 let mut font_use = std::collections::HashMap::new();
                 let mut selector_token_index = None;
                 let mut scan = |css: &str, stylesheet: bool| {
-                    if stylesheet && filter_simple_rules {
+                    if stylesheet && (filter_simple_rules || filter_font_faces) {
                         let mut checked = 0;
                         let mut compound_checked = 0;
                         let mut static_checked = 0;
                         let mut hover_checked = 0;
                         urls.extend(css_resource_urls_with_relevance(css, &base_url, filter_compound_rules, |selector, compound| {
+                            // Light-DOM selector checks cannot see shadow content: keep every rule.
+                            if !filter_simple_rules { return false; }
                             if compound {
                                 if !filter_compound_rules { return false; }
                                 if let Some(prefix) = selector.strip_suffix(":hover") {
@@ -5281,11 +5287,13 @@ impl Page {
                             if !filter_font_faces { return true; }
                             let family = raw_family.trim().trim_matches(['\'', '"']).trim().to_ascii_lowercase();
                             if let Some(&used) = font_use.get(&family) { return used; }
-                            // This scans author CSS. Bound it tightly on pages
-                            // with many faces; later faces keep prior warmup.
-                            if font_use.len() == 2 { return true; }
+                            // This scans author CSS and the tree. Past the budget, later faces
+                            // load as before; the renderer still asks for what layout uses.
+                            if font_scan_time >= std::time::Duration::from_millis(8) { return true; }
+                            let started = std::time::Instant::now();
                             let used = obscura_js::document_may_use_font_families(
                                 dom, std::slice::from_ref(&family));
+                            font_scan_time += started.elapsed();
                             font_use.insert(family, used);
                             used
                         }));
@@ -12576,6 +12584,26 @@ mod tests {
         assert!(rejected.is_empty());
         let urls = loadable.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
         assert_eq!(urls, vec!["https://example.test/used.ttf"]);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn render_resource_warmup_skips_unused_font_faces_on_large_and_shadow_dom_pages() {
+        let rows = "<div class=row>row</div>".repeat(400);
+        for shadow_css in ["", "<style>:host{font-family:Unused}</style>"] {
+            let mut page = page_with_transport_and_body("unused-font-shadow", "https://example.test/page",
+                &format!(r#"<style>
+                    @font-face{{font-family:Unused;src:url('/unused.ttf')}}
+                    @font-face{{font-family:Used;src:url('/used.ttf')}}
+                    p{{font-family:Used}}
+                </style><p>Visible text</p><div id=host></div>{rows}"#));
+            page.js.as_mut().unwrap().evaluate(&format!("document.getElementById('host').attachShadow({{mode:'closed'}}).innerHTML = {shadow_css:?}")).unwrap();
+            let mut urls = page.render_resource_candidates().0.into_iter().map(|(url, _, _)| url).collect::<Vec<_>>();
+            urls.sort();
+            let mut expected = vec!["https://example.test/used.ttf"];
+            if !shadow_css.is_empty() { expected.insert(0, "https://example.test/unused.ttf"); }
+            assert_eq!(urls, expected, "{shadow_css}");
+        }
     }
 
     #[cfg(feature = "render")]
