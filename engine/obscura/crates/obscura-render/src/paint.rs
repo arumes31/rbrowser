@@ -4397,6 +4397,49 @@ fn paint_prepared_region_with_scroll_policy(
     Pixmap::from_vec(scaled.into_raw(), size).ok_or(CaptureError::PaintFailed)
 }
 
+/// rbrowser: the group layer is viewport-sized, and tiny-skia composites a
+/// pixmap pattern in its float pipeline, ~20 M cycles at 1280x720 however
+/// little the group painted. Only the rows and columns it painted are
+/// composited; elsewhere the layer is transparent and source-over keeps the
+/// destination, so the pixels are the same as `draw_pixmap` of the whole layer.
+fn composite_group_layer(pixmap: &mut Pixmap, layer: &Pixmap, opacity: f32) {
+    let Some(ink) = painted_bounds(layer) else {
+        return;
+    };
+    let paint = tiny_skia::Paint {
+        shader: tiny_skia::Pattern::new(
+            layer.as_ref(),
+            tiny_skia::SpreadMode::Pad,
+            tiny_skia::FilterQuality::Nearest,
+            opacity,
+            Transform::identity(),
+        ),
+        anti_alias: false,
+        ..tiny_skia::Paint::default()
+    };
+    pixmap.fill_rect(ink.to_rect(), &paint, Transform::identity(), None);
+}
+
+/// The smallest pixel rectangle holding every non-transparent pixel.
+fn painted_bounds(layer: &Pixmap) -> Option<tiny_skia::IntRect> {
+    let width = layer.width() as usize;
+    let (mut left, mut right, mut top, mut bottom) = (usize::MAX, 0, None, 0);
+    for (y, row) in layer.data().chunks_exact(width * 4).enumerate() {
+        // Premultiplied: a transparent pixel is all zero bytes.
+        if row.iter().all(|&byte| byte == 0) {
+            continue;
+        }
+        let first = row.iter().position(|&byte| byte != 0).unwrap() / 4;
+        let last = row.iter().rposition(|&byte| byte != 0).unwrap() / 4;
+        left = left.min(first);
+        right = right.max(last);
+        top.get_or_insert(y);
+        bottom = y;
+    }
+    let top = top?;
+    tiny_skia::IntRect::from_ltrb(left as i32, top as i32, right as i32 + 1, bottom as i32 + 1)
+}
+
 /// Whether a retained display list can currently be rasterized directly at a
 /// non-1 device scale. The native path deliberately starts with the ubiquitous
 /// solid-box/text subset. Effects whose implementation creates logical-pixel
@@ -5468,18 +5511,7 @@ fn paint_laid_dom_scrolled(
                 print_economy,
                 canvas_background,
             )?;
-            let group_paint = tiny_skia::PixmapPaint {
-                opacity: own_opacity,
-                ..tiny_skia::PixmapPaint::default()
-            };
-            pixmap.draw_pixmap(
-                0,
-                0,
-                layer.as_ref(),
-                &group_paint,
-                Transform::identity(),
-                None,
-            );
+            composite_group_layer(&mut pixmap, &layer, own_opacity);
             continue;
         }
 
@@ -13239,6 +13271,39 @@ fn paint_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_layers_composite_only_where_they_painted_with_the_same_pixels() {
+        let mut layer = Pixmap::new(64, 48).unwrap();
+        assert_eq!(painted_bounds(&layer), None);
+        let mut base = Pixmap::new(64, 48).unwrap();
+        base.fill(Color::from_rgba8(30, 120, 200, 140));
+        let mut target = base.clone();
+        composite_group_layer(&mut target, &layer, 0.5);
+        assert!(target.data() == base.data(), "an empty group changes nothing");
+
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(250, 10, 40, 200);
+        paint.anti_alias = true;
+        layer.fill_rect(Rect::from_xywh(5.5, 7.25, 10.0, 3.5).unwrap(), &paint, Transform::identity(), None);
+        layer.fill_rect(Rect::from_xywh(40.0, 30.0, 23.0, 17.0).unwrap(), &paint, Transform::identity(), None);
+        assert_eq!(painted_bounds(&layer), tiny_skia::IntRect::from_ltrb(5, 7, 63, 47));
+        for opacity in [0.25, 0.5, 0.999] {
+            let mut whole = base.clone();
+            whole.draw_pixmap(
+                0,
+                0,
+                layer.as_ref(),
+                &tiny_skia::PixmapPaint { opacity, ..tiny_skia::PixmapPaint::default() },
+                Transform::identity(),
+                None,
+            );
+            let mut bounded = base.clone();
+            composite_group_layer(&mut bounded, &layer, opacity);
+            assert!(bounded.data() == whole.data(), "opacity {opacity}");
+            assert!(bounded.data() != base.data());
+        }
+    }
     use crate::dom::layout_dom_with_web_fonts;
     use obscura_dom::tree::ShadowRootMode;
     use obscura_dom::tree_sink::parse_html;

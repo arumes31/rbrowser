@@ -321,6 +321,14 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Opacity groups composite only where they painted** (`paint.rs` `composite_group_layer`):
+  an element with `opacity < 1` paints into a viewport-sized layer, and `draw_pixmap` blended the
+  whole layer back in tiny-skia's float pipeline, about 20 M cycles at 1280x720 however small the
+  group (a button, a tooltip, or nothing at all). Only the rectangle holding its non-transparent
+  pixels is blended now, and an empty group is skipped; outside it the layer is transparent, so the
+  pixels are the same. A saved YouTube watch page paints in 92 instead of 191 ms (median of 8 at
+  1280x720), theverge.com in 394 instead of 493 ms; the frame hashes of 10 saved pages are
+  unchanged. A unit test compares against `draw_pixmap` of the whole layer on a translucent base.
 - **Font caches outlive one layout** (`inline.rs` `FONT_CACHE_POOL`, `vendor/cosmic-text`
   `FontSystem::take_caches`): every layout builds a new `TextEngine` and with it a new
   `FontSystem`, so every layout loaded its fonts, matched every font request and shaped every text
