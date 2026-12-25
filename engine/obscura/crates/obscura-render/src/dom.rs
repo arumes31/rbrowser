@@ -7792,7 +7792,7 @@ fn layout_dom_once(
                             }
                             let inline_outer_edges = table_inline_outer_edges(table_style);
                             let (horizontal_spacing, _) = table_spacing(table_style);
-                            let mut used_outer = match table_style.width {
+                            let used_outer = match table_style.width {
                                 crate::Dimension::Px(width)
                                     if table_style.box_sizing == crate::BoxSizing::ContentBox =>
                                 {
@@ -7817,34 +7817,7 @@ fn layout_dom_once(
                                 }
                                 _ => continue,
                             };
-                            let interior_spacing =
-                                horizontal_spacing * ncols.saturating_sub(1) as f32;
-                            let target =
-                                (used_outer - inline_outer_edges - interior_spacing).max(0.0);
-                            let widths = distribute_fixed_table_columns(target, columns);
-                            let required_outer =
-                                widths.iter().sum::<f32>() + inline_outer_edges + interior_spacing;
-                            used_outer = used_outer.max(required_outer);
-                            let used_declaration =
-                                if table_style.box_sizing == crate::BoxSizing::ContentBox {
-                                    (used_outer - inline_outer_edges).max(0.0)
-                                } else {
-                                    used_outer
-                                };
-                            if let Ok(cur) = taffy_tree.style(tnode) {
-                                let mut fixed_style = cur.clone();
-                                fixed_style.size.width = length(used_declaration);
-                                fixed_style.grid_template_columns = widths
-                                    .iter()
-                                    .map(|width| {
-                                        taffy::GridTemplateComponent::Single(taffy::MinMax {
-                                            min: taffy::MinTrackSizingFunction::length(*width),
-                                            max: taffy::MaxTrackSizingFunction::length(*width),
-                                        })
-                                    })
-                                    .collect();
-                                let _ = taffy_tree.set_style(tnode, fixed_style);
-                            }
+                            pin_fixed_table_columns(&mut taffy_tree, tnode, table_style, columns, used_outer);
                             continue;
                         }
                         // A percentage-width table resolves against its container, so
@@ -8192,6 +8165,30 @@ fn layout_dom_once(
                         }
                     },
                 );
+                // rbrowser: a fixed table whose percentage width was deferred as cyclic (a table in a
+                // flex row item) had its columns pinned against 0px above, stacking every cell at x=0.
+                let mut repinned = false;
+                for entry in deferred_cyclic_inline_sizes.iter().filter(|entry| entry.slot == 0) {
+                    let Some(table_style) = styles.get(&entry.node).filter(|style| {
+                        style.is_table_box && style.table_layout_fixed
+                            && matches!(style.width, crate::Dimension::Percent(_))
+                    }) else {
+                        continue;
+                    };
+                    let Some(tnode) = id_map.iter().find(|(_, dom)| **dom == entry.node).map(|(t, _)| *t) else {
+                        continue;
+                    };
+                    let (Some(columns), Ok(layout)) = (ifc_items.fixed_table_cols.get(&tnode), taffy_tree.layout(tnode)) else {
+                        continue;
+                    };
+                    let used_outer = layout.size.width;
+                    pin_fixed_table_columns(&mut taffy_tree, tnode, table_style, columns, used_outer);
+                    repinned = true;
+                }
+                if repinned {
+                    let _ =
+                        taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
                 if apply_multicol_balance(&mut taffy_tree, &ifc_items.multicol) {
                     let _ =
                         taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
@@ -12361,6 +12358,42 @@ fn distribute_auto_table_columns(
 /// follows Gecko's fixed-length, percentage, then equal fallback order. A
 /// fixed-length over-constraint grows the table, while percentage constraints
 /// may shrink proportionally to keep the specified table width.
+/// Pin a fixed-layout table's tracks for a used outer width.
+fn pin_fixed_table_columns(
+    taffy_tree: &mut TaffyTree<usize>,
+    tnode: taffy::NodeId,
+    table_style: &crate::LayoutStyle,
+    columns: &[FixedTableColumn],
+    mut used_outer: f32,
+) {
+    let inline_outer_edges = table_inline_outer_edges(table_style);
+    let (horizontal_spacing, _) = table_spacing(table_style);
+    let interior_spacing = horizontal_spacing * columns.len().saturating_sub(1) as f32;
+    let target = (used_outer - inline_outer_edges - interior_spacing).max(0.0);
+    let widths = distribute_fixed_table_columns(target, columns);
+    let required_outer = widths.iter().sum::<f32>() + inline_outer_edges + interior_spacing;
+    used_outer = used_outer.max(required_outer);
+    let used_declaration = if table_style.box_sizing == crate::BoxSizing::ContentBox {
+        (used_outer - inline_outer_edges).max(0.0)
+    } else {
+        used_outer
+    };
+    if let Ok(cur) = taffy_tree.style(tnode) {
+        let mut fixed_style = cur.clone();
+        fixed_style.size.width = length(used_declaration);
+        fixed_style.grid_template_columns = widths
+            .iter()
+            .map(|width| {
+                taffy::GridTemplateComponent::Single(taffy::MinMax {
+                    min: taffy::MinTrackSizingFunction::length(*width),
+                    max: taffy::MaxTrackSizingFunction::length(*width),
+                })
+            })
+            .collect();
+        let _ = taffy_tree.set_style(tnode, fixed_style);
+    }
+}
+
 fn distribute_fixed_table_columns(target: f32, columns: &[FixedTableColumn]) -> Vec<f32> {
     if columns.is_empty() {
         return Vec::new();
@@ -13396,6 +13429,11 @@ fn defer_cyclic_flex_inline_sizes(
     let mut deferred = Vec::new();
 
     for (id, slot, source) in candidates {
+        // rbrowser: a cell's percentage is a column width of its table, not a size cyclic on the
+        // flex item; deferring it dropped GitHub's 40% file-name column.
+        if styles.get(&id).is_some_and(|style| style.is_table_cell_box) {
+            continue;
+        }
         // Start at the expression's containing-box chain, not the sized
         // node itself. A percentage-sized direct child of a nested flex
         // container makes that container's contribution cyclic when the
@@ -16908,6 +16946,18 @@ mod tests {
             !laid.rects.contains_key(&unslotted),
             "unmatched light DOM must not generate a layout box"
         );
+    }
+
+    #[test]
+    fn a_fixed_percentage_table_in_a_flex_row_item_keeps_its_columns() {
+        let col = "display:flex;flex-direction:column;flex:1 1 0;width:100%;min-width:1px";
+        for (outer, inner) in [("display:flex", col), ("display:flex", "width:100%"), ("display:block", col)] {
+            let tree = parse_html(&format!(r##"<html><head><style>*{{box-sizing:border-box}} table{{table-layout:fixed;width:100%;border-spacing:0}} td{{padding:0 16px}}</style></head><body style="margin:0">
+                <div style="{outer}"><div style="{inner}"><div><table><tbody><tr><td style="display:none" colspan=2>x</td><td id=a style="width:40%">.github</td><td id=b>commit</td><td id=c style="width:136px">2 days</td></tr></tbody></table></div></div></div></body></html>"##));
+            let laid = layout_dom(&tree, (1000.0, 400.0));
+            let r = |id| { let r = laid.rects[&tree.get_element_by_id(id).unwrap()]; (r.x, r.width) };
+            assert_eq!([r("a"), r("b"), r("c")], [(0.0, 400.0), (400.0, 464.0), (864.0, 136.0)], "{outer} > {inner}");
+        }
     }
 
     #[test]

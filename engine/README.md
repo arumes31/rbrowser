@@ -625,6 +625,11 @@ Every change is marked with an `rbrowser:` comment.
   host's invisibility and ignored their own `visibility: hidden` or `opacity: 0`. Labels that reserve
   their bold width with a hidden `::before { content: attr(data-content) }` (GitHub's tabs) drew
   twice. A hidden pseudo keeps its space and its text is drawn transparent.
+- **Fixed percentage tables inside flex row items** (`dom.rs`): a percentage width inside a flex row
+  item is deferred as cyclic for the intrinsic pass, and the fixed-layout column pass ran in between and
+  pinned every column against 0px, so all cells of GitHub's file list stacked at x=0. The columns are
+  pinned again once the percentage is restored, and cell percentages (column widths of their table)
+  are no longer deferred.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a
