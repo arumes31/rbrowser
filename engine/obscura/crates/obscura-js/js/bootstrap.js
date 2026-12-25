@@ -21237,7 +21237,10 @@ function _makeListenerBox(self) {
   async function connect(source, state) {
     if (state.readyState === 2) return;
     const abort = state.abort = new AbortController();
-    const headers = { 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' };
+    // Only safelisted headers: a Cache-Control header would cost a CORS preflight that event
+    // servers refuse. shortcut: Chrome sends Cache-Control/Pragma no-cache from the network
+    // stack; this fetch does not, add them below the preflight check if a server needs them.
+    const headers = { 'Accept': 'text/event-stream' };
     if (state.lastEventId) headers['Last-Event-ID'] = state.lastEventId;
     let response;
     try {
