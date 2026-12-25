@@ -220,6 +220,11 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
         true
     }
 
+    // rbrowser: `::part()`; is_part() below reads the `part` attribute.
+    fn parse_part(&self) -> bool {
+        true
+    }
+
     fn parse_non_ts_pseudo_class(
         &self,
         _location: cssparser::SourceLocation,
@@ -579,8 +584,14 @@ impl<'a> Element for DomElement<'a> {
         None
     }
 
-    fn is_part(&self, _name: &CssString) -> bool {
-        false
+    // shortcut: no `exportparts` (imported_part stays None), so parts reach only the host's own tree.
+    fn is_part(&self, name: &CssString) -> bool {
+        self.tree
+            .with_node(self.node_id, |n| {
+                n.get_attribute("part")
+                    .is_some_and(|parts| parts.split_whitespace().any(|part| part == name.0.as_str()))
+            })
+            .unwrap_or(false)
     }
 
     fn is_empty(&self) -> bool {
@@ -998,6 +1009,17 @@ impl Matcher {
         compiled: &CompiledSelector,
         host: NodeId,
     ) -> bool {
+        self.matches_in_scope(tree, nid, compiled, Some(host))
+    }
+
+    /// Match with `scope` as the host whose tree the rule came from (None: the document).
+    pub fn matches_in_scope(
+        &mut self,
+        tree: &DomTree,
+        nid: NodeId,
+        compiled: &CompiledSelector,
+        scope: Option<NodeId>,
+    ) -> bool {
         if !tree.with_node(nid, |n| n.is_element()).unwrap_or(false) {
             return false;
         }
@@ -1016,7 +1038,7 @@ impl Matcher {
             MatchingForInvalidation::No,
         );
         let element = DomElement::new(tree, nid);
-        context.current_host = Some(DomElement::new(tree, host).opaque());
+        context.current_host = scope.map(|host| DomElement::new(tree, host).opaque());
         selectors::matching::matches_selector(
             &compiled.sel,
             0,
@@ -1143,6 +1165,12 @@ impl CompiledSelector {
     /// must be collected at a slot-assignment boundary.
     pub fn is_slotted(&self) -> bool {
         self.sel.is_slotted()
+    }
+
+    /// Whether this selector contains `::part()` and must be matched from the
+    /// tree that contains the part's shadow host.
+    pub fn is_part(&self) -> bool {
+        self.sel.is_part()
     }
 
     /// The one bucket usable by legacy selector indexes. Selectors whose

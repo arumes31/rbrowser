@@ -644,6 +644,11 @@ Every change is marked with an `rbrowser:` comment.
 - **Button and select labels in web fonts** (`dom.rs`, `inline.rs`): the intrinsic width of an auto-width
   `<button>` and of a `<select>`'s widest option was measured in the bundled fonts, so a wider web font
   wrapped the label (MDN's "English (US)"). They are now measured by the layout's text engine.
+- **CSS Shadow Parts** (`selector.rs`, `css.rs`, `dom.rs`): `::part()` did not parse, so rules from a host's
+  tree never reached the parts inside its shadow tree (MDN's visually hidden "Log in" label wrapped next
+  to its icon). Elements with a `part` attribute now get the matching `::part()` rules of the tree that
+  holds their host, after their own normal rules. Not supported: `exportparts`, and the finer ranking
+  against the part's style attribute and its tree's `!important` rules.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

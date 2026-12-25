@@ -2336,6 +2336,12 @@ pub(crate) struct ShadowSlottedScope<'a> {
     pub host: NodeId,
 }
 
+/// The tree a part's shadow host lives in: its sheet and its own host (None: the document).
+pub(crate) struct ShadowPartScope<'a> {
+    pub sheet: &'a Stylesheet,
+    pub host: Option<NodeId>,
+}
+
 fn append_declaration_stream(target: &mut String, declarations: &str) {
     if declarations.trim().is_empty() {
         return;
@@ -3309,6 +3315,8 @@ pub struct Stylesheet {
     /// `::slotted()` rules are matched against assigned light children with
     /// this stylesheet's host supplied as the selector tree scope.
     slotted_rules: Vec<usize>,
+    /// `::part()` rules, matched against parts in the shadow trees of this tree's hosts.
+    part_rules: Vec<usize>,
     invalidation_map: InvalidationMap,
     registered_custom_properties: HashMap<String, RegisteredCustomProperty>,
     /// Index zero is the unconditional sentinel.
@@ -4211,6 +4219,7 @@ impl Stylesheet {
             rules: Vec::new(),
             host_rules: Vec::new(),
             slotted_rules: Vec::new(),
+            part_rules: Vec::new(),
             invalidation_map: InvalidationMap { quirks, ..Default::default() },
             registered_custom_properties: HashMap::new(),
             container_conditions: vec![ContainerConditionNode {
@@ -4453,6 +4462,9 @@ impl Stylesheet {
                 }
                 if sel.is_slotted() {
                     sheet.slotted_rules.push(idx);
+                }
+                if sel.is_part() {
+                    sheet.part_rules.push(idx);
                 }
                 let candidate_slot = if sel.candidate_keys().len() > 1 {
                     let slot = u32::try_from(sheet.candidate_slot_count)
@@ -4845,19 +4857,20 @@ impl Stylesheet {
         declarations
     }
 
-    fn shadow_slotted_declarations(
+    fn scoped_rule_declarations(
         &self,
+        rules: &[usize],
         tree: &DomTree,
         matcher: &mut Matcher,
         subject: NodeId,
-        host: NodeId,
+        scope: Option<NodeId>,
         mut evaluator: Option<&mut ContainerQueryEvaluator<'_>>,
     ) -> ShadowScopeDeclarations {
         let mut normal = Vec::new();
         let mut important = Vec::new();
-        for &index in &self.slotted_rules {
+        for &index in rules {
             let rule = &self.rules[index];
-            if matcher.matches_in_shadow_scope(tree, subject, &rule.sel, host)
+            if matcher.matches_in_scope(tree, subject, &rule.sel, scope)
                 && self.container_condition_is_active(
                     rule.container_condition_id,
                     subject,
@@ -4975,6 +4988,7 @@ impl Stylesheet {
             None,
             &[],
             None,
+            None,
             animation_sample,
             animation_timeline,
             false,
@@ -5042,6 +5056,7 @@ impl Stylesheet {
             inline_css,
             None,
             &[],
+            None,
             Some(evaluator),
             animation_sample,
             animation_timeline,
@@ -5058,6 +5073,7 @@ impl Stylesheet {
         &self,
         shadow_host_sheet: Option<&Stylesheet>,
         slotted_scopes: &[ShadowSlottedScope<'_>],
+        part_scope: Option<ShadowPartScope<'_>>,
         tree: &DomTree,
         matcher: &mut Matcher,
         nid: NodeId,
@@ -5084,6 +5100,7 @@ impl Stylesheet {
             inline_css,
             shadow_host_sheet,
             slotted_scopes,
+            part_scope,
             evaluator,
             animation_sample,
             animation_timeline,
@@ -5104,6 +5121,7 @@ impl Stylesheet {
         inline_css: Option<&str>,
         shadow_host_sheet: Option<&Stylesheet>,
         slotted_scopes: &[ShadowSlottedScope<'_>],
+        part_scope: Option<ShadowPartScope<'_>>,
         mut evaluator: Option<&mut ContainerQueryEvaluator<'_>>,
         animation_sample: crate::AnimationSample,
         animation_timeline: &mut crate::AnimationTimelineState,
@@ -5126,11 +5144,12 @@ impl Stylesheet {
         );
         let mut slotted_declarations = Vec::with_capacity(slotted_scopes.len());
         for scope in slotted_scopes {
-            slotted_declarations.push(scope.sheet.shadow_slotted_declarations(
+            slotted_declarations.push(scope.sheet.scoped_rule_declarations(
+                &scope.sheet.slotted_rules,
                 tree,
                 matcher,
                 nid,
-                scope.host,
+                Some(scope.host),
                 evaluator.as_deref_mut(),
             ));
         }
@@ -5274,9 +5293,30 @@ impl Stylesheet {
             });
         }
 
-        let (inline_normal, inline_important) = inline_css
+        let (mut inline_normal, mut inline_important) = inline_css
             .map(crate::style::partition_declarations)
             .unwrap_or_default();
+        // rbrowser: `::part()` rules from the host's tree. Their normal declarations beat the part's
+        // own rules (the outer context wins); MDN hid its "Log in" label this way.
+        // shortcut: they also beat its style attribute and its own !important rules, where CSS
+        // ranks inline style above and inner important rules above them.
+        if let Some(scope) = part_scope {
+            let parts = scope.sheet.scoped_rule_declarations(
+                &scope.sheet.part_rules,
+                tree,
+                matcher,
+                nid,
+                scope.host,
+                evaluator.as_deref_mut(),
+            );
+            for (stream, part) in [(&mut inline_normal, parts.normal), (&mut inline_important, parts.important)] {
+                if !part.is_empty() {
+                    let mut merged = part;
+                    append_declaration_stream(&mut merged, stream);
+                    *stream = merged;
+                }
+            }
+        }
 
         // Pass 1: collect this element's own custom properties (`--x: value`),
         // in cascade order (last wins), layered over the inherited map. Custom

@@ -2709,7 +2709,7 @@ fn cascade_node_style(
     tree: &DomTree,
     id: NodeId,
     sheet: &crate::css::Stylesheet,
-    _document_sheet: &crate::css::Stylesheet,
+    document_sheet: &crate::css::Stylesheet,
     shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
     styles: &mut HashMap<NodeId, crate::LayoutStyle>,
@@ -2910,10 +2910,23 @@ fn cascade_node_style(
             }
             assigned_slot = tree.assigned_slot(slot);
         }
+        // The tree that holds this element's shadow host supplies its `::part()` rules.
+        let part_scope = node
+            .get_attribute("part")
+            .and_then(|_| tree.containing_shadow_root(id))
+            .and_then(|root| tree.shadow_root_info(root))
+            .and_then(|root| match tree.containing_shadow_root(root.host) {
+                Some(outer) => shadow_sheets.get(&outer).map(|sheet| crate::css::ShadowPartScope {
+                    sheet: &**sheet,
+                    host: tree.shadow_root_info(outer).map(|outer| outer.host),
+                }),
+                None => Some(crate::css::ShadowPartScope { sheet: document_sheet, host: None }),
+            });
         crate::css::set_custom_property_parent(parent_props);
         let effective_props = sheet.apply_with_shadow_scopes_at_animation_time(
             shadow_host_sheet.map(|sheet| &**sheet),
             &slotted_scopes,
+            part_scope,
             tree,
             matcher,
             id,
@@ -22011,6 +22024,49 @@ mod tests {
         );
         assert_eq!(container_iteration_termination(false, &3, Some(&2)), None);
         assert_eq!(CONTAINER_LAYOUT_SAFETY_LIMIT, 512);
+    }
+
+    #[test]
+    fn part_rules_from_the_hosts_tree_style_named_parts() {
+        let tree = parse_html(
+            r#"<style>
+                 html, body { margin:0 }
+                 x-a.on::part(box) { width:50px }
+                 x-a::part(gone) { display:none }
+                 x-a::part(nested) { width:10px }
+               </style>
+               <x-a id="host" class="on">
+                 <template shadowrootmode="open">
+                   <style>
+                     span { display:block; width:200px; height:20px }
+                     x-b::part(nested) { width:70px }
+                   </style>
+                   <span data-k="box" part="box">a</span>
+                   <span data-k="gone" part="other gone">b</span>
+                   <span data-k="plain">c</span>
+                   <x-b><template shadowrootmode="open"><style>i { display:block; width:200px; height:5px }</style><i data-k="nested" part="nested"></i></template></x-b>
+                 </template>
+               </x-a>
+               <x-a id="off"><template shadowrootmode="open"><span data-k="off" part="box" style="display:block;width:200px;height:20px">d</span></template></x-a>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 720.0));
+        let find = |key: &str| {
+            let mut pending = vec![tree.get_element_by_id("host").unwrap(), tree.get_element_by_id("off").unwrap()];
+            while let Some(id) = pending.pop() {
+                if tree.with_node(id, |n| n.get_attribute("data-k") == Some(key)).unwrap_or(false) {
+                    return id;
+                }
+                pending.extend(tree.shadow_root(id));
+                pending.extend(tree.children(id));
+            }
+            panic!("no {key}");
+        };
+        let width = |key: &str| laid.rects.get(&find(key)).map(|rect| rect.width);
+        assert_eq!(width("box"), Some(50.0), "the outer rule beats the part's own width");
+        assert_eq!(width("plain"), Some(200.0), "elements without part stay unstyled");
+        assert_eq!(width("off"), Some(200.0), "the host compound still has to match");
+        assert_eq!(laid.styles[&find("gone")].display, crate::Display::None, "any listed part name matches");
+        assert_eq!(width("nested"), Some(70.0), "only the tree holding the host styles the part");
     }
 
     #[test]
