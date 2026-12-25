@@ -6109,7 +6109,17 @@ fn layout_dom_once(
                 style.height == crate::Dimension::Auto
                     && style.aspect_ratio.is_some()
                     && !style.ignores_used_box_sizes()
-            }) || (inh.cb_height_definite || inh.cb_height_deferred)
+            })
+                // rbrowser: an absolutely positioned box with auto height and both top and
+                // bottom takes its height from the insets (CSS 2.1 10.6.4), which is definite.
+                || styles.get(&id).is_some_and(|style| {
+                    style.height == crate::Dimension::Auto
+                        && !style.display_contents
+                        && matches!(style.position, Some(taffy::Position::Absolute))
+                        && style.inset[0].is_some_and(|top| top != crate::Dimension::Auto)
+                        && style.inset[2].is_some_and(|bottom| bottom != crate::Dimension::Auto)
+                })
+                || (inh.cb_height_definite || inh.cb_height_deferred)
                     && styles.get(&id).is_some_and(|style| {
                         style.height == crate::Dimension::Auto
                             && !style.display_contents
@@ -16868,6 +16878,32 @@ mod tests {
             !laid.rects.contains_key(&unslotted),
             "unmatched light DOM must not generate a layout box"
         );
+    }
+
+    #[test]
+    fn percentage_heights_resolve_inside_an_absolute_box_sized_by_its_insets() {
+        let tree = parse_html(
+            r#"<html><body style="margin:0">
+                <div style="position:relative;width:300px;height:200px">
+                    <video-cover style="display:block;position:absolute;top:0;bottom:0;left:0;right:0">
+                        <div id="full" style="height:100%"></div>
+                    </video-cover>
+                </div>
+                <div style="position:relative;height:100px">
+                    <div style="position:absolute;top:10px;bottom:10px;left:0;width:50%;padding:5px">
+                        <div id="half" style="height:50%"></div>
+                    </div>
+                    <div style="position:absolute;top:0;left:0"><div id="auto" style="height:50%"></div></div>
+                </div>
+            </body></html>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 400.0));
+        let height = |id| laid.rects[&tree.get_element_by_id(id).unwrap()].height;
+        assert_eq!(height("full"), 200.0);
+        // 100 - 10 - 10 = 80 for the border box, 70 for its content box.
+        assert_eq!(height("half"), 35.0);
+        // Without both insets the box is auto height and the percentage computes to auto.
+        assert_eq!(height("auto"), 0.0);
     }
 
     #[test]
