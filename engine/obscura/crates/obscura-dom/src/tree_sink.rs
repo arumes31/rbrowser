@@ -396,6 +396,7 @@ impl TreeSink for DomTree {
         if self.attach_shadow_root_node(*location, root, mode).is_err() {
             return false;
         }
+        self.mark_declarative_shadow_root(root);
         // The temporary template was never inserted on the successful path,
         // but create_element registered any `id` before attachment. Use the
         // DOM removal path so that stale template ids cannot escape through

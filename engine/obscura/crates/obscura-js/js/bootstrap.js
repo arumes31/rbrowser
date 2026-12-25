@@ -10786,6 +10786,13 @@ for (const name of ["before", "after", "replaceWith", "remove"]) {
 if (!CharacterData.prototype.after) CharacterData.prototype.after = Element.prototype.after;
 if (!CharacterData.prototype.replaceWith) CharacterData.prototype.replaceWith = Element.prototype.replaceWith;
 if (!CharacterData.prototype.remove) CharacterData.prototype.remove = Element.prototype.remove;
+// rbrowser: NonDocumentTypeChildNode is on CharacterData too. Lit's hydration reads a comment's
+// nextElementSibling and tests it against null; undefined made it throw in every MDN component.
+for (const name of ["nextElementSibling", "previousElementSibling"]) {
+  if (!Object.prototype.hasOwnProperty.call(CharacterData.prototype, name)) {
+    Object.defineProperty(CharacterData.prototype, name, Object.getOwnPropertyDescriptor(Element.prototype, name));
+  }
+}
 
 if (!('isConnected' in Node.prototype)) {
   Object.defineProperty(Node.prototype, 'isConnected', {
@@ -19767,7 +19774,14 @@ Element.prototype.attachShadow = function attachShadow(opts) {
     throw new DOMException('Failed to execute attachShadow on Element: this element does not support attachShadow', 'NotSupportedError');
   }
   if (__obscuraCore.ops.op_shadow_root_info(this._nid, _realmFrameId)) {
-    throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
+    // rbrowser: a declarative root is handed out once, emptied (Lit without hydration renders into it).
+    // shortcut: the declarative root keeps its own delegatesFocus/slotAssignment options.
+    if (__obscuraCore.ops.op_shadow_claim_declarative(this._nid, _mode, _realmFrameId) < 0) {
+      throw new DOMException('Failed to execute attachShadow on Element: the element already hosts a shadow tree.', 'NotSupportedError');
+    }
+    const declared = _shadowRootForHost(this, true);
+    while (declared.firstChild) declared.removeChild(declared.firstChild);
+    return declared;
   }
   const rootNid = __obscuraCore.ops.op_shadow_attach(this._nid, _mode, _realmFrameId);
   if (rootNid < 0) {

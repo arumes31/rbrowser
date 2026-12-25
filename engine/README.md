@@ -630,6 +630,11 @@ Every change is marked with an `rbrowser:` comment.
   pinned every column against 0px, so all cells of GitHub's file list stacked at x=0. The columns are
   pinned again once the percentage is restored, and cell percentages (column widths of their table)
   are no longer deferred.
+- **Server-rendered web components hydrate** (`bootstrap.js`, `tree.rs`, `ops.rs`): comments and text had no
+  `nextElementSibling`/`previousElementSibling` (undefined instead of null), so Lit's hydration threw in
+  every component and the next update rendered a second copy (MDN drew its language button twice).
+  `attachShadow()` on a host with a declarative root now returns that root emptied, once, as the DOM
+  standard says, instead of throwing.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

@@ -2994,6 +2994,28 @@ fn op_shadow_attach(
     }
 }
 
+/// Claim a host's unclaimed declarative shadow root of `mode` for `attachShadow()`; -1 if none.
+#[op2(fast)]
+fn op_shadow_claim_declarative(
+    state: &OpState,
+    host_nid: u32,
+    #[string] mode: String,
+    frame_id: u32,
+) -> i32 {
+    let mode = match mode.as_str() {
+        "open" => ShadowRootMode::Open,
+        "closed" => ShadowRootMode::Closed,
+        _ => return -1,
+    };
+    let shared = frame_state(state, frame_id);
+    let state = shared.borrow();
+    state
+        .dom
+        .as_ref()
+        .and_then(|dom| dom.claim_declarative_shadow_root(NodeId::new(host_nid), mode))
+        .map_or(-1, |root| root.raw() as i32)
+}
+
 /// Return native host-owned shadow identity as `root-id\0mode`. Closed roots
 /// are included here; the Web-facing `Element.shadowRoot` getter applies mode
 /// visibility in bootstrap.js.
@@ -10168,6 +10190,7 @@ pub fn build_extension() -> Extension {
         op_script_try_start(),
         op_shadow_attach(),
         op_shadow_root_info(),
+        op_shadow_claim_declarative(),
         op_external_stylesheet_set(),
         op_external_stylesheet_remove(),
         op_external_stylesheet_get(),

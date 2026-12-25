@@ -539,6 +539,32 @@ mod tests {
     }
 
     #[test]
+    fn comments_and_text_have_element_sibling_accessors() {
+        let mut parent = page("https://parent.example/", "<html><body><div id=d><!--a--><p id=p></p>text<!--b--></div></body></html>");
+        let result = parent.evaluate("(() => { const d = document.getElementById('d'); const [a, p, t, b] = d.childNodes; \
+            return [a.nextElementSibling === p, b.previousElementSibling === p, t.nextElementSibling, a.previousElementSibling, \
+                'nextElementSibling' in Comment.prototype]; })()").unwrap();
+        assert_eq!(result, serde_json::json!([true, true, null, null, true]));
+    }
+
+    #[test]
+    fn attach_shadow_claims_a_declarative_root_once_and_empties_it() {
+        let mut parent = page("https://parent.example/", "<html><body>\
+            <x-a id=a><template shadowrootmode=open><p>ssr</p></template></x-a>\
+            <x-c id=c><template shadowrootmode=open><p>ssr</p></template></x-c></body></html>");
+        let result = parent.evaluate("(() => { const out = []; \
+            const a = document.getElementById('a'); const declared = a.shadowRoot; \
+            const root = a.attachShadow({ mode: 'open' }); \
+            out.push(root === declared, root.childNodes.length, a.shadowRoot.childNodes.length); \
+            try { a.attachShadow({ mode: 'open' }); out.push('second ok'); } catch (e) { out.push(e.name); } \
+            try { document.getElementById('c').attachShadow({ mode: 'closed' }); out.push('mode ok'); } catch (e) { out.push(e.name); } \
+            const host = document.createElement('x-n'); host.attachShadow({ mode: 'open' }); \
+            try { host.attachShadow({ mode: 'open' }); out.push('script root ok'); } catch (e) { out.push(e.name); } \
+            return out; })()").unwrap();
+        assert_eq!(result, serde_json::json!([true, 0, 0, "NotSupportedError", "NotSupportedError", "NotSupportedError"]));
+    }
+
+    #[test]
     fn frame_shadow_root_append_uses_its_own_document() {
         let mut parent = page("https://parent.example/",
             "<html><body><div id='host'>Parent</div></body></html>");

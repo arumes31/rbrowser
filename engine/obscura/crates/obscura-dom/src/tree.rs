@@ -342,6 +342,8 @@ pub(crate) struct DomTreeInner {
     /// into a shadow tree by accident.
     shadow_roots: HashMap<NodeId, ShadowRoot>,
     shadow_roots_by_host: HashMap<NodeId, NodeId>,
+    /// Declarative roots not yet claimed by `attachShadow()`.
+    declarative_shadow_roots: HashSet<NodeId>,
     /// Full-document HTML parsing enables declarative shadow roots. Fragment
     /// parsing (including innerHTML) deliberately leaves this false.
     pub(crate) allow_declarative_shadow_roots: bool,
@@ -386,6 +388,7 @@ impl DomTree {
                 focused: None,
                 shadow_roots: HashMap::new(),
                 shadow_roots_by_host: HashMap::new(),
+                declarative_shadow_roots: HashSet::new(),
                 allow_declarative_shadow_roots: false,
                 quirks: false,
             }),
@@ -702,6 +705,22 @@ impl DomTree {
         self.inner.borrow()
     }
 
+
+    pub(crate) fn mark_declarative_shadow_root(&self, root: NodeId) {
+        self.borrow_inner_mut().declarative_shadow_roots.insert(root);
+    }
+
+    /// rbrowser: `attachShadow()` on a host whose root came from `<template shadowrootmode>` takes
+    /// that root once, when the mode matches (DOM "attach a shadow root" step for declarative roots).
+    /// The caller empties it. Lit renders server-rendered components twice without this.
+    pub fn claim_declarative_shadow_root(&self, host: NodeId, mode: ShadowRootMode) -> Option<NodeId> {
+        let mut inner = self.borrow_inner_mut();
+        let root = *inner.shadow_roots_by_host.get(&host)?;
+        if inner.shadow_roots.get(&root)?.mode != mode || !inner.declarative_shadow_roots.remove(&root) {
+            return None;
+        }
+        Some(root)
+    }
 
     /// Create and attach a native shadow-root node to `host`.
     pub fn attach_shadow_root(
