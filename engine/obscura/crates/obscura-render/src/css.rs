@@ -575,8 +575,9 @@ impl InvalidationMap {
 
     fn mark_conservative(&mut self, rule_order: usize) {
         // rbrowser: orders arrive in sequence, so a newer one cannot be listed yet.
-        if self.conservative_rule_orders.last().is_none_or(|&last| last < rule_order)
-            || !self.conservative_rule_orders.contains(&rule_order)
+        let last = self.conservative_rule_orders.last().copied();
+        if last.is_none_or(|last| last < rule_order)
+            || (last != Some(rule_order) && !self.conservative_rule_orders.contains(&rule_order))
         {
             self.conservative_rule_orders.push(rule_order);
         }
@@ -3370,6 +3371,7 @@ struct CustomPropertyMemoEntry {
 }
 
 const MAX_CUSTOM_PROPERTY_MEMO_ENTRIES: usize = 4096;
+const MAX_CUSTOM_PROPERTY_MEMO_ENTRIES_PER_PARENT: usize = 16;
 
 fn custom_property_memo_key(parent: &HashMap<String, String>) -> usize {
     if parent.is_empty() { 0 } else { parent as *const _ as usize }
@@ -3378,20 +3380,18 @@ fn custom_property_memo_key(parent: &HashMap<String, String>) -> usize {
 /// The resolved map for this parent, declarations and registrations, if an earlier cascade built it.
 fn custom_property_memo_lookup(
     parent: &HashMap<String, String>,
+    cascade_parent: Option<&std::rc::Rc<HashMap<String, String>>>,
     own: &[(&str, &str)],
     registrations: &HashMap<String, RegisteredCustomProperty>,
 ) -> Option<std::rc::Rc<HashMap<String, String>>> {
+    // Only the cascade, which handed over this very parent and takes the hit, uses the memo.
+    let Some(cascade_parent) = cascade_parent.filter(|cascade_parent| std::ptr::eq(&***cascade_parent, parent)) else {
+        return None;
+    };
     if !CUSTOM_PROPERTY_SOURCES_ACTIVE.with(std::cell::Cell::get) {
         return None;
     }
     let key = custom_property_memo_key(parent);
-    // The parent must be the map the cascade handed over, or its address may belong to a dropped map.
-    let held = key == 0 || CUSTOM_PROPERTY_PARENT.with(|current| {
-        current.borrow().as_ref().is_some_and(|current| std::rc::Rc::as_ptr(current) as usize == key)
-    });
-    if !held {
-        return None;
-    }
     let hit = CUSTOM_PROPERTY_MEMO.with(|memo| {
         let memo = memo.borrow();
         if memo.registrations != *registrations {
@@ -3402,7 +3402,7 @@ fn custom_property_memo_lookup(
             .and_then(|entry| entry.result.clone())
     });
     if hit.is_none() {
-        let parent = (key != 0).then(|| CUSTOM_PROPERTY_PARENT.with(|current| current.borrow().clone())).flatten();
+        let parent = (key != 0).then(|| cascade_parent.clone());
         let own = own.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
         CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| *pending.borrow_mut() = Some(CustomPropertyMemoEntry { parent, own, result: None }));
         CUSTOM_PROPERTY_MEMO.with(|memo| {
@@ -3458,7 +3458,11 @@ pub(crate) fn record_custom_property_source(map: &std::rc::Rc<HashMap<String, St
             if memo.entries.len() >= MAX_CUSTOM_PROPERTY_MEMO_ENTRIES {
                 memo.entries.clear();
             }
-            memo.entries.entry(key).or_default().push(entry);
+            // Siblings with their own inline values would make one parent's list long; stop there.
+            let entries = memo.entries.entry(key).or_default();
+            if entries.len() < MAX_CUSTOM_PROPERTY_MEMO_ENTRIES_PER_PARENT {
+                entries.push(entry);
+            }
         });
     }
     let pending = PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
@@ -5101,6 +5105,7 @@ impl Stylesheet {
         PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
         CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| pending.borrow_mut().take());
         CUSTOM_PROPERTY_MEMO_HIT.with(|hit| hit.borrow_mut().take());
+        let cascade_parent = CUSTOM_PROPERTY_PARENT.with(|current| current.borrow_mut().take());
         let mut memo_hit = None;
         let shadow_host_declarations = shadow_host_sheet
             .map(|sheet| {
@@ -5350,7 +5355,7 @@ impl Stylesheet {
             if simple_sources {
                 remember_custom_property_source(&own);
             }
-            memo_hit = custom_property_memo_lookup(parent_props, &own, &self.registered_custom_properties);
+            memo_hit = custom_property_memo_lookup(parent_props, cascade_parent.as_ref(), &own, &self.registered_custom_properties);
             if memo_hit.is_some() {
                 None
             } else {

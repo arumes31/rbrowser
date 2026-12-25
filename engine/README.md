@@ -324,8 +324,9 @@ Every change is marked with an `rbrowser:` comment.
 - **Repeated full stylesheet parses reuse rule texts** (`css.rs` `RULE_TEXT_MEMO`): from a document's
   second full parse on, compiled selectors and split declarations are kept by their text and reused
   by the next full parse, which then keeps only what it used. Both depend only on the text and the
-  quirks mode, and a quirks change starts an empty memo. A page parsed in full once (most pages;
-  YouTube only appends) keeps no copy. Reparsing Twitch's dumped 790 KB of CSS fell from a median
+  quirks mode, and a quirks change starts an empty memo. A page parsed in full once keeps no copy
+  (YouTube parses each document in full once and then appends; The Verge parses 463 KB four times
+  while loading, Twitch about 70 times a minute). Reparsing Twitch's dumped 790 KB of CSS fell from a median
   of about 131 ms to about 103 ms; every rule matched a cold parse in that benchmark.
 - **Stylesheet parsing notes rules in linear time** (`css.rs` `InvalidationMap::push`,
   `mark_conservative`): each invalidation dependency searched every earlier dependency of the same
@@ -342,7 +343,10 @@ Every change is marked with an `rbrowser:` comment.
   the `@property` registrations, so the cascade now reuses the earlier map when all three are the
   same. Parents are keyed by address while the memo holds them; entries no retained style refers to
   are dropped after each cascade, and registrations that change clear it. YouTube cascade cycles fell
-  by about a quarter; the retained-vs-full oracle stayed equal on every checked layout.
+  by about a quarter. The oracle shares the memo, so a separate build computed every hit afresh and
+  compared: 1,793 hits on YouTube, Twitch and The Verge, none different. Only the cascade, which
+  hands over the parent map it passes and takes the hit, uses the memo, and one parent keeps at
+  most 16 entries.
 - **Stylesheet deltas compare rule sequences** (`css.rs` `rule_sequence_delta`): the rule delta took
   the text between the common start and end of the changed source, so styled-components inserting
   rules into two groups of a 280 KB sheet gave a region over the 256 KB limit, and new style
