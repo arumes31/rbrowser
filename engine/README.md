@@ -156,9 +156,10 @@ Every change is marked with an `rbrowser:` comment.
   `Target.targetCreated` names the page as `openerId` (as Chrome reports popups). A window needs
   transient user activation (5 s after a trusted click or key press) and consumes it, so scripts
   cannot open windows on their own; only http(s) and about:blank open. Links naming a child frame
-  load in that frame. shortcut: new windows are always noopener, so `window.open` returns `null`;
-  the window is a target of the opener's connection, so it shares the opener's thread. Forms
-  with `target` still submit in place.
+  load in that frame. GET forms with `target=_blank` (or a name no frame has) open their
+  submission in a new window the same way. shortcut: new windows are always noopener, so
+  `window.open` returns `null`; the window is a target of the opener's connection, so it shares
+  the opener's thread. POST forms with such a target still submit in place.
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
   page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
   constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,

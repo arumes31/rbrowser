@@ -5698,6 +5698,11 @@ mod tests {
         rt.evaluate("document.getElementById('self').click()").unwrap();
         assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/here".to_string()));
         assert_eq!(rt.evaluate("[window.open.length, window.open.name].join()").unwrap(), serde_json::json!("0,open"));
+        // A GET form with a new-window target opens its submission there; the page stays.
+        rt.evaluate("document.body.insertAdjacentHTML('beforeend', \"<form id=f action='/search' target=_blank><input name=q value='a b'></form>\")").unwrap();
+        rt.evaluate(&format!("{activate} document.getElementById('f').requestSubmit()")).unwrap();
+        assert_eq!(rt.take_pending_popups(), vec!["http://example.com/search?q=a+b".to_string()]);
+        assert!(rt.take_pending_navigation_request().is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]

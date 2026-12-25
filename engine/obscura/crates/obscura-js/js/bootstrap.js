@@ -5976,6 +5976,13 @@ class Element extends Node {
         }
       }
     }
+    // rbrowser: _blank, or a name no frame has, opens a new window, as a link does (after user
+    // activation). shortcut: a POST still submits in this window; a new tab opens by URL only.
+    const targetName = target.toLowerCase();
+    if (target && targetName !== '_self' && targetName !== '_parent' && targetName !== '_top' && method !== 'POST') {
+      _openWindow(targetUrl);
+      return;
+    }
     if (multipart && _realmFrameId) {
       throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
     }
