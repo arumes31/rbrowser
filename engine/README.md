@@ -595,6 +595,24 @@ Every change is marked with an `rbrowser:` comment.
   shortcut: `bufferedAmount` is always 0, sockets opened by a child frame live until the page
   navigates, no permessage-deflate, interception cannot rewrite the URL, and the rustls path
   refuses proxies; revisit if a site depends on one of these.
+- **Fetch metadata and Referer on page fetches** (`ops.rs` `page_fetch_metadata`): `fetch()`,
+  XHR, EventSource and iframe documents went out with the Chrome transport's navigation defaults
+  (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`, an HTML Accept) and no Referer, on both
+  transports. They now carry their own `Sec-Fetch-Site` (same-origin, same-site or cross-site,
+  the most cross-site hop of a redirect chain), `Sec-Fetch-Mode`, `Sec-Fetch-Dest` (`iframe`
+  for frames), a default Accept and the default-policy Referer; a cross-origin no-cors GET and a
+  frame load no longer send Origin. YouTube embeds answered the missing Referer with error 153.
+  shortcut: referrerpolicy attributes, meta referrer and fetch()'s `referrer` option are not applied.
+- **Frames know where they are embedded** (`frame.rs`, `page.rs`): a frame's `document.referrer`
+  is what its request sent and `location.ancestorOrigins` lists the embedding origins; its
+  scripts are fetched as script subresources of the frame document (they were fetched as
+  referrer-less navigations); and promise jobs queued by one frame script run before the next
+  script, as after any script, so a bundle that defines its entry point in a microtask works
+  (YouTube's embed called `writeEmbed` before it existed and stayed black).
+- **Percentage heights in inset-sized absolute boxes** (`dom.rs`): an absolutely positioned box
+  with `height: auto` and both `top` and `bottom` has a definite height (CSS 2.1 10.6.4), so a
+  child's `height: 100%` fills it instead of computing to auto (overlay and thumbnail layers
+  collapsed to 0 px).
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

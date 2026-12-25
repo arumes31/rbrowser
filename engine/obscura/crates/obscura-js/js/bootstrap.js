@@ -9066,6 +9066,16 @@ function __locationSetPart(part, value) {
   __locationNavigate(u.href, false);
 }
 globalThis.location = {
+  // rbrowser: a DOMStringList-like list of the embedding documents' origins, nearest first.
+  get ancestorOrigins() {
+    const list = _domParse("ancestor_origins") || [];
+    return Object.freeze(Object.assign(Object.create({
+      item(i) { return this[i] ?? null; },
+      contains(s) { return Array.prototype.includes.call(this, String(s)); },
+      [Symbol.iterator]: Array.prototype[Symbol.iterator],
+      [Symbol.toStringTag]: 'DOMStringList',
+    }), list, { length: list.length }));
+  },
   get href() { return __currentUrl(); },
   set href(url) { __locationNavigate(url, false); },
   get origin() { try { return new URL(this.href).origin; } catch { return ""; } },

@@ -559,6 +559,8 @@ pub struct ObscuraState {
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
     pub referrer: String,
+    /// rbrowser: `location.ancestorOrigins` of a frame, nearest first; empty for the page.
+    pub(crate) ancestor_origins: Vec<String>,
     pub navigation_timing: NavigationTiming,
     pub blocked_urls: Vec<String>,
     pub cookie_jar: Option<Arc<CookieJar>>,
@@ -925,6 +927,7 @@ impl ObscuraState {
             title: String::new(),
             media_preferences: Rc::new(Cell::new((false, false))),
             referrer: String::new(),
+            ancestor_origins: Vec::new(),
             navigation_timing: NavigationTiming::default(),
             blocked_urls: Vec::new(),
             cookie_jar: None,
@@ -3653,6 +3656,7 @@ fn op_dom_inner(shared: SharedState, cmd: String, arg1: String, arg2: String) ->
             serde_json::to_string(&title).unwrap_or("\"\"".into())
         }
         "document_url" => serde_json::to_string(&gs.url).unwrap_or("\"\"".into()),
+        "ancestor_origins" => serde_json::to_string(&gs.ancestor_origins).unwrap_or("[]".into()),
         "scripting_enabled" => gs.scripting_enabled.to_string(),
         "sandbox_opaque_origin" => gs.sandbox_opaque_origin.to_string(),
         "document_origin" => serde_json::to_string(&gs.inherited_origin.clone().unwrap_or_else(|| {
@@ -4846,6 +4850,71 @@ fn sends_origin_header(method: &str, cross_origin: bool) -> bool {
     cross_origin || !matches!(method, "GET" | "HEAD")
 }
 
+/// rbrowser: Fetch metadata and Referer for a page fetch, XHR or frame load. Without them the
+/// request went out with the transport's navigation defaults (Sec-Fetch-Mode: navigate,
+/// Sec-Fetch-Site: none) and no Referer, which embeds such as YouTube's refuse (error 153).
+/// `site_rank` carries the most cross-site hop of a redirect chain (0 same-origin, 1 same-site,
+/// 2 cross-site). shortcut: the default referrer policy only; referrerpolicy attributes, meta
+/// referrer and fetch()'s referrer option are not applied yet.
+fn page_fetch_metadata(
+    destination: &str, mode: &str, page_origin: &str, document_url: &str, target: &url::Url,
+    site_rank: &mut u8, has_accept: bool,
+) -> Vec<(&'static str, String)> {
+    let source = url::Url::parse(page_origin).ok().filter(|source| source.origin().is_tuple());
+    let rank = match &source {
+        Some(source) if source.origin() == target.origin() => 0,
+        Some(source) if same_site(source, target) => 1,
+        _ => 2,
+    };
+    *site_rank = (*site_rank).max(rank);
+    let (dest, accept) = match destination {
+        "Document" => ("iframe", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"),
+        "Script" => ("script", "*/*"),
+        "Stylesheet" => ("style", "text/css,*/*;q=0.1"),
+        "Media" => ("video", "*/*"),
+        _ => ("empty", "*/*"),
+    };
+    let mode = match (destination, mode) {
+        ("Document", _) => "navigate",
+        (_, "no-cors" | "same-origin") => mode,
+        _ => "cors",
+    };
+    let mut headers = vec![
+        ("sec-fetch-site", ["same-origin", "same-site", "cross-site"][*site_rank as usize].to_string()),
+        ("sec-fetch-mode", mode.to_string()),
+        ("sec-fetch-dest", dest.to_string()),
+    ];
+    if !has_accept {
+        headers.push(("accept", accept.to_string()));
+    }
+    if destination == "Document" {
+        headers.push(("upgrade-insecure-requests", "1".to_string()));
+    }
+    // A frame realm can share the page's state, so the document URL counts only for its own origin.
+    let referrer = url::Url::parse(document_url).ok()
+        .filter(|url| url.origin().ascii_serialization() == page_origin)
+        .or(source);
+    if let Some(referer) = obscura_net::request_referrer(referrer.as_ref(), target) {
+        headers.push(("referer", referer));
+    }
+    headers
+}
+
+/// rbrowser: a frame's `location.ancestorOrigins`: its creator's origin, then the creator's own.
+pub(crate) fn frame_ancestor_origins(creator: &ObscuraState) -> Vec<String> {
+    let origin = creator.inherited_origin.clone().unwrap_or_else(|| url::Url::parse(&creator.url).ok()
+        .filter(|url| url.origin().is_tuple())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "null".to_string()));
+    std::iter::once(origin).chain(creator.ancestor_origins.iter().cloned()).collect()
+}
+
+/// Cross-origin GET/HEAD carries Origin only in CORS mode; no-cors loads and frames do not.
+fn page_fetch_sends_origin(method: &str, cross_origin: bool, mode: &str, destination: &str) -> bool {
+    sends_origin_header(method, cross_origin)
+        && (!matches!(method, "GET" | "HEAD") || (mode == "cors" && destination != "Document"))
+}
+
 /// Strip headers that must not survive a redirect. On a redirect that changes
 /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
 /// explicit `Cookie`) are removed so they are not forwarded to a different
@@ -5257,6 +5326,7 @@ async fn fetch_url_inner(
         "Ping" => (ResourceType::Other, "Ping"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
+    let document_url = state.borrow().borrow::<SharedState>().borrow().url.clone();
     let internal_load = destination == "Media" || matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
     let body = body.to_vec();
@@ -5676,6 +5746,8 @@ async fn fetch_url_inner(
                 cancel,
                 network_guard,
                 resource_type,
+                destination.clone(),
+                document_url.clone(),
             )
             .await;
         }
@@ -5695,6 +5767,7 @@ async fn fetch_url_inner(
     let mut redirected_from = Vec::new();
     let mut crossed_origin = is_cross_origin;
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut site_rank = 0u8;
     let response = loop {
         let mut req = client
             .request(current_method.clone(), &current_url)
@@ -5704,8 +5777,17 @@ async fn fetch_url_inner(
             .map(|request_origin| request_origin != page_origin)
             .unwrap_or(false);
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(current_method.as_str(), current_is_cross_origin) {
+        if page_fetch_sends_origin(current_method.as_str(), current_is_cross_origin, &mode, &destination) {
             req = req.header("Origin", &page_origin);
+        }
+        if let Ok(target) = url::Url::parse(&current_url) {
+            let has_accept = current_headers.keys().any(|name| name.eq_ignore_ascii_case("accept"));
+            for (name, value) in page_fetch_metadata(&destination, &mode, &page_origin, &document_url,
+                &target, &mut site_rank, has_accept) {
+                if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                    req = req.header(name, value);
+                }
+            }
         }
 
         let credentials_allowed = credentials.allows(&page_origin, &current_url);
@@ -6004,6 +6086,8 @@ async fn stealth_fetch_all(
     cancel: Option<Rc<CancelHandle>>,
     network_guard: FetchNetworkGuard,
     resource_type: ResourceType,
+    destination: String,
+    document_url: String,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
     let mut current_method = method;
@@ -6017,6 +6101,7 @@ async fn stealth_fetch_all(
         .map(|request_origin| request_origin != page_origin)
         .unwrap_or(false);
     let cookie_initiator = url::Url::parse(&page_origin).ok();
+    let mut site_rank = 0u8;
 
     let response = loop {
         let parsed_current = match url::Url::parse(&current_url) {
@@ -6032,8 +6117,13 @@ async fn stealth_fetch_all(
         let mut req_headers: HashMap<String, String> = HashMap::new();
         let current_is_cross_origin = parsed_current.origin().ascii_serialization() != page_origin;
         crossed_origin |= current_is_cross_origin;
-        if sends_origin_header(&current_method, current_is_cross_origin) {
+        if page_fetch_sends_origin(&current_method, current_is_cross_origin, &mode, &destination) {
             req_headers.insert("origin".to_string(), page_origin.clone());
+        }
+        let has_accept = current_headers.keys().any(|name| name.eq_ignore_ascii_case("accept"));
+        for (name, value) in page_fetch_metadata(&destination, &mode, &page_origin, &document_url,
+            &parsed_current, &mut site_rank, has_accept) {
+            req_headers.insert(name.to_string(), value);
         }
         for (k, v) in &current_headers {
             req_headers.insert(k.to_lowercase(), v.clone());
@@ -6254,10 +6344,36 @@ mod tests {
         cors_unsafe_request_header_names,
         glob_match, is_cors_safelisted_content_type, is_cors_safelisted_request_header,
         parse_cors_header_list, preflight_allows_header, preflight_allows_method,
-        sanitize_redirect_headers, validate_fetch_url,
+        sanitize_redirect_headers, validate_fetch_url, page_fetch_metadata, page_fetch_sends_origin,
     };
     use crate::runtime::ObscuraJsRuntime;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn page_fetches_carry_their_own_fetch_metadata_and_referrer() {
+        let meta = |destination, mode, target: &str, rank: &mut u8| {
+            page_fetch_metadata(destination, mode, "https://www.example.com", "https://www.example.com/page?q=1#x",
+                &url::Url::parse(target).unwrap(), rank, false)
+                .into_iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(";")
+        };
+        let mut rank = 0;
+        assert_eq!(meta("Document", "no-cors", "https://player.example.net/embed/1", &mut rank),
+            "sec-fetch-site=cross-site;sec-fetch-mode=navigate;sec-fetch-dest=iframe;accept=text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7;upgrade-insecure-requests=1;referer=https://www.example.com/");
+        let mut rank = 0;
+        assert_eq!(meta("Fetch", "cors", "https://www.example.com/api", &mut rank),
+            "sec-fetch-site=same-origin;sec-fetch-mode=cors;sec-fetch-dest=empty;accept=*/*;referer=https://www.example.com/page?q=1");
+        // A redirect through another site keeps the chain cross-site; a sibling subdomain is same-site.
+        assert_eq!(meta("XHR", "cors", "https://api.example.com/x", &mut rank).split(';').next(), Some("sec-fetch-site=same-site"));
+        assert!(meta("Script", "no-cors", "https://www.example.com/a.js", &mut rank).starts_with("sec-fetch-site=same-site;sec-fetch-mode=no-cors;sec-fetch-dest=script;accept=*/*;"));
+        // HTTPS to HTTP sends no referrer.
+        assert!(!meta("Media", "no-cors", "http://cdn.example.org/v.mp4", &mut 0).contains("referer"));
+        assert!(page_fetch_metadata("Fetch", "cors", "https://www.example.com", "", &url::Url::parse("https://www.example.com/").unwrap(), &mut 0, true)
+            .iter().all(|(name, _)| *name != "accept"), "a page-set Accept wins");
+        assert!(page_fetch_sends_origin("GET", true, "cors", "Fetch"));
+        assert!(!page_fetch_sends_origin("GET", true, "no-cors", "Script"));
+        assert!(!page_fetch_sends_origin("GET", true, "no-cors", "Document"));
+        assert!(page_fetch_sends_origin("POST", false, "no-cors", "Document"));
+    }
 
     #[test]
     fn dropping_undelivered_frame_message_releases_transfer_token() {
@@ -8619,6 +8735,7 @@ fn op_initial_frame(
                 })
             });
             child.inherit_resources(&parent);
+            child.ancestor_origins = frame_ancestor_origins(&parent);
         }
         let handle = v8::Global::new(scope, context);
         registry.borrow_mut().own_frame(frame_id, &parent_state, NodeId::new(owner_node));

@@ -2427,12 +2427,20 @@ impl Page {
             let callbacks = self.callbacks.clone();
             #[cfg(feature = "stealth")]
             let stealth = self.stealth_client.clone();
+            // rbrowser: a frame's script is a script subresource of the frame document (Referer,
+            // Sec-Fetch-Dest: script), not a navigation without a referrer.
+            let initiator = self.frames.iter().find(|frame| frame.frame_id() == frame_id)
+                .and_then(|frame| Url::parse(frame.url()).ok());
             let task = tokio::spawn(async move {
+                let Some(initiator) = initiator else {
+                    return Err(obscura_net::ObscuraNetError::Network("frame script without its frame".into()));
+                };
+                let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
                 #[cfg(feature = "stealth")]
                 if let Some(stealth) = stealth {
-                    return stealth.fetch_with_callbacks(&parsed, Some(&callbacks)).await;
+                    return stealth.fetch_resource_with_callbacks(&parsed, request, Some(&callbacks)).await;
                 }
-                client.fetch_with_callbacks(&parsed, Some(&callbacks)).await
+                client.fetch_resource_with_callbacks(&parsed, request, Some(&callbacks)).await
             });
             self.frame_script_fetch = Some(FrameScriptFetch { frame_id, url: url.to_string(), task, done: None });
         }

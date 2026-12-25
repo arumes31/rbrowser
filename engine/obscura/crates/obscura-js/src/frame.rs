@@ -115,6 +115,15 @@ impl FrameRealm {
         state.sandbox_opaque_origin = sandbox_opaque_origin;
         if sandbox_opaque_origin { state.inherited_origin = Some("null".to_string()); }
         parent.share_resources_with(&mut state);
+        // rbrowser: the frame learns where it is embedded, as its request's Referer already told the server.
+        let creator = realms.borrow().by_frame_id(parent_frame_id).unwrap_or_else(|| parent.page_state());
+        {
+            let creator = creator.borrow();
+            state.ancestor_origins = crate::ops::frame_ancestor_origins(&creator);
+            if let (Ok(source), Ok(target)) = (url::Url::parse(&creator.url), url::Url::parse(url)) {
+                state.referrer = obscura_net::request_referrer(Some(&source), &target).unwrap_or_default();
+            }
+        }
 
         let realms = parent.realm_states();
         realms.borrow_mut().register(
@@ -388,6 +397,8 @@ impl FrameRealm {
                 let mut state = state.borrow_mut();
                 if state.document_generation == generation { state.current_script = previous; }
             }
+            // rbrowser: as after any script, its promise jobs run before the next script does.
+            parent.script_microtask_checkpoint();
             if let Err(error) = result {
                 problems.push(format!("frame script {name} failed: {error}"));
             }
@@ -499,6 +510,32 @@ mod tests {
         runtime.set_url(url);
         runtime.run_page_init();
         runtime
+    }
+
+    #[test]
+    fn a_frame_script_sees_what_the_previous_scripts_promise_jobs_defined() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/",
+            "<html><body><script>Promise.resolve().then(() => { window.build = () => 'built'; });</script>\
+             <script>window.result = typeof build === 'function' ? build() : 'missing';</script></body></html>").unwrap();
+        assert!(frame.run_document_scripts(&mut parent, |_| None).is_empty());
+        assert_eq!(frame.evaluate(&mut parent, "window.result").unwrap(), serde_json::json!("built"));
+    }
+
+    #[test]
+    fn a_frame_knows_its_embedders_through_referrer_and_ancestor_origins() {
+        let mut parent = page("https://parent.example/watch?v=1", "<html><body></body></html>");
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/embed",
+            "<html><body></body></html>").unwrap();
+        let nested = FrameRealm::new(&mut parent, 2, 1, "https://child.example/inner",
+            "<html><body></body></html>").unwrap();
+        let read = "[document.referrer, Array.from(location.ancestorOrigins).join(','), location.ancestorOrigins.length, \
+            location.ancestorOrigins.item(0), location.ancestorOrigins.contains('https://parent.example')]";
+        assert_eq!(frame.evaluate(&mut parent, read).unwrap(),
+            serde_json::json!(["https://parent.example/", "https://parent.example", 1, "https://parent.example", true]));
+        assert_eq!(nested.evaluate(&mut parent, read).unwrap(), serde_json::json!([
+            "https://child.example/embed", "https://child.example,https://parent.example", 2, "https://child.example", true]));
+        assert_eq!(parent.evaluate("[document.referrer, location.ancestorOrigins.length]").unwrap(), serde_json::json!(["", 0]));
     }
 
     #[test]

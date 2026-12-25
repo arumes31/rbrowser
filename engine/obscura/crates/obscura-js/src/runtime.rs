@@ -1313,6 +1313,17 @@ impl ObscuraJsRuntime {
 
     /// The origin of the document this runtime is running, or `"null"` for a
     /// scheme that has no tuple origin.
+    /// rbrowser: the microtask checkpoint that follows each parser-run script, under the watchdog.
+    pub(crate) fn script_microtask_checkpoint(&mut self) {
+        let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
+        self.runtime().v8_isolate().perform_microtask_checkpoint();
+        self.disarm_watchdog(watchdog);
+    }
+
+    pub(crate) fn page_state(&self) -> Rc<RefCell<ObscuraState>> {
+        self.state.clone()
+    }
+
     pub(crate) fn page_origin(&self) -> String {
         let url = self.state.borrow().url.clone();
         match url::Url::parse(&url) {
@@ -14411,6 +14422,51 @@ mod tests {
         while let Ok(r) = seen.try_recv() { requests.push(r); }
         requests.sort();
         assert_eq!(requests, ["sse last=-", "sse last=-", "sse last=7"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_and_xhr_send_fetch_metadata_and_a_referrer_instead_of_navigation_headers() {
+        // The server answers each request with the headers it saw.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = [0u8; 8192];
+                let length = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..length]).to_ascii_lowercase();
+                let get = |name: &str| request.lines()
+                    .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+                    .unwrap_or("-").trim().to_string();
+                let body = ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user", "referer", "origin", "accept"]
+                    .map(|name| get(name)).join(" ");
+                let _ = stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).as_bytes());
+            }
+        });
+        let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page?q=1"), true);
+        #[cfg(feature = "stealth")] // the Chrome-like transport fills unset headers with navigation defaults
+        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.execute_script("meta", &format!(r#"
+            globalThis.out = {{}};
+            fetch('/same').then(r => r.text()).then(t => out.same = t);
+            fetch('http://localhost:{port}/cross', {{ headers: {{ accept: 'application/json' }} }}).then(r => r.text()).then(t => out.cross = t, e => out.cross = String(e));
+            const x = new XMLHttpRequest();
+            x.open('GET', '/xhr');
+            x.onload = () => out.xhr = x.responseText;
+            x.send();
+        "#)).unwrap();
+        rt.run_event_loop_for_duration(1_500).await.unwrap();
+        assert_eq!(rt.evaluate("out.same").unwrap(), serde_json::json!(format!(
+            "same-origin cors empty - http://127.0.0.1:{port}/page?q=1 - */*")));
+        assert_eq!(rt.evaluate("out.xhr").unwrap(), serde_json::json!(format!(
+            "same-origin cors empty - http://127.0.0.1:{port}/page?q=1 - */*")));
+        assert_eq!(rt.evaluate("out.cross").unwrap(), serde_json::json!(format!(
+            "cross-site cors empty - http://127.0.0.1:{port}/ http://127.0.0.1:{port} application/json")));
     }
 
     #[tokio::test(flavor = "current_thread")]

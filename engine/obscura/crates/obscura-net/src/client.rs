@@ -553,7 +553,7 @@ pub(crate) fn same_site_context(
     }
 }
 
-pub(crate) fn request_referrer(source: Option<&Url>, target: &Url) -> Option<String> {
+pub fn request_referrer(source: Option<&Url>, target: &Url) -> Option<String> {
     let source = source?;
     if !matches!(source.scheme(), "http" | "https")
         || !matches!(target.scheme(), "http" | "https")
