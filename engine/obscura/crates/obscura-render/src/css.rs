@@ -514,8 +514,13 @@ impl InvalidationMap {
         reaches: InvalidationReaches,
     ) {
         let dependencies = map.entry(key).or_default();
-        if let Some(existing) = dependencies
+        // rbrowser: rules are noted in order, so an entry of this rule is the last one; the scan
+        // only runs for an older order. It was quadratic in the rules sharing a key (div, hover).
+        if dependencies.last().is_none_or(|last| last.rule_order < rule_order) {
+            dependencies.push(InvalidationDependency { rule_order, reaches });
+        } else if let Some(existing) = dependencies
             .iter_mut()
+            .rev()
             .find(|dependency| dependency.rule_order == rule_order)
         {
             existing.reaches = existing.reaches.union(reaches);
@@ -569,8 +574,9 @@ impl InvalidationMap {
     }
 
     fn mark_conservative(&mut self, rule_order: usize) {
-        if self.conservative_rule_orders.last().copied() != Some(rule_order)
-            && !self.conservative_rule_orders.contains(&rule_order)
+        // rbrowser: orders arrive in sequence, so a newer one cannot be listed yet.
+        if self.conservative_rule_orders.last().is_none_or(|&last| last < rule_order)
+            || !self.conservative_rule_orders.contains(&rule_order)
         {
             self.conservative_rule_orders.push(rule_order);
         }
@@ -1673,6 +1679,9 @@ fn selector_contains_adjacent_combinator(selector: &str) -> bool {
 /// `:has()` owns an upward invalidation path and must not poison ordinary
 /// sibling invalidation outside its anchor.
 fn selector_sibling_combinators(selector: &str) -> (bool, bool) {
+    if !selector.contains(['+', '~']) {
+        return (false, false);
+    }
     let chars = selector.chars().collect::<Vec<_>>();
     let mut index = 0usize;
     let mut quote = None;
@@ -7069,9 +7078,9 @@ fn css_substitution_boundary_merges(left: char, right: char) -> bool {
 /// that uses `::before` as anything other than the final component (not
 /// valid CSS in the first place) is left alone.
 fn strip_pseudo_element<'a>(selector: &'a str, which: &str) -> Option<&'a str> {
+    let rest = selector.strip_suffix(which)?;
     for prefix in ["::", ":"] {
-        let suffix = format!("{prefix}{which}");
-        if let Some(base) = selector.strip_suffix(&suffix) {
+        if let Some(base) = rest.strip_suffix(prefix) {
             if !base.is_empty() {
                 return Some(base.trim());
             }

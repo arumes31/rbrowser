@@ -321,6 +321,14 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Stylesheet parsing notes rules in linear time** (`css.rs` `InvalidationMap::push`,
+  `mark_conservative`): each invalidation dependency searched every earlier dependency of the same
+  key (`div`, `hover`, a shared class) for its rule, and each conservative rule searched the whole
+  list, so noting grew with the square of the rules sharing a key. Rules are noted in order, so only
+  the last entry can belong to the current rule. Selectors without `+` or `~` skip the sibling
+  scan, and pseudo-element suffixes are compared without building strings. Parsing Twitch's
+  790 KB of CSS (4,955 rules, reparsed on every styled-components insert) went from 138 ms to
+  102 ms in a local benchmark.
 - **Custom-property maps are reused across cascades** (`css.rs` `CUSTOM_PROPERTY_MEMO`): retained
   styles rebuild every ancestor of a restyled element, so the root's map with hundreds of variables
   was cloned and resolved again on each layout (about 1 ms on YouTube, 1.7 ms on Twitch per such
