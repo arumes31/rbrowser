@@ -649,6 +649,10 @@ Every change is marked with an `rbrowser:` comment.
   to its icon). Elements with a `part` attribute now get the matching `::part()` rules of the tree that
   holds their host, after their own normal rules. Not supported: `exportparts`, and the finer ranking
   against the part's style attribute and its tree's `!important` rules.
+- **Inline-blocks of atomic inlines wrap** (`dom.rs`): an auto-width inline-block always laid out its
+  inline content on one line, so one holding inline-blocks (Wikipedia's `ul.cslist` lists) was as wide as
+  its max-content in any line or table cell; infobox rows ran far past the table. It now wraps at its
+  available width unless `white-space` is `nowrap` or `pre`.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

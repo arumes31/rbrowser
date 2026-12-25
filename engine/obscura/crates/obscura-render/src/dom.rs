@@ -13989,7 +13989,12 @@ fn build(
             let has_in_flow_block_child = rendered_children(tree, id)
                 .iter()
                 .any(|child| styles.get(child).map_or(false, is_in_flow_block_level));
-            if !has_in_flow_block_child {
+            // rbrowser: only without soft wraps. Always nowrap made an inline-block that holds
+            // atomic inlines as wide as its max-content even in a narrow line or table cell, so
+            // Wikipedia's inline-block lists pushed infobox rows far past the table.
+            if !has_in_flow_block_child
+                && matches!(style.white_space, Some(crate::WhiteSpace::NoWrap | crate::WhiteSpace::Pre))
+            {
                 taffy_style.flex_wrap = taffy::FlexWrap::NoWrap;
             }
         }
@@ -22024,6 +22029,29 @@ mod tests {
         );
         assert_eq!(container_iteration_termination(false, &3, Some(&2)), None);
         assert_eq!(CONTAINER_LAYOUT_SAFETY_LIMIT, 512);
+    }
+
+    #[test]
+    fn an_inline_block_of_atomic_inlines_wraps_to_its_available_width() {
+        let items: String = (0..20).map(|i| format!("<li>Item{i}</li> ")).collect();
+        let layout = |css: &str, wrapper: &str| {
+            let html = format!(
+                r#"<style>body{{margin:0;font-size:16px}} ul{{display:inline-block;margin:0;padding:0;list-style:none}} li{{display:inline-block}} {css}</style>{}"#,
+                wrapper.replace("ITEMS", &format!("<ul id=u>{items}</ul>"))
+            );
+            let tree = parse_html(&html);
+            let laid = layout_dom(&tree, (800.0, 600.0));
+            let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+            (rect("t"), rect("u"))
+        };
+        let (block, list) = layout("", "<div id=t style=width:300px>ITEMS</div>");
+        assert!(list.width <= block.width + 0.5 && list.height > 30.0, "wraps in the line: {list:?}");
+        let (table, list) = layout("", "<table id=t style=width:300px><tr><td>Label</td><td>ITEMS</td></tr></table>");
+        assert!(list.x + list.width <= table.x + table.width + 0.5, "stays inside the table cell: {list:?} {table:?}");
+        let (_, list) = layout("ul{white-space:nowrap}", "<div id=t style=width:300px>ITEMS</div>");
+        assert!(list.height < 30.0, "nowrap keeps one line: {list:?}");
+        let (_, button) = layout("", "<div id=t style=width:300px><a id=u style=display:inline-block><span style=display:inline-block;width:16px;height:16px></span> Sign in</a></div>");
+        assert!(button.height < 30.0, "a short control keeps its max-content line: {button:?}");
     }
 
     #[test]
