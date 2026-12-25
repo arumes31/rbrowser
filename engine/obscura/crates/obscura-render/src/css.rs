@@ -2014,6 +2014,9 @@ fn note_selector_dependencies(
     let (compounds, malformed) = invalidation_compounds(selector);
     if malformed {
         map.mark_conservative(rule_order);
+        // rbrowser: a malformed split (a top-level comma) can merge compounds, so its keys would
+        // demand too much of a target or an ancestor.
+        map.unkeyed_sibling_targets = true;
     }
     // rbrowser: only the subject compound of a nested argument is the outer element.
     let inherited = map.inherited_anchor_key.take();
@@ -2026,7 +2029,7 @@ fn note_selector_dependencies(
         map.inherited_anchor_key = if position == last { inherited.clone() } else { None };
         // Only structural pseudos read these keys, directly or through a nested subject; leaving
         // them None elsewhere only drops a filter, so the scan is skipped for most compounds.
-        let may_read = compound.contains('(') || compound.contains("child") || compound.contains("type");
+        let may_read = !malformed && (compound.contains('(') || compound.contains("child") || compound.contains("type"));
         map.structural_ancestor_keys = match previous.take() {
             Some((text, reaches))
                 if may_read
@@ -2038,7 +2041,7 @@ fn note_selector_dependencies(
                 (!keys.is_empty()).then_some(keys)
             }
             Some(_) => None,
-            None if position == last => inherited_ancestors.clone(),
+            None if position == last && !malformed => inherited_ancestors.clone(),
             None => None,
         };
         if std::mem::replace(&mut follows_sibling_combinator, local_reaches.contains(InvalidationReaches::SIBLINGS)) {
@@ -3423,19 +3426,25 @@ impl StylesheetDelta {
             .take_while(|(a, b)| a == b).count();
         let (old_mid, new_mid) = (&old[front..old.len() - back], &new[front..new.len() - back]);
         // rbrowser: one changed source is cut to its differing region first; several (style
-        // elements inserted between others) are compared whole, each balanced on its own.
-        let (old_text, new_text) = if old_mid.len() <= 1 && new_mid.len() <= 1 {
+        // elements inserted between others) are split one by one, so a source ending in an open
+        // comment cannot reach into the next, as in the full parse.
+        let (old_rules, new_rules) = if old_mid.len() <= 1 && new_mid.len() <= 1 {
             let a = old_mid.first().map_or("", String::as_str);
             let b = new_mid.first().map_or("", String::as_str);
             let (old_text, new_text) = changed_rule_region(a, b).ok_or("unbalanced")?;
-            rule_sequence_delta(old_text, new_text).ok_or("unbalanced")?
+            (rule_list(old_text).ok_or("unbalanced")?, rule_list(new_text).ok_or("unbalanced")?)
         } else {
-            let join = |mid: &[String]| {
-                mid.iter().all(|source| !top_level_rule_boundaries(source).is_empty()).then(|| mid.join("\n"))
-            };
-            rule_sequence_delta(&join(old_mid).ok_or("unbalanced")?, &join(new_mid).ok_or("unbalanced")?)
-                .ok_or("unbalanced")?
+            fn rules(mid: &[String]) -> Option<Vec<&str>> {
+                let mut all = Vec::new();
+                for source in mid {
+                    all.extend(rule_list(source)?);
+                }
+                Some(all)
+            }
+            (rules(old_mid).ok_or("unbalanced")?, rules(new_mid).ok_or("unbalanced")?)
         };
+        let (removed, added) = rule_sequence_delta(&old_rules, &new_rules);
+        let (old_text, new_text) = (removed.join("\n"), added.join("\n"));
         let (old_text, new_text) = (old_text.as_str(), new_text.as_str());
         const MAX_DELTA_BYTES: usize = 256 * 1024;
         if old_text.len() + new_text.len() > MAX_DELTA_BYTES {
@@ -3451,9 +3460,10 @@ impl StylesheetDelta {
         if !plain(old_text) || !plain(new_text) {
             return Err("not-plain".into());
         }
-        let parse = |text: &str| Stylesheet::parse_for_viewport_and_media(
-            tree, &[text.to_string()], viewport, media_type);
-        let delta = Self { removed: parse(old_text), added: parse(new_text) };
+        // Each rule is its own source, as each was cut from a balanced source.
+        let parse = |rules: &[&str]| Stylesheet::parse_for_viewport_and_media(
+            tree, &rules.iter().map(|rule| rule.to_string()).collect::<Vec<_>>(), viewport, media_type);
+        let delta = Self { removed: parse(&removed), added: parse(&added) };
         (delta.removed.is_plain_style_rules() && delta.added.is_plain_style_rules()).then_some(delta)
             .ok_or_else(|| "special-rules".to_string())
     }
@@ -3525,31 +3535,24 @@ fn top_level_rule_boundaries(css: &str) -> Vec<usize> {
 /// (removed, added) texts. Rules kept in order keep their relative cascade order, so only elements
 /// a listed rule matches can change; a moved rule is listed on both sides. Pages that insert rules
 /// at several places (styled-components groups) change a few rules inside a long differing region.
-fn rule_sequence_delta(a: &str, b: &str) -> Option<(String, String)> {
-    fn rules(css: &str) -> Option<Vec<&str>> {
-        let bounds = top_level_rule_boundaries(css);
-        (!bounds.is_empty()).then(|| {
-            bounds.windows(2).map(|pair| css[pair[0]..pair[1]].trim()).filter(|rule| !rule.is_empty()).collect()
-        })
-    }
-    let (old, new) = (rules(a)?, rules(b)?);
+fn rule_sequence_delta<'a>(old: &[&'a str], new: &[&'a str]) -> (Vec<&'a str>, Vec<&'a str>) {
     // Occurrences of each rule in new[j..].
     let mut ahead = HashMap::<&str, usize>::new();
-    for rule in &new {
+    for &rule in new {
         *ahead.entry(rule).or_default() += 1;
     }
     let (mut removed, mut added) = (Vec::new(), Vec::new());
     let (mut i, mut j) = (0, 0);
     while i < old.len() || j < new.len() {
         if i < old.len() && j < new.len() && old[i] == new[j] {
-            *ahead.get_mut(new[j])? -= 1;
+            ahead.entry(new[j]).and_modify(|count| *count -= 1);
             i += 1;
             j += 1;
         } else if i < old.len() && ahead.get(old[i]).copied().unwrap_or(0) == 0 {
             removed.push(old[i]);
             i += 1;
         } else if j < new.len() {
-            *ahead.get_mut(new[j])? -= 1;
+            ahead.entry(new[j]).and_modify(|count| *count -= 1);
             added.push(new[j]);
             j += 1;
         } else {
@@ -3557,7 +3560,15 @@ fn rule_sequence_delta(a: &str, b: &str) -> Option<(String, String)> {
             i += 1;
         }
     }
-    Some((removed.join("\n"), added.join("\n")))
+    (removed, added)
+}
+
+/// rbrowser: the trimmed top-level rules of one balanced source; None when its braces do not close.
+fn rule_list(css: &str) -> Option<Vec<&str>> {
+    let bounds = top_level_rule_boundaries(css);
+    (!bounds.is_empty()).then(|| {
+        bounds.windows(2).map(|pair| css[pair[0]..pair[1]].trim()).filter(|rule| !rule.is_empty()).collect()
+    })
 }
 
 /// rbrowser: the differing middle of two sheets, widened to whole top-level rules on both sides.
@@ -8923,6 +8934,28 @@ mod tests {
     }
 
     #[test]
+    fn sibling_target_filter_admits_every_selector_target() {
+        let tree = obscura_dom::parse_html("<i id=b class=b></i><i id=d class=d></i><i id=c class=c></i>");
+        let node = |id: &str| tree.get_element_by_id(id).unwrap();
+        // A selector list must not merge its selectors' keys into one target.
+        for (css, ids) in [(".a+.b,.c~.c{color:red}", &["b", "c"][..]),
+            (":is(.x ~ .d) i{color:red}.a+.b{color:red}.c~.c{color:red}", &["b", "c", "d"][..])] {
+            let map = test_invalidation_map(css);
+            let filter = map.sibling_target_filter();
+            for &id in ids {
+                assert!(filter.as_ref().is_none_or(|filter| filter.may_match(&tree, node(id))), "{css} {id}");
+            }
+        }
+        // An unsplit list reaching the dependency walk keys nothing rather than everything.
+        let mut map = InvalidationMap::default();
+        note_selector_for_invalidation(&mut map, ".a+.b,.c", 0);
+        assert!(map.sibling_target_filter().is_none());
+        let map = test_invalidation_map(":is(.x ~ .d) i{color:red}");
+        assert!(map.sibling_target_filter().unwrap().may_match(&tree, node("d")));
+        assert!(!map.sibling_target_filter().unwrap().may_match(&tree, node("b")));
+    }
+
+    #[test]
     fn rule_subject_keys_come_from_each_selectors_last_compound() {
         assert_eq!(
             rule_subject_plain_keys(".a .b.c, .x > span"),
@@ -9176,13 +9209,16 @@ mod tests {
 
     #[test]
     fn rule_sequence_delta_lists_rules_outside_the_kept_order() {
-        let delta = |a: &str, b: &str| rule_sequence_delta(a, b).unwrap();
+        let delta = |a: &str, b: &str| {
+            let (removed, added) = rule_sequence_delta(&rule_list(a).unwrap(), &rule_list(b).unwrap());
+            (removed.join("\n"), added.join("\n"))
+        };
         assert_eq!(delta(".a{}.b{}.c{}", ".a{}.x{}.b{}\n.c{}.y{}"), (String::new(), ".x{}\n.y{}".into()));
         assert_eq!(delta(".a{}.b{}.c{}", ".a{}.c{}"), (".b{}".into(), String::new()));
         // A moved rule changes its order against the others, so it is listed on both sides.
         assert_eq!(delta(".a{}.b{}", ".b{}.a{}"), (".b{}".into(), ".b{}".into()));
         assert_eq!(delta(".a{}.a{}", ".a{}.n{}.a{}.a{}"), (String::new(), ".n{}\n.a{}".into()));
-        assert_eq!(rule_sequence_delta(".a{", ".a{}"), None);
+        assert_eq!(rule_list(".a{"), None);
     }
 
     #[test]
@@ -9198,6 +9234,12 @@ mod tests {
         inserted.insert(1, ".m1{color:blue}".into());
         inserted.insert(2, ".m2{color:blue}".into());
         let delta = StylesheetDelta::between(&tree, &old, &inserted, (800.0, 600.0), CssMediaType::Screen).unwrap();
+        assert_eq!(delta.added.rules.len(), 2);
+        // A source ending in an open comment must not hide the next source's rules.
+        let mut commented = old.clone();
+        commented.insert(1, ".m{color:blue} /* open".into());
+        commented.insert(2, ".c{color:blue}".into());
+        let delta = StylesheetDelta::between(&tree, &old, &commented, (800.0, 600.0), CssMediaType::Screen).unwrap();
         assert_eq!(delta.added.rules.len(), 2);
         inserted.insert(2, "@keyframes k { to { opacity: 0 } }".into());
         assert!(StylesheetDelta::between(&tree, &old, &inserted, (800.0, 600.0), CssMediaType::Screen).is_none());
