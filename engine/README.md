@@ -326,7 +326,9 @@ Every change is marked with an `rbrowser:` comment.
   layer four, and each came from the system allocator as fresh pages that zeroing faults in, about
   0.47 M cycles per 1280x720 mask however small the clip (Twitch builds about 400 per frame, many of
   them for 1x1 and 94x15 clips). Masks evicted from the overflow clip cache and composited opacity
-  layers hand their buffers back; the next one of the same size is zeroed and reused. At most 4
+  layers hand their buffers back with the rows they wrote (a clip mask its clip rows, a layer its
+  painted rows), and the next buffer of the same size zeroes only those rows: zeroing a whole cold
+  1280x720 mask costs about 0.3 M cycles, as much as a fresh one. At most 4
   buffers and 16 MiB are kept, and only until the outermost paint call returns. Interleaved A/B on
   saved pages, median of 10: Twitch 205-211 to 122-137 ms, YouTube, theverge.com and dell.com
   unchanged within noise; frame hashes of all 10 saved pages unchanged.

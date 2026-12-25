@@ -4402,10 +4402,13 @@ fn paint_prepared_region_with_scroll_policy(
 /// little the group painted. Only the rows and columns it painted are
 /// composited; elsewhere the layer is transparent and source-over keeps the
 /// destination, so the pixels are the same as `draw_pixmap` of the whole layer.
-fn composite_group_layer(pixmap: &mut Pixmap, layer: &Pixmap, opacity: f32) {
-    let Some(ink) = painted_bounds(layer) else {
-        return;
-    };
+/// Returns the painted bounds, if any.
+fn composite_group_layer(
+    pixmap: &mut Pixmap,
+    layer: &Pixmap,
+    opacity: f32,
+) -> Option<tiny_skia::IntRect> {
+    let ink = painted_bounds(layer)?;
     let paint = tiny_skia::Paint {
         shader: tiny_skia::Pattern::new(
             layer.as_ref(),
@@ -4418,6 +4421,7 @@ fn composite_group_layer(pixmap: &mut Pixmap, layer: &Pixmap, opacity: f32) {
         ..tiny_skia::Paint::default()
     };
     pixmap.fill_rect(ink.to_rect(), &paint, Transform::identity(), None);
+    Some(ink)
 }
 
 /// The smallest pixel rectangle holding every non-transparent pixel.
@@ -5512,8 +5516,10 @@ fn paint_laid_dom_scrolled(
                 print_economy,
                 canvas_background,
             )?;
-            composite_group_layer(&mut pixmap, &layer, own_opacity);
-            recycle_surface_buffer(layer.take());
+            let row = layer.width() as usize * 4;
+            let dirty = composite_group_layer(&mut pixmap, &layer, own_opacity)
+                .map_or(0..0, |ink| ink.top() as usize * row..ink.bottom() as usize * row);
+            recycle_surface_buffer(layer.take(), dirty);
             continue;
         }
 
@@ -11909,6 +11915,7 @@ type OverflowClipMaskCache = HashMap<
     (
         Option<Arc<crate::dom::RoundedOverflowClipChain>>,
         Arc<tiny_skia::Mask>,
+        std::ops::Range<usize>,
     ),
 >;
 
@@ -11942,7 +11949,7 @@ fn cached_overflow_clip_mask(
     viewport: (f32, f32),
 ) -> Option<Arc<tiny_skia::Mask>> {
     let key = overflow_clip_mask_key(clip, viewport);
-    if let Some((_, mask)) = cache.get(&key) {
+    if let Some((_, mask, _)) = cache.get(&key) {
         return Some(Arc::clone(mask));
     }
     let mask = Arc::new(overflow_clip_mask(pw, ph, clip, viewport)?);
@@ -11956,26 +11963,36 @@ fn cached_overflow_clip_mask(
     // `clip_scope_root` can synthesize a temporary rounded chain. Keeping its
     // root Arc alongside the pointer-based key prevents allocator reuse from
     // making a later, different chain alias this entry during the same paint.
-    cache.insert(key, (clip.rounded_chain().cloned(), Arc::clone(&mask)));
+    let rows = mask_rows(&clip.viewport_rect(viewport), pw, ph);
+    cache.insert(key, (clip.rounded_chain().cloned(), Arc::clone(&mask), rows));
     Some(mask)
 }
 
 fn recycle_overflow_masks(cache: &mut OverflowClipMaskCache) {
-    for (_, (_, mask)) in cache.drain() {
+    for (_, (_, mask, rows)) in cache.drain() {
         if let Ok(mask) = Arc::try_unwrap(mask) {
-            recycle_surface_buffer(mask.take());
+            recycle_surface_buffer(mask.take(), rows);
         }
     }
+}
+
+/// The bytes of the mask rows a clip rectangle can cover; a box or rounded
+/// clip mask is zero outside them.
+fn mask_rows(rect: &crate::Rect, pw: u32, ph: u32) -> std::ops::Range<usize> {
+    let top = rect.y.floor().clamp(0.0, ph as f32) as usize;
+    let bottom = (rect.y + rect.height).ceil().clamp(top as f32, ph as f32) as usize;
+    top * pw as usize..bottom * pw as usize
 }
 
 // rbrowser: a surface-sized buffer comes from the system allocator as fresh
 // pages, and zeroing them faults every page in: about 0.47 M cycles for a
 // 1280x720 mask, while pages build hundreds of clip masks per frame. Buffers
-// released during one paint are zeroed again and reused; the outermost paint
+// released during one paint are reused after zeroing the rows they wrote
+// (zeroing a whole cold 1280x720 mask costs ~0.3 M cycles); the outermost paint
 // call frees them, so an idle tab keeps none. At most 16 MiB are kept, so a
 // 4K surface reuses masks but not its 33 MB layers.
 thread_local! {
-    static SURFACE_BUFFERS: std::cell::RefCell<(u32, Vec<Vec<u8>>)> =
+    static SURFACE_BUFFERS: std::cell::RefCell<(u32, Vec<(Vec<u8>, std::ops::Range<usize>)>)> =
         const { std::cell::RefCell::new((0, Vec::new())) };
 }
 const MAX_SURFACE_BUFFERS: usize = 4;
@@ -12001,24 +12018,25 @@ impl Drop for SurfaceBufferScope {
     }
 }
 
-fn recycle_surface_buffer(buffer: Vec<u8>) {
+/// `dirty` holds every byte that may be non-zero.
+fn recycle_surface_buffer(buffer: Vec<u8>, dirty: std::ops::Range<usize>) {
     SURFACE_BUFFERS.with_borrow_mut(|(depth, buffers)| {
-        let kept: usize = buffers.iter().map(Vec::len).sum();
+        let kept: usize = buffers.iter().map(|(buffer, _)| buffer.len()).sum();
         if *depth > 0
             && buffers.len() < MAX_SURFACE_BUFFERS
             && kept + buffer.len() <= MAX_SURFACE_BUFFER_BYTES
         {
-            buffers.push(buffer);
+            buffers.push((buffer, dirty));
         }
     });
 }
 
 fn zeroed_surface_buffer(len: usize) -> Option<Vec<u8>> {
-    let mut buffer = SURFACE_BUFFERS.with_borrow_mut(|(_, buffers)| {
-        let index = buffers.iter().position(|buffer| buffer.len() == len)?;
+    let (mut buffer, dirty) = SURFACE_BUFFERS.with_borrow_mut(|(_, buffers)| {
+        let index = buffers.iter().position(|(buffer, _)| buffer.len() == len)?;
         Some(buffers.swap_remove(index))
     })?;
-    buffer.fill(0);
+    buffer[dirty].fill(0);
     Some(buffer)
 }
 
@@ -13390,25 +13408,32 @@ mod tests {
         let mut dirty = surface_mask(9, 7).unwrap();
         dirty.data_mut().fill(200);
         let address = dirty.data().as_ptr();
-        recycle_surface_buffer(dirty.take());
+        let len = dirty.data().len();
+        recycle_surface_buffer(dirty.take(), 0..len);
         {
             let _nested = SurfaceBufferScope::enter();
             let reused = surface_mask(9, 7).unwrap();
             assert_eq!(reused.data().as_ptr(), address);
             assert!(reused.data().iter().all(|&alpha| alpha == 0));
-            recycle_surface_buffer(reused.take());
+            recycle_surface_buffer(reused.take(), 0..0);
         }
         assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 1);
+        // Only the rows handed back as written are zeroed again.
+        let mut partly = surface_mask(9, 7).unwrap();
+        partly.data_mut()[18..27].fill(90);
+        recycle_surface_buffer(partly.take(), 18..27);
+        assert!(surface_mask(9, 7).unwrap().data().iter().all(|&alpha| alpha == 0));
         assert!(surface_mask(8, 7).unwrap().data().iter().all(|&alpha| alpha == 0));
         let mut layer = surface_pixmap(3, 2).unwrap();
         layer.fill(Color::from_rgba8(9, 8, 7, 255));
-        recycle_surface_buffer(layer.take());
+        recycle_surface_buffer(layer.take(), 0..24);
         assert!(surface_pixmap(3, 2).unwrap().data().iter().all(|&byte| byte == 0));
-        recycle_surface_buffer(vec![0; MAX_SURFACE_BUFFER_BYTES]);
+        recycle_surface_buffer(vec![0; 10], 0..0);
+        recycle_surface_buffer(vec![0; MAX_SURFACE_BUFFER_BYTES], 0..0);
         assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 1);
         drop(outer);
         assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 0);
-        recycle_surface_buffer(vec![0; 63]);
+        recycle_surface_buffer(vec![0; 63], 0..0);
         assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 0);
     }
 
@@ -13446,6 +13471,11 @@ mod tests {
             assert_eq!(old.is_some(), new.is_some(), "{rect:?}");
             if let (Some(old), Some(new)) = (old, new) {
                 assert!(old.data() == new.data(), "{rect:?}");
+                let rows = mask_rows(&rect, pw, ph);
+                assert!(
+                    new.data()[..rows.start].iter().chain(&new.data()[rows.end..]).all(|&a| a == 0),
+                    "{rect:?} {rows:?}"
+                );
                 compared += 1;
             }
         }
@@ -13461,7 +13491,7 @@ mod tests {
         let mut base = Pixmap::new(64, 48).unwrap();
         base.fill(Color::from_rgba8(30, 120, 200, 140));
         let mut target = base.clone();
-        composite_group_layer(&mut target, &layer, 0.5);
+        assert_eq!(composite_group_layer(&mut target, &layer, 0.5), None);
         assert!(target.data() == base.data(), "an empty group changes nothing");
 
         let mut paint = tiny_skia::Paint::default();
