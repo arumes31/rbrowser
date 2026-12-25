@@ -617,6 +617,10 @@ Every change is marked with an `rbrowser:` comment.
   authored `display: inline` laid its shapes out as CSS children of an inline wrapper, so icons
   beside text each took a line. It is now inline-level like other replaced elements and laid out
   as one atomic inline box; `getComputedStyle` still reports `inline`.
+- **`:host(...)` in shadow-tree rules** (`obscura-dom` `selector.rs`): an element inside a shadow tree
+  matched its tree's rules without a current host, so `:host(.open) slot` or
+  `:host(:not([loaded])) slot { display: none }` never matched and closed web-component menus
+  (MDN's theme and language pickers) stayed open.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

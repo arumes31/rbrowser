@@ -960,6 +960,9 @@ impl Matcher {
             MatchingForInvalidation::No,
         );
         let element = DomElement::new(tree, nid);
+        // rbrowser: an element inside a shadow tree matches its own tree's rules, where `:host(...)`
+        // means that tree's host (`:host(:not([loaded])) slot` matched nothing).
+        context.current_host = element.containing_shadow_host().map(|host| host.opaque());
         selectors::matching::matches_selector(
             &compiled.sel,
             0,
@@ -1949,6 +1952,26 @@ mod tests {
         // Parsing support must not make `:host` observable in document scope.
         assert!(!tree.matches_selector(host, ":host").unwrap());
         assert!(tree.query_selector_all(":host").unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_function_selectors_match_elements_inside_the_shadow_tree() {
+        let tree = parse_html(r#"<!doctype html><x-drop id="host" class="on"></x-drop>"#);
+        let host = tree.get_element_by_id("host").unwrap();
+        let root = tree.attach_shadow_root(host, ShadowRootMode::Open).unwrap();
+        let slot = shadow_element(&tree, "slot", &[("name", "dropdown")]);
+        tree.append_child(root, slot);
+        let mut matcher = tree.matcher();
+        let check = |matcher: &mut super::Matcher, selector: &str| {
+            matcher.matches(&tree, slot, &tree.compile_rule_selector(selector).unwrap())
+        };
+        assert!(check(&mut matcher, ":host(:not([loaded],:focus-within)) slot[name=dropdown]"));
+        assert!(check(&mut matcher, ":host(.on) > slot"));
+        assert!(check(&mut matcher, ":host slot"));
+        assert!(!check(&mut matcher, ":host(.off) slot"));
+        assert!(!check(&mut matcher, ":host([loaded]) slot"));
+        // A light-tree element still has no host to match.
+        assert!(!tree.matches_selector(host, ":host").unwrap());
     }
 
     #[test]
