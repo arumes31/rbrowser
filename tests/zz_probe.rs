@@ -48,6 +48,10 @@ fn probe() {
     let net = std::env::var("PROBE_NET").ok();
     let errors = std::env::var("PROBE_ERRORS").is_ok();
     let log = std::env::var("PROBE_LOG").is_ok();
+    // PROBE_FRAME_EXPR=<expression>: also evaluated in every other execution context (frames).
+    let frame_expr = std::env::var("PROBE_FRAME_EXPR").ok();
+    let contexts = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(i64, String)>::new()));
+    let contexts_w = contexts.clone();
     let started = Instant::now();
     // PROBE_PING=<expression>: evaluated every 2 s; the round trip shows when the page thread is blocked.
     let ping = std::env::var("PROBE_PING").is_ok();
@@ -88,6 +92,10 @@ fn probe() {
                 Ok(Incoming::Msg(v)) if errors && v["method"] == "Runtime.consoleAPICalled" && v["params"]["type"] == "error" => {
                     println!("console.error {}", v["params"]["args"].to_string().chars().take(600).collect::<String>());
                 }
+                Ok(Incoming::Msg(v)) if v["method"] == "Runtime.executionContextCreated" => {
+                    let c = &v["params"]["context"];
+                    contexts_w.borrow_mut().push((c["id"].as_i64().unwrap_or(0), c["origin"].as_str().unwrap_or("").to_string()));
+                }
                 // PROBE_LOG=1: exceptions and console messages of every frame.
                 Ok(Incoming::Msg(v)) if log && matches!(v["method"].as_str(), Some("Runtime.exceptionThrown" | "Runtime.consoleAPICalled")) => {
                     let p = &v["params"];
@@ -113,7 +121,7 @@ fn probe() {
     if net.is_some() {
         cdp.send("Network.enable", json!({}), s);
     }
-    if errors || log {
+    if errors || log || frame_expr.is_some() {
         cdp.send("Runtime.enable", json!({}), s);
     }
     cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
@@ -138,6 +146,14 @@ fn probe() {
     println!("sound tracks playing: {:?}", rbrowser_media::audio::output().map(|m| m.playing()));
     let id = cdp.send("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true, "awaitPromise": true }), s);
     println!("expr: {}", wait(id, &mut last, &mut frames, soon())["result"]["result"]["value"]);
+    if let Some(fx) = &frame_expr {
+        let list = contexts.borrow().clone();
+        for (ctx, origin) in list {
+            let id = cdp.send("Runtime.evaluate", json!({ "expression": fx, "returnByValue": true, "awaitPromise": true, "contextId": ctx }), s);
+            let v = wait(id, &mut last, &mut frames, soon());
+            println!("frame expr {ctx} {origin}: {}", v["result"]["result"]["value"].to_string().chars().take(3000).collect::<String>());
+        }
+    }
     if let Some(f) = &last {
         image::RgbaImage::from_raw(f.width as u32, f.height as u32, f.rgba.clone()).unwrap().save(out.join("screencast.png")).unwrap();
     }
