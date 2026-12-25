@@ -115,10 +115,13 @@ impl TrackBuffer {
                 Item::Fragment(f) => {
                     let start = self.seconds(&f).start;
                     // A fragment replaces what it overlaps, as a re-download after a quality switch does.
+                    // One that starts earlier and only overlaps with its end stays: its frames before
+                    // the new start are still buffered (MSE removes from the new start on). Players
+                    // trim the overlap where a run reopens (see media_from).
                     let new = self.seconds(&f);
                     let keep: Vec<bool> = self.fragments.iter().enumerate().map(|(i, g)| {
                         let r = self.seconds_at(g, self.offsets[i]);
-                        r.end <= new.start + 0.001 || r.start >= new.end - 0.001
+                        r.end <= new.start + 0.001 || r.start >= new.end - 0.001 || (r.start < new.start - 0.001 && r.end < new.end)
                     }).collect();
                     let mut k = keep.iter();
                     self.fragments.retain(|_| *k.next().unwrap());
@@ -217,7 +220,8 @@ impl TrackBuffer {
         let mut last = first;
         for (i, f) in self.fragments.iter().enumerate().skip(first) {
             let r = self.seconds_at(f, self.offsets[i]);
-            if r.start > end + 0.1 || r.start - run_start > max_seconds || self.offsets[i] != self.offsets[first] {
+            // A part that overlaps the run's end starts a new run, so the decoders drop the overlap.
+            if r.start > end + 0.1 || r.start < end - 0.001 || r.start - run_start > max_seconds || self.offsets[i] != self.offsets[first] {
                 break;
             }
             end = r.end;
@@ -483,6 +487,34 @@ mod tests {
         assert_eq!(sb.buffered(), before);
         assert_eq!(sb.fragments.len(), 3);
         assert!(!sb.init.as_ref().unwrap().tracks[0].video);
+
+        // The next copy of a stream shifted to just before the end: only the overlap is replaced.
+        let mut sb = TrackBuffer::default();
+        sb.append(&[fixture("init-1.m4s"), fixture("seg-1-1.m4s"), fixture("seg-1-2.m4s")].concat()).unwrap();
+        let end = sb.buffered()[0].1;
+        sb.timestamp_offset = end + 0.003;
+        sb.append(&[fixture("seg-1-1.m4s"), fixture("seg-1-2.m4s")].concat()).unwrap();
+        let b = sb.buffered();
+        assert_eq!(b.len(), 1, "no gap before the next copy: {b:?}");
+        assert!(b[0].1 > 2.0 * end - 0.1, "{b:?}");
+        let mut ends = vec![];
+        let mut t = 0.5;
+        for _ in 0..20 {
+            let Some((_, _, e)) = sb.media_from(t, 30.0) else { break };
+            ends.push(e);
+            t = e;
+        }
+        assert!(ends.iter().any(|e| (e - end).abs() < 0.001), "a run ends where the overlap starts: {ends:?} vs {end}");
+        assert!(*ends.last().unwrap() > 2.0 * end - 0.1, "runs continue into the next copy: {ends:?}");
+
+        // Parts that overlap under one offset: each run still ends further on.
+        let mut sb = TrackBuffer::default();
+        sb.append(&[fixture("init-1.m4s"), fixture("seg-1-1.m4s"), fixture("seg-1-2.m4s")].concat()).unwrap();
+        let scale = sb.init.as_ref().unwrap().tracks[0].timescale as i64;
+        sb.fragments[1].presentation.start -= scale / 50;
+        let (_, _, a) = sb.media_from(0.0, 30.0).unwrap();
+        let (_, _, b) = sb.media_from(a, 30.0).unwrap();
+        assert!(b > a + 0.5, "{a} then {b}");
 
         let mut shifted = TrackBuffer::default();
         shifted.timestamp_offset = 10.0;
