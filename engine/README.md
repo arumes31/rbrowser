@@ -321,12 +321,21 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Invalidation noting allocates less** (`css.rs` `note_compound_dependencies`,
+  `invalidation_compounds`, `InvalidationMap::push`): compounds are slices of the selector instead
+  of copies, a key is copied only when it is new, and compounds of ASCII names, `.` and `#` only
+  (`.a.b`, `div#x`) are read from the bytes instead of a char vector. Checked by a unit test, a
+  mutation check and a fingerprint of the whole invalidation map (every key, dependency, relational
+  and structural entry, rule facts and flags) for Twitch's and YouTube's CSS and a fixture of escapes,
+  namespaces, `:has()`/`:is()`/`:nth-child(of)`, nesting and malformed selectors, in both quirks
+  modes: identical to the old build. Cold parse of YouTube's 25,739 rules, median of 7, three
+  interleaved rounds: 490-538 ms to 458-478 ms; Twitch's 4,955 rules about equal (within noise).
 - **One-value `margin` and `padding` parse their value once** (`style.rs` `margin_side`,
   `padding_side`): reset rules give every element `margin:0;padding:0`, and the shorthand parsed the
   same value for each of the four sides. The side is now parsed once and copied; the per-side rules
   are unchanged (an ignored padding value keeps the side and drops only its expression). Twitch,
   40 s, 200 cascades: margin 0.9-1.2 µs to 0.54-0.59 µs per declaration, padding 0.8-1.07 to
-  0.45-0.47 µs, all declaration application 0.70-0.93 s to 0.65 s. Checked by a unit test against
+  0.45-0.47 µs, about 0.06 s per 40 s (~68k of each; per-declaration timing adds its own cost). Checked by a unit test against
   the longhands and fixed values, and a mutation check.
 - **Repeated full stylesheet parses reuse rule texts** (`css.rs` `RULE_TEXT_MEMO`): from a document's
   second full parse on, compiled selectors and split declarations are kept by their text and reused
