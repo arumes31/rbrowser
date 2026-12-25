@@ -321,6 +321,14 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Custom-property maps are reused across cascades** (`css.rs` `CUSTOM_PROPERTY_MEMO`): retained
+  styles rebuild every ancestor of a restyled element, so the root's map with hundreds of variables
+  was cloned and resolved again on each layout (about 1 ms on YouTube, 1.7 ms on Twitch per such
+  element). A resolved map depends only on the parent map, the element's own custom declarations and
+  the `@property` registrations, so the cascade now reuses the earlier map when all three are the
+  same. Parents are keyed by address while the memo holds them; entries no retained style refers to
+  are dropped after each cascade, and registrations that change clear it. YouTube cascade cycles fell
+  by about a quarter; the retained-vs-full oracle stayed equal on every checked layout.
 - **Stylesheet deltas compare rule sequences** (`css.rs` `rule_sequence_delta`): the rule delta took
   the text between the common start and end of the changed source, so styled-components inserting
   rules into two groups of a 280 KB sheet gave a region over the 256 KB limit, and new style

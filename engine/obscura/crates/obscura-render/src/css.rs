@@ -3335,6 +3335,86 @@ thread_local! {
     static PENDING_CUSTOM_PROPERTY_SOURCE: std::cell::RefCell<Option<CustomPropertySource>> = const { std::cell::RefCell::new(None) };
     // Only the main cascade records; other style passes would pin their maps until the next one.
     static CUSTOM_PROPERTY_SOURCES_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // rbrowser: resolved custom-property maps across cascades. Retained styles rebuild every
+    // ancestor of a restyled element, and the root's map with hundreds of variables cost about a
+    // millisecond each time. The result depends only on the parent map, the element's own
+    // declarations and the registrations, so it is reused when all three are the same.
+    static CUSTOM_PROPERTY_MEMO: std::cell::RefCell<CustomPropertyMemo> = std::cell::RefCell::new(CustomPropertyMemo::default());
+    // The parent map of the element the cascade is about to apply, so the memo can hold it.
+    static CUSTOM_PROPERTY_PARENT: std::cell::RefCell<Option<std::rc::Rc<HashMap<String, String>>>> = const { std::cell::RefCell::new(None) };
+    static CUSTOM_PROPERTY_MEMO_PENDING: std::cell::RefCell<Option<CustomPropertyMemoEntry>> = const { std::cell::RefCell::new(None) };
+    static CUSTOM_PROPERTY_MEMO_HIT: std::cell::RefCell<Option<std::rc::Rc<HashMap<String, String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Default)]
+struct CustomPropertyMemo {
+    registrations: HashMap<String, RegisteredCustomProperty>,
+    // Keyed by the parent map's address; each entry holds the parent, so the address stays its own.
+    entries: HashMap<usize, Vec<CustomPropertyMemoEntry>>,
+}
+
+struct CustomPropertyMemoEntry {
+    // None for an empty parent (the root), whose map is rebuilt on every cascade.
+    parent: Option<std::rc::Rc<HashMap<String, String>>>,
+    own: Vec<(String, String)>,
+    result: Option<std::rc::Rc<HashMap<String, String>>>,
+}
+
+const MAX_CUSTOM_PROPERTY_MEMO_ENTRIES: usize = 4096;
+
+fn custom_property_memo_key(parent: &HashMap<String, String>) -> usize {
+    if parent.is_empty() { 0 } else { parent as *const _ as usize }
+}
+
+/// The resolved map for this parent, declarations and registrations, if an earlier cascade built it.
+fn custom_property_memo_lookup(
+    parent: &HashMap<String, String>,
+    own: &[(&str, &str)],
+    registrations: &HashMap<String, RegisteredCustomProperty>,
+) -> Option<std::rc::Rc<HashMap<String, String>>> {
+    if !CUSTOM_PROPERTY_SOURCES_ACTIVE.with(std::cell::Cell::get) {
+        return None;
+    }
+    let key = custom_property_memo_key(parent);
+    // The parent must be the map the cascade handed over, or its address may belong to a dropped map.
+    let held = key == 0 || CUSTOM_PROPERTY_PARENT.with(|current| {
+        current.borrow().as_ref().is_some_and(|current| std::rc::Rc::as_ptr(current) as usize == key)
+    });
+    if !held {
+        return None;
+    }
+    let hit = CUSTOM_PROPERTY_MEMO.with(|memo| {
+        let memo = memo.borrow();
+        if memo.registrations != *registrations {
+            return None;
+        }
+        memo.entries.get(&key)?.iter()
+            .find(|entry| same_custom_declarations(&entry.own, own))
+            .and_then(|entry| entry.result.clone())
+    });
+    if hit.is_none() {
+        let parent = (key != 0).then(|| CUSTOM_PROPERTY_PARENT.with(|current| current.borrow().clone())).flatten();
+        let own = own.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect();
+        CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| *pending.borrow_mut() = Some(CustomPropertyMemoEntry { parent, own, result: None }));
+        CUSTOM_PROPERTY_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.registrations != *registrations {
+                memo.registrations = registrations.clone();
+                memo.entries.clear();
+            }
+        });
+    }
+    hit
+}
+
+/// Hands the cascade's parent map to the next apply.
+pub(crate) fn set_custom_property_parent(parent: &std::rc::Rc<HashMap<String, String>>) {
+    CUSTOM_PROPERTY_PARENT.with(|current| *current.borrow_mut() = Some(parent.clone()));
+}
+
+/// The memoized map the last apply used instead of building one.
+pub(crate) fn take_custom_property_memo_hit() -> Option<std::rc::Rc<HashMap<String, String>>> {
+    CUSTOM_PROPERTY_MEMO_HIT.with(|hit| hit.borrow_mut().take())
 }
 
 fn same_custom_declarations(source: &[(String, String)], own: &[(&str, &str)]) -> bool {
@@ -3361,6 +3441,17 @@ fn remember_custom_property_source(own: &[(&str, &str)]) {
 
 /// Records the declarations behind a map the last apply built, once the cascade holds it in an Rc.
 pub(crate) fn record_custom_property_source(map: &std::rc::Rc<HashMap<String, String>>) {
+    if let Some(mut entry) = CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| pending.borrow_mut().take()) {
+        entry.result = Some(map.clone());
+        let key = entry.parent.as_ref().map_or(0, |parent| std::rc::Rc::as_ptr(parent) as usize);
+        CUSTOM_PROPERTY_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.entries.len() >= MAX_CUSTOM_PROPERTY_MEMO_ENTRIES {
+                memo.entries.clear();
+            }
+            memo.entries.entry(key).or_default().push(entry);
+        });
+    }
     let pending = PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
     if let Some(source) = pending.filter(|_| CUSTOM_PROPERTY_SOURCES_ACTIVE.with(std::cell::Cell::get)) {
         CUSTOM_PROPERTY_SOURCES.with(|sources| {
@@ -3373,6 +3464,20 @@ pub(crate) fn clear_custom_property_sources(active: bool) {
     CUSTOM_PROPERTY_SOURCES_ACTIVE.with(|flag| flag.set(active));
     CUSTOM_PROPERTY_SOURCES.with(|sources| sources.borrow_mut().clear());
     PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
+    CUSTOM_PROPERTY_PARENT.with(|current| current.borrow_mut().take());
+    CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| pending.borrow_mut().take());
+    CUSTOM_PROPERTY_MEMO_HIT.with(|hit| hit.borrow_mut().take());
+    if !active {
+        // Entries only the memo still holds belong to no retained style; their parents can go too.
+        CUSTOM_PROPERTY_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            for entries in memo.entries.values_mut() {
+                entries.retain(|entry| entry.result.as_ref().is_some_and(|result| std::rc::Rc::strong_count(result) > 1)
+                    && entry.parent.as_ref().is_none_or(|parent| std::rc::Rc::strong_count(parent) > 1));
+            }
+            memo.entries.retain(|_, entries| !entries.is_empty());
+        });
+    }
 }
 
 #[derive(Default)]
@@ -4903,6 +5008,9 @@ impl Stylesheet {
         ancestor_display_none: bool,
     ) -> Option<HashMap<String, String>> {
         PENDING_CUSTOM_PROPERTY_SOURCE.with(|pending| pending.borrow_mut().take());
+        CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| pending.borrow_mut().take());
+        CUSTOM_PROPERTY_MEMO_HIT.with(|hit| hit.borrow_mut().take());
+        let mut memo_hit = None;
         let shadow_host_declarations = shadow_host_sheet
             .map(|sheet| {
                 sheet.shadow_host_declarations(tree, matcher, nid, evaluator.as_deref_mut())
@@ -5151,6 +5259,10 @@ impl Stylesheet {
             if simple_sources {
                 remember_custom_property_source(&own);
             }
+            memo_hit = custom_property_memo_lookup(parent_props, &own, &self.registered_custom_properties);
+            if memo_hit.is_some() {
+                None
+            } else {
             let mut resolved_props = parent_props.clone();
             for (name, registration) in &self.registered_custom_properties {
                 if registration.inherits && resolved_props.contains_key(name) {
@@ -5244,11 +5356,17 @@ impl Stylesheet {
             if has_own || registration_changed_props {
                 Some(resolved_props)
             } else {
+                // Nothing to record: the parent map stays in force.
+                CUSTOM_PROPERTY_MEMO_PENDING.with(|pending| pending.borrow_mut().take());
                 None
             }
             }
+            }
         };
-        let props = effective.as_ref().unwrap_or(parent_props);
+        let props = memo_hit.as_deref().or(effective.as_ref()).unwrap_or(parent_props);
+        if let Some(hit) = &memo_hit {
+            CUSTOM_PROPERTY_MEMO_HIT.with(|slot| *slot.borrow_mut() = Some(hit.clone()));
+        }
 
         let inherited_color_scheme_dark = style.color_scheme_dark;
         // `light-dark()` resolves against the element's final used color

@@ -2886,6 +2886,7 @@ fn cascade_node_style(
             }
             assigned_slot = tree.assigned_slot(slot);
         }
+        crate::css::set_custom_property_parent(parent_props);
         let effective_props = sheet.apply_with_shadow_scopes_at_animation_time(
             shadow_host_sheet.map(|sheet| &**sheet),
             &slotted_scopes,
@@ -2903,7 +2904,10 @@ fn cascade_node_style(
             animation_timeline,
             ancestor_display_none,
         );
-        if let Some(m) = effective_props {
+        if let Some(hit) = crate::css::take_custom_property_memo_hit() {
+            this_props = hit;
+            crate::css::record_custom_property_source(&this_props);
+        } else if let Some(m) = effective_props {
             this_props = std::rc::Rc::new(m);
             crate::css::record_custom_property_source(&this_props);
         }
@@ -19079,6 +19083,48 @@ mod tests {
             }
             assert_eq!(inactive.rects, full.rects, "{pseudo} reset geometry");
         }
+    }
+
+    #[test]
+    fn retained_restyles_reuse_custom_property_maps_with_the_same_inputs() {
+        let tree = parse_html("<!doctype html><style>:root{--a:1px;--b:var(--a)}#host{--c:calc(var(--b) * 2)}#leaf{padding-left:var(--c)}.x{color:red}</style><div id=host><div id=leaf></div></div>");
+        let root = tree.ancestors(tree.get_element_by_id("host").unwrap()).into_iter().find(|&node| tree.with_node(node, |node| node.parent) == Some(Some(tree.document()))).unwrap();
+        let host = tree.get_element_by_id("host").unwrap();
+        let leaf = tree.get_element_by_id("leaf").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+        );
+        let (old_root, old_host) = (initial.custom_properties[&root].clone(), initial.custom_properties[&host].clone());
+        tree.with_node_mut(leaf, |node| node.set_attribute("class", "x".into()));
+        let mutation = AttributeStyleMutation {
+            node: leaf, name: "class".into(), old_value: None, new_value: Some("x".into()),
+        }.into();
+        let mut changed = layout_dom_with_web_fonts_and_retained_styles(
+            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            RetainedStyleMaps {
+                styles: std::mem::take(&mut initial.styles),
+                custom_properties: std::mem::take(&mut initial.custom_properties),
+            }, &[mutation],
+        );
+        // The ancestors were restyled for context but kept their declarations and parents.
+        assert!(std::rc::Rc::ptr_eq(&old_root, &changed.custom_properties[&root]));
+        assert!(std::rc::Rc::ptr_eq(&old_host, &changed.custom_properties[&host]));
+        assert_eq!(changed.styles[&leaf].padding.left, 2.0);
+        tree.with_node_mut(host, |node| node.set_attribute("style", "--c:7px".into()));
+        let mutation = AttributeStyleMutation {
+            node: host, name: "style".into(), old_value: None, new_value: Some("--c:7px".into()),
+        }.into();
+        let restyled = layout_dom_with_web_fonts_and_retained_styles(
+            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            RetainedStyleMaps {
+                styles: std::mem::take(&mut changed.styles),
+                custom_properties: std::mem::take(&mut changed.custom_properties),
+            }, &[mutation],
+        );
+        assert_eq!(restyled.custom_properties[&host].get("--c").map(String::as_str), Some("7px"));
+        assert_eq!(restyled.styles[&leaf].padding.left, 7.0);
+        assert_eq!(restyled.rects, layout_dom(&tree, (400.0, 200.0)).rects);
     }
 
     #[test]
