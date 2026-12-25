@@ -3155,6 +3155,7 @@ pub(crate) fn computed_display(style: &crate::LayoutStyle) -> &'static str {
         match (style.display, style.is_inline_block) {
             (crate::Display::Flex, true) => "inline-flex",
             (crate::Display::Grid, true) => "inline-grid",
+            (crate::Display::Inline, true) if style.svg_atomic_inline => "inline",
             (crate::Display::Block | crate::Display::Inline, true) => "inline-block",
             (crate::Display::Flex, false) => "flex",
             (crate::Display::Grid, false) => "grid",

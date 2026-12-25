@@ -1130,6 +1130,8 @@ pub struct LayoutStyle {
     /// cannot be inferred from intrinsic dimensions because an unloaded or
     /// broken image remains replaced.
     pub(crate) is_replaced_box: bool,
+    /// rbrowser: an inline <svg> laid out as an atomic inline box; its computed display stays inline.
+    pub(crate) svg_atomic_inline: bool,
     /// Whether this element uses the intrinsic replaced-element sizing
     /// algorithm. This is narrower than `is_replaced_box`: form controls such
     /// as buttons are atomic inline boxes but still use ordinary grid `normal`

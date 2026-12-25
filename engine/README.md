@@ -613,6 +613,10 @@ Every change is marked with an `rbrowser:` comment.
   with `height: auto` and both `top` and `bottom` has a definite height (CSS 2.1 10.6.4), so a
   child's `height: 100%` fills it instead of computing to auto (overlay and thumbnail layers
   collapsed to 0 px).
+- **Inline SVG is an atomic inline box** (`style.rs`, `dom.rs`): `<svg>` defaulted to a block, and an
+  authored `display: inline` laid its shapes out as CSS children of an inline wrapper, so icons
+  beside text each took a line. It is now inline-level like other replaced elements and laid out
+  as one atomic inline box; `getComputedStyle` still reports `inline`.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

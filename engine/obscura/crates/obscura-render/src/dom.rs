@@ -7512,6 +7512,21 @@ fn layout_dom_once(
             }
         }
 
+        // rbrowser: an inline <svg> is an atomic inline replaced box, not an inline wrapper that
+        // lays its shapes out as CSS children (icons beside text each took a line of their own).
+        for (&id, style) in styles.iter_mut() {
+            if style.display == crate::Display::Inline
+                && !style.is_inline_block
+                && !style.display_contents
+                && tree.borrow_node(id).is_some_and(|node| {
+                    node.as_element().is_some_and(|element| element.local.as_ref() == "svg")
+                })
+            {
+                style.is_inline_block = true;
+                style.svg_atomic_inline = true;
+            }
+        }
+
         // Absolute/fixed boxes and floats are blockified externally but retain
         // their inner formatting mode and their context-specific shrink-fit.
         for style in styles.values_mut() {
@@ -16878,6 +16893,18 @@ mod tests {
             !laid.rects.contains_key(&unslotted),
             "unmatched light DOM must not generate a layout box"
         );
+    }
+
+    #[test]
+    fn inline_svgs_are_atomic_inline_boxes_beside_each_other() {
+        let tree = parse_html(r##"<html><body style="margin:0"><svg id="a" width="40" height="40" viewBox="0 0 40 40"><rect id="shape" width="40" height="40"/></svg><svg id="b" width="40" height="40"></svg><svg id="c" style="display:block" width="40" height="40"></svg></body></html>"##);
+        let laid = layout_dom(&tree, (400.0, 400.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!((rect("a").x, rect("a").width, rect("a").height), (0.0, 40.0, 40.0));
+        assert_eq!((rect("b").x, rect("b").y), (40.0, rect("a").y), "the second icon sits beside the first");
+        assert!(rect("c").y >= rect("a").y + 40.0, "an authored block svg takes its own line");
+        #[cfg(feature = "paint")]
+        assert_eq!(crate::paint::computed_display(&laid.styles[&tree.get_element_by_id("a").unwrap()]), "inline");
     }
 
     #[test]

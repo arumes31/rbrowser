@@ -42,8 +42,7 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         | "label" | "ruby" | "rt" | "rp" | "picture" => Display::Inline,
         // rbrowser: replaced elements are inline-level in HTML's UA sheet, like img below; as
         // blocks, adjacent iframes, canvases and videos each took a line of their own.
-        // shortcut: inline <svg> stays a block; its paint path assumes one.
-        "canvas" | "video" | "iframe" | "embed" | "object" => Display::Inline,
+        "svg" | "canvas" | "video" | "iframe" | "embed" | "object" => Display::Inline,
         "tr" => Display::Flex,
         _ => Display::Block,
     };
