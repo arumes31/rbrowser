@@ -321,6 +321,12 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Repeated full stylesheet parses reuse rule texts** (`css.rs` `RULE_TEXT_MEMO`): from a document's
+  second full parse on, compiled selectors and split declarations are kept by their text and reused
+  by the next full parse, which then keeps only what it used. Both depend only on the text and the
+  quirks mode, and a quirks change starts an empty memo. A page parsed in full once (most pages;
+  YouTube only appends) keeps no copy. Reparsing Twitch's dumped 790 KB of CSS fell from a median
+  of about 131 ms to about 103 ms; every rule matched a cold parse in that benchmark.
 - **Stylesheet parsing notes rules in linear time** (`css.rs` `InvalidationMap::push`,
   `mark_conservative`): each invalidation dependency searched every earlier dependency of the same
   key (`div`, `hover`, a shared class) for its rule, and each conservative rule searched the whole

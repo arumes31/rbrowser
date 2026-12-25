@@ -3498,7 +3498,12 @@ pub struct StylesheetCache {
     misses: u64,
     delta_reuses: u64,
     continuations: u64,
+    /// rbrowser: full parses so far, and the rule-text memo kept from the last one.
+    full_parses: u64,
+    rule_text_memo: RuleTextMemoState,
 }
+
+type RuleTextMemoState = Option<(HashMap<String, Option<CompiledSelector>>, HashMap<String, PartitionedDeclarations>, bool)>;
 
 /// rbrowser: the rules that differ between the cached stylesheet and its replacement when a page
 /// edits its CSS (CSSOM `insertRule`, as styled-components does once per new component style).
@@ -3677,6 +3682,75 @@ fn rule_sequence_delta<'a>(old: &[&'a str], new: &[&'a str]) -> (Vec<&'a str>, V
     (removed, added)
 }
 
+thread_local! {
+    // rbrowser: compiled selectors and split declarations of the document's last full parse, by
+    // text. Pages that insert rules (styled-components) make the cache parse every source again;
+    // most rule texts are unchanged, and both results depend only on the text and quirks mode.
+    static RULE_TEXT_MEMO: std::cell::RefCell<Option<RuleTextMemo>> = const { std::cell::RefCell::new(None) };
+}
+
+type PartitionedDeclarations = (String, String, DeclarationStreamFlags, DeclarationStreamFlags);
+
+struct RuleTextMemo {
+    quirks: bool,
+    selectors: HashMap<String, Option<CompiledSelector>>,
+    declarations: HashMap<String, PartitionedDeclarations>,
+    // What this parse used, kept as the memo for the next one.
+    used_selectors: HashMap<String, Option<CompiledSelector>>,
+    used_declarations: HashMap<String, PartitionedDeclarations>,
+}
+
+/// Runs `parse` with the rule-text memo of the previous call, then keeps only what it used.
+fn with_rule_text_memo<T>(quirks: bool, previous: &mut RuleTextMemoState, parse: impl FnOnce() -> T) -> T {
+    let (selectors, declarations) = match previous.take() {
+        Some((selectors, declarations, memo_quirks)) if memo_quirks == quirks => (selectors, declarations),
+        _ => Default::default(),
+    };
+    RULE_TEXT_MEMO.with(|memo| *memo.borrow_mut() = Some(RuleTextMemo {
+        quirks, selectors, declarations, used_selectors: HashMap::new(), used_declarations: HashMap::new(),
+    }));
+    let result = parse();
+    if let Some(memo) = RULE_TEXT_MEMO.with(|memo| memo.borrow_mut().take()) {
+        *previous = Some((memo.used_selectors, memo.used_declarations, quirks));
+    }
+    result
+}
+
+fn memo_compile_rule_selector(tree: &DomTree, selector: &str) -> Option<CompiledSelector> {
+    RULE_TEXT_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let Some(memo) = memo.as_mut().filter(|memo| memo.quirks == tree.is_quirks()) else {
+            return tree.compile_rule_selector(selector);
+        };
+        let compiled = match memo.selectors.remove(selector) {
+            Some(compiled) => compiled,
+            None => memo.used_selectors.get(selector).cloned().unwrap_or_else(|| tree.compile_rule_selector(selector)),
+        };
+        memo.used_selectors.insert(selector.to_string(), compiled.clone());
+        compiled
+    })
+}
+
+fn memo_partition_declarations(declarations: &str) -> PartitionedDeclarations {
+    let partition = |declarations: &str| {
+        let (normal, important) = crate::style::partition_declarations(declarations);
+        let flags = (declaration_stream_flags(&normal), declaration_stream_flags(&important));
+        (normal, important, flags.0, flags.1)
+    };
+    RULE_TEXT_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let Some(memo) = memo.as_mut() else {
+            return partition(declarations);
+        };
+        let partitioned = match memo.declarations.remove(declarations) {
+            Some(partitioned) => partitioned,
+            None => memo.used_declarations.get(declarations).cloned().unwrap_or_else(|| partition(declarations)),
+        };
+        memo.used_declarations.insert(declarations.to_string(), partitioned.clone());
+        partitioned
+    })
+}
+
 /// rbrowser: the trimmed top-level rules of one balanced source; None when its braces do not close.
 fn rule_list(css: &str) -> Option<Vec<&str>> {
     let bounds = top_level_rule_boundaries(css);
@@ -3800,9 +3874,19 @@ impl StylesheetCache {
             old.sources
         });
         let sheet = Arc::new(continued.unwrap_or_else(|| {
-            let mut sheet = Stylesheet::parse_for_viewport_and_media(tree, &[], viewport, media_type);
-            sheet.append_sources(tree, sources, viewport, media_type, &mut continuation);
-            sheet
+            let parse = |continuation: &mut ParseContinuation| {
+                let mut sheet = Stylesheet::parse_for_viewport_and_media(tree, &[], viewport, media_type);
+                sheet.append_sources(tree, sources, viewport, media_type, continuation);
+                sheet
+            };
+            self.full_parses += 1;
+            // A page parsed in full only once keeps no copy of its rule texts.
+            let bytes = sources.iter().map(String::len).sum::<usize>();
+            if self.full_parses > 1 && bytes <= MAX_STYLESHEET_CACHE_SOURCE_BYTES {
+                with_rule_text_memo(tree.is_quirks(), &mut self.rule_text_memo, || parse(&mut continuation))
+            } else {
+                parse(&mut continuation)
+            }
         }));
         let source_bytes = sources
             .iter()
@@ -4329,7 +4413,7 @@ impl Stylesheet {
                     order += 1;
                     continue;
                 }
-                let Some(sel) = tree.compile_rule_selector(&selector) else {
+                let Some(sel) = memo_compile_rule_selector(tree, &selector) else {
                     if selector_requires_conservative_tracking(&selector) {
                         note_selector_for_invalidation(
                             &mut sheet.invalidation_map,
@@ -4350,10 +4434,8 @@ impl Stylesheet {
                     &decls,
                     order,
                 );
-                let (normal_decls, important_decls) = crate::style::partition_declarations(&decls);
+                let (normal_decls, important_decls, normal_flags, important_flags) = memo_partition_declarations(&decls);
                 let specificity = sel.specificity();
-                let normal_flags = declaration_stream_flags(&normal_decls);
-                let important_flags = declaration_stream_flags(&important_decls);
                 let idx = sheet.rules.len();
                 if sel.matches_featureless_host() {
                     sheet.host_rules.push(idx);
@@ -9332,6 +9414,27 @@ mod tests {
             Some((".a{content:\"}\"}", ".a{content:\"}}\"}")));
         assert_eq!(changed_rule_region(".a{", ".a{x:1}"), None);
         assert_eq!(changed_rule_region(".a{x:1}", ".n{y:2}\n.a{x:1}"), Some(("", ".n{y:2}\n")));
+    }
+
+    #[test]
+    fn repeated_full_parses_reuse_rule_texts_only_in_the_same_quirks_mode() {
+        let standards = obscura_dom::parse_html("<!doctype html><div class=a><p class=b>x</p></div>");
+        let quirks = obscura_dom::parse_html("<div class=a><p class=b>x</p></div>");
+        let sources = |lead: &str| vec![format!("{lead}.A .b{{color:red}}.q{{margin:1px !important;color:blue}}")];
+        let mut cache = StylesheetCache::default();
+        for (n, lead) in [".x{}", ".y{}", ".x{}"].into_iter().enumerate() {
+            let (sheet, _) = cache.get_or_parse(&standards, &sources(lead), (800.0, 600.0), CssMediaType::Screen);
+            let cold = Stylesheet::parse_for_viewport_and_media(&standards, &sources(lead), (800.0, 600.0), CssMediaType::Screen);
+            for (memo, cold) in sheet.rules.iter().zip(&cold.rules) {
+                assert_eq!((&memo.normal_decls, &memo.important_decls, memo.specificity, memo.order),
+                    (&cold.normal_decls, &cold.important_decls, cold.specificity, cold.order), "parse {n}");
+            }
+        }
+        assert!(cache.rule_text_memo.as_ref().is_some_and(|(selectors, _, _)| selectors.contains_key(".A .b")));
+        // Quirks mode compiles the ancestor hashes of `.A` case-insensitively.
+        let (sheet, _) = cache.get_or_parse(&quirks, &sources(".y{}"), (800.0, 600.0), CssMediaType::Screen);
+        let p = quirks.query_selector("p").unwrap().unwrap();
+        assert!(sheet.any_rule_matches(&quirks, &mut quirks.matcher(), p));
     }
 
     #[test]
