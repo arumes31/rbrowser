@@ -653,6 +653,10 @@ Every change is marked with an `rbrowser:` comment.
   inline content on one line, so one holding inline-blocks (Wikipedia's `ul.cslist` lists) was as wide as
   its max-content in any line or table cell; infobox rows ran far past the table. It now wraps at its
   available width unless `white-space` is `nowrap` or `pre`.
+- **Shrink-to-fit floats** (`dom.rs`, `vendor/taffy/src/compute/block.rs`): an auto-width float was
+  always laid out at its max-content width, so a lone float of text ran past its container on one line.
+  Both float paths (the escaping float wrapper and taffy's native float layout) now clamp it to the
+  available width, never below its min-content width.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

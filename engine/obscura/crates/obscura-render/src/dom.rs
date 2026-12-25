@@ -16479,10 +16479,12 @@ fn build_children_with_float_zone(
                     .map(|style| !establishes_block_formatting_context(style))
                     .unwrap_or(false);
             let row_float = if can_escape {
+                // rbrowser: the wrapper shrinks (never below the float's min-content), so an
+                // auto-width float is shrink-to-fit instead of always max-content wide.
                 let wrapper_style = taffy::Style {
                     display: taffy::style::Display::Block,
                     flex_grow: 0.0,
-                    flex_shrink: 0.0,
+                    flex_shrink: 1.0,
                     size: taffy::Size {
                         width: taffy::Dimension::auto(),
                         height: taffy::Dimension::length(0.0),
@@ -22052,6 +22054,26 @@ mod tests {
         assert!(list.height < 30.0, "nowrap keeps one line: {list:?}");
         let (_, button) = layout("", "<div id=t style=width:300px><a id=u style=display:inline-block><span style=display:inline-block;width:16px;height:16px></span> Sign in</a></div>");
         assert!(button.height < 30.0, "a short control keeps its max-content line: {button:?}");
+    }
+
+    #[test]
+    fn an_auto_width_float_shrinks_to_its_available_width() {
+        let words: String = (0..20).map(|i| format!("Item{i} ")).collect();
+        let float = |body: &str| {
+            let tree = parse_html(&format!(r#"<style>body{{margin:0;font-size:16px}}</style><div style="width:300px">{}</div>"#, body.replace("WORDS", &words)));
+            let laid = layout_dom(&tree, (800.0, 600.0));
+            laid.rects[&tree.get_element_by_id("f").unwrap()]
+        };
+        for body in [
+            "<div id=f style=float:left>WORDS</div>",
+            "<div id=f style=float:left>WORDS</div><p>after</p>",
+            "<div id=f style=float:right;margin-left:20px>WORDS</div><p>after</p>",
+        ] {
+            let rect = float(body);
+            assert!(rect.width <= 300.5 && rect.height > 30.0, "{body}: {rect:?}");
+        }
+        assert!(float("<div id=f style=float:left>Short</div><p>after</p>").width < 100.0, "short floats keep their max-content");
+        assert!(float("<div id=f style=float:left>Supercalifragilisticexpialidocious_is_one_long_word_here</div><p>x</p>").width > 300.0, "never below min-content");
     }
 
     #[test]

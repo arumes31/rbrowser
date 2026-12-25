@@ -824,7 +824,7 @@ fn perform_final_layout_on_in_flow_children(
             if let Some(float_direction) = item.float.float_direction() {
                 has_active_floats = true;
 
-                let item_layout = tree.perform_child_layout(
+                let mut item_layout = tree.perform_child_layout(
                     item.node_id,
                     Size::NONE,
                     parent_size,
@@ -833,6 +833,28 @@ fn perform_final_layout_on_in_flow_children(
                     SizingMode::InherentSize,
                     Line::TRUE,
                 );
+                // rbrowser: an auto-width float is shrink-to-fit,
+                // max(min-content, min(max-content, available)), not always max-content wide.
+                let float_available = (container_inner_width - item_non_auto_x_margin_sum).max(0.0);
+                if item.size.width.is_none() && item_layout.size.width > float_available + 0.5 {
+                    let min_content = tree.measure_child_size(
+                        item.node_id,
+                        Size::NONE,
+                        parent_size,
+                        Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
+                        SizingMode::InherentSize,
+                        crate::AbsoluteAxis::Horizontal,
+                        Line::TRUE,
+                    );
+                    item_layout = tree.perform_child_layout(
+                        item.node_id,
+                        Size { width: Some(float_available.max(min_content)), height: None },
+                        parent_size,
+                        Size::MAX_CONTENT,
+                        SizingMode::InherentSize,
+                        Line::TRUE,
+                    );
+                }
                 let margin_box = item_layout.size + item_non_auto_margin.sum_axes();
 
                 let mut location =
