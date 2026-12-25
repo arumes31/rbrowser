@@ -4836,6 +4836,7 @@ fn paint_laid_dom_scrolled(
     print_economy: bool,
     canvas_background: Option<CanvasBackground>,
 ) -> Option<Pixmap> {
+    let _surface_buffers = SurfaceBufferScope::enter();
     let scroll_state = match resolved_scroll {
         Some(resolved) => ScrollPaintState::from_resolved(
             tree,
@@ -5482,7 +5483,7 @@ fn paint_laid_dom_scrolled(
             // Opacity is applied to the finished stacking context, never to
             // each primitive. Otherwise two opaque overlapping children at
             // opacity:.5 incorrectly become .75 alpha in their overlap.
-            let layer = Pixmap::new(pixmap.width(), pixmap.height())?;
+            let layer = surface_pixmap(pixmap.width(), pixmap.height())?;
             let layer = paint_laid_dom_scrolled(
                 tree,
                 viewport,
@@ -5512,6 +5513,7 @@ fn paint_laid_dom_scrolled(
                 canvas_background,
             )?;
             composite_group_layer(&mut pixmap, &layer, own_opacity);
+            recycle_surface_buffer(layer.take());
             continue;
         }
 
@@ -6445,6 +6447,7 @@ fn paint_laid_dom_scrolled(
         );
     }
 
+    recycle_overflow_masks(&mut overflow_mask_cache);
     Some(pixmap)
 }
 
@@ -11824,7 +11827,7 @@ fn svg_absolute_length(value: &str) -> Option<f32> {
 /// A full-pixmap clip mask admitting only the pixels inside `rect`, used to
 /// crop an `object-fit: cover|none` image to its element box.
 fn box_clip_mask(pw: u32, ph: u32, rect: &crate::Rect) -> Option<tiny_skia::Mask> {
-    let mut mask = tiny_skia::Mask::new(pw, ph)?;
+    let mut mask = surface_mask(pw, ph)?;
     let r = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)?;
     // rbrowser: anti-aliased path filling costs ~0.5 M cycles for a
     // viewport-sized clip, and pages build hundreds of clip masks per frame.
@@ -11948,13 +11951,91 @@ fn cached_overflow_clip_mask(
     // into an unbounded surface-sized memory cache. DOM traversal is locally
     // ordered, so clearing at the bound retains the useful descendant burst.
     if cache.len() >= MAX_OVERFLOW_CLIP_MASK_CACHE_ENTRIES {
-        cache.clear();
+        recycle_overflow_masks(cache);
     }
     // `clip_scope_root` can synthesize a temporary rounded chain. Keeping its
     // root Arc alongside the pointer-based key prevents allocator reuse from
     // making a later, different chain alias this entry during the same paint.
     cache.insert(key, (clip.rounded_chain().cloned(), Arc::clone(&mask)));
     Some(mask)
+}
+
+fn recycle_overflow_masks(cache: &mut OverflowClipMaskCache) {
+    for (_, (_, mask)) in cache.drain() {
+        if let Ok(mask) = Arc::try_unwrap(mask) {
+            recycle_surface_buffer(mask.take());
+        }
+    }
+}
+
+// rbrowser: a surface-sized buffer comes from the system allocator as fresh
+// pages, and zeroing them faults every page in: about 0.47 M cycles for a
+// 1280x720 mask, while pages build hundreds of clip masks per frame. Buffers
+// released during one paint are zeroed again and reused; the outermost paint
+// call frees them, so an idle tab keeps none. At most 16 MiB are kept, so a
+// 4K surface reuses masks but not its 33 MB layers.
+thread_local! {
+    static SURFACE_BUFFERS: std::cell::RefCell<(u32, Vec<Vec<u8>>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+const MAX_SURFACE_BUFFERS: usize = 4;
+const MAX_SURFACE_BUFFER_BYTES: usize = 16 << 20;
+
+struct SurfaceBufferScope;
+
+impl SurfaceBufferScope {
+    fn enter() -> Self {
+        SURFACE_BUFFERS.with_borrow_mut(|(depth, _)| *depth += 1);
+        Self
+    }
+}
+
+impl Drop for SurfaceBufferScope {
+    fn drop(&mut self) {
+        SURFACE_BUFFERS.with_borrow_mut(|(depth, buffers)| {
+            *depth -= 1;
+            if *depth == 0 {
+                buffers.clear();
+            }
+        });
+    }
+}
+
+fn recycle_surface_buffer(buffer: Vec<u8>) {
+    SURFACE_BUFFERS.with_borrow_mut(|(depth, buffers)| {
+        let kept: usize = buffers.iter().map(Vec::len).sum();
+        if *depth > 0
+            && buffers.len() < MAX_SURFACE_BUFFERS
+            && kept + buffer.len() <= MAX_SURFACE_BUFFER_BYTES
+        {
+            buffers.push(buffer);
+        }
+    });
+}
+
+fn zeroed_surface_buffer(len: usize) -> Option<Vec<u8>> {
+    let mut buffer = SURFACE_BUFFERS.with_borrow_mut(|(_, buffers)| {
+        let index = buffers.iter().position(|buffer| buffer.len() == len)?;
+        Some(buffers.swap_remove(index))
+    })?;
+    buffer.fill(0);
+    Some(buffer)
+}
+
+fn surface_mask(width: u32, height: u32) -> Option<tiny_skia::Mask> {
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    match zeroed_surface_buffer(width as usize * height as usize) {
+        Some(buffer) => tiny_skia::Mask::from_vec(buffer, size),
+        None => tiny_skia::Mask::new(width, height),
+    }
+}
+
+fn surface_pixmap(width: u32, height: u32) -> Option<Pixmap> {
+    let size = tiny_skia::IntSize::from_wh(width, height)?;
+    match zeroed_surface_buffer(width as usize * height as usize * 4) {
+        Some(buffer) => Pixmap::from_vec(buffer, size),
+        None => Pixmap::new(width, height),
+    }
 }
 
 fn intersect_clip_masks(
@@ -13302,6 +13383,34 @@ fn paint_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn surface_masks_reuse_released_buffers_only_inside_a_paint_and_start_empty() {
+        let outer = SurfaceBufferScope::enter();
+        let mut dirty = surface_mask(9, 7).unwrap();
+        dirty.data_mut().fill(200);
+        let address = dirty.data().as_ptr();
+        recycle_surface_buffer(dirty.take());
+        {
+            let _nested = SurfaceBufferScope::enter();
+            let reused = surface_mask(9, 7).unwrap();
+            assert_eq!(reused.data().as_ptr(), address);
+            assert!(reused.data().iter().all(|&alpha| alpha == 0));
+            recycle_surface_buffer(reused.take());
+        }
+        assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 1);
+        assert!(surface_mask(8, 7).unwrap().data().iter().all(|&alpha| alpha == 0));
+        let mut layer = surface_pixmap(3, 2).unwrap();
+        layer.fill(Color::from_rgba8(9, 8, 7, 255));
+        recycle_surface_buffer(layer.take());
+        assert!(surface_pixmap(3, 2).unwrap().data().iter().all(|&byte| byte == 0));
+        recycle_surface_buffer(vec![0; MAX_SURFACE_BUFFER_BYTES]);
+        assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 1);
+        drop(outer);
+        assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 0);
+        recycle_surface_buffer(vec![0; 63]);
+        assert_eq!(SURFACE_BUFFERS.with_borrow(|(_, buffers)| buffers.len()), 0);
+    }
 
     #[test]
     fn box_clip_masks_match_one_anti_aliased_rectangle_fill() {

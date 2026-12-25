@@ -321,6 +321,15 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Surface-sized paint buffers are reused within a paint** (`paint.rs` `surface_mask`,
+  `surface_pixmap`, `SurfaceBufferScope`): a clip mask is one byte per surface pixel and an opacity
+  layer four, and each came from the system allocator as fresh pages that zeroing faults in, about
+  0.47 M cycles per 1280x720 mask however small the clip (Twitch builds about 400 per frame, many of
+  them for 1x1 and 94x15 clips). Masks evicted from the overflow clip cache and composited opacity
+  layers hand their buffers back; the next one of the same size is zeroed and reused. At most 4
+  buffers and 16 MiB are kept, and only until the outermost paint call returns. Interleaved A/B on
+  saved pages, median of 10: Twitch 205-211 to 122-137 ms, YouTube, theverge.com and dell.com
+  unchanged within noise; frame hashes of all 10 saved pages unchanged.
 - **Rectangular clip masks set their inside directly** (`paint.rs` `box_clip_mask`): every
   overflow clip, and every box with a clip and no radius, rasterized its rectangle through
   tiny-skia's anti-aliased path filler, about 0.5 M cycles for a large clip, and a Twitch channel
