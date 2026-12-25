@@ -11826,11 +11826,42 @@ fn svg_absolute_length(value: &str) -> Option<f32> {
 fn box_clip_mask(pw: u32, ph: u32, rect: &crate::Rect) -> Option<tiny_skia::Mask> {
     let mut mask = tiny_skia::Mask::new(pw, ph)?;
     let r = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)?;
-    let mut pb = PathBuilder::new();
-    pb.push_rect(r);
-    let path = pb.finish()?;
-    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+    // rbrowser: anti-aliased path filling costs ~0.5 M cycles for a
+    // viewport-sized clip, and pages build hundreds of clip masks per frame.
+    // Whole pixels inside the rectangle are fully covered, so they are set
+    // directly; only the edge strips with partial coverage go through
+    // tiny-skia, giving the same mask as filling the whole rectangle.
+    let bounded = [r.left(), r.top(), r.right(), r.bottom()]
+        .iter()
+        .all(|edge| edge.abs() < 1.0e7);
+    let (ix0, iy0) = (r.left().ceil().max(0.0), r.top().ceil().max(0.0));
+    let (ix1, iy1) = (r.right().floor().min(pw as f32), r.bottom().floor().min(ph as f32));
+    if !bounded || ix1 <= ix0 || iy1 <= iy0 {
+        fill_mask_rect(&mut mask, r);
+        return Some(mask);
+    }
+    let (ix0, iy0, ix1, iy1) = (ix0 as usize, iy0 as usize, ix1 as usize, iy1 as usize);
+    for row in mask.data_mut().chunks_exact_mut(pw as usize).take(iy1).skip(iy0) {
+        row[ix0..ix1].fill(255);
+    }
+    let (ix0, iy0, ix1, iy1) = (ix0 as f32, iy0 as f32, ix1 as f32, iy1 as f32);
+    for strip in [
+        Rect::from_ltrb(r.left(), r.top(), r.right(), iy0),
+        Rect::from_ltrb(r.left(), iy1, r.right(), r.bottom()),
+        Rect::from_ltrb(r.left(), iy0, ix0, iy1),
+        Rect::from_ltrb(ix1, iy0, r.right(), iy1),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        fill_mask_rect(&mut mask, strip);
+    }
     Some(mask)
+}
+
+fn fill_mask_rect(mask: &mut tiny_skia::Mask, rect: Rect) {
+    let path = PathBuilder::from_rect(rect);
+    mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
 }
 
 /// Rasterize the complete inherited overflow clip chain. Rectangular axis
@@ -13271,6 +13302,48 @@ fn paint_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn box_clip_masks_match_one_anti_aliased_rectangle_fill() {
+        let reference = |pw: u32, ph: u32, rect: &crate::Rect| {
+            let mut mask = tiny_skia::Mask::new(pw, ph)?;
+            let r = Rect::from_xywh(rect.x, rect.y, rect.width, rect.height)?;
+            mask.fill_path(&PathBuilder::from_rect(r), FillRule::Winding, true, Transform::identity());
+            Some(mask)
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |scale: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let unit = (seed >> 40) as f32 / (1u64 << 24) as f32;
+            // Every fourth coordinate lands on a whole or half pixel.
+            match seed % 4 {
+                0 => (unit * scale).round(),
+                1 => (unit * scale * 2.0).round() / 2.0,
+                _ => unit * scale,
+            }
+        };
+        let (pw, ph) = (67, 41);
+        let mut compared = 0;
+        for _ in 0..20_000 {
+            let rect = crate::Rect {
+                x: next(90.0) - 15.0,
+                y: next(60.0) - 10.0,
+                width: next(80.0),
+                height: next(50.0),
+            };
+            let (old, new) = (reference(pw, ph, &rect), box_clip_mask(pw, ph, &rect));
+            assert_eq!(old.is_some(), new.is_some(), "{rect:?}");
+            if let (Some(old), Some(new)) = (old, new) {
+                assert!(old.data() == new.data(), "{rect:?}");
+                compared += 1;
+            }
+        }
+        assert!(compared > 15_000);
+        let whole = box_clip_mask(pw, ph, &crate::Rect { x: 3.0, y: 2.0, width: 10.0, height: 5.0 }).unwrap();
+        assert_eq!(whole.data().iter().filter(|&&a| a == 255).count(), 50);
+    }
 
     #[test]
     fn group_layers_composite_only_where_they_painted_with_the_same_pixels() {

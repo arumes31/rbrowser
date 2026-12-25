@@ -321,6 +321,16 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Rectangular clip masks set their inside directly** (`paint.rs` `box_clip_mask`): every
+  overflow clip, and every box with a clip and no radius, rasterized its rectangle through
+  tiny-skia's anti-aliased path filler, about 0.5 M cycles for a large clip, and a Twitch channel
+  page builds about 300 such masks per frame (114 different clips, so a bigger cache would not
+  help). Whole pixels inside the rectangle are now set to full coverage directly, and only the four
+  edge strips with partial coverage are filled by tiny-skia. A test compares 20,000 random
+  rectangles, fractional, half- and whole-pixel, partly off the surface, against one fill of the
+  whole rectangle. Median paint of saved pages at 1280x720, before both paint changes and now:
+  Twitch 356 to 202 ms, YouTube 191 to 81, theverge.com 493 to 341, dell.com 183 to 109, with
+  unchanged frame hashes on all 10 pages.
 - **Opacity groups composite only where they painted** (`paint.rs` `composite_group_layer`):
   an element with `opacity < 1` paints into a viewport-sized layer, and `draw_pixmap` blended the
   whole layer back in tiny-skia's float pipeline, about 20 M cycles at 1280x720 however small the
