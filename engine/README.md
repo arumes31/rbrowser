@@ -621,6 +621,10 @@ Every change is marked with an `rbrowser:` comment.
   matched its tree's rules without a current host, so `:host(.open) slot` or
   `:host(:not([loaded])) slot { display: none }` never matched and closed web-component menus
   (MDN's theme and language pickers) stayed open.
+- **Pseudo-elements have their own visibility and opacity** (`dom.rs`): `::before`/`::after` copied the
+  host's invisibility and ignored their own `visibility: hidden` or `opacity: 0`. Labels that reserve
+  their bold width with a hidden `::before { content: attr(data-content) }` (GitHub's tabs) drew
+  twice. A hidden pseudo keeps its space and its text is drawn transparent.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

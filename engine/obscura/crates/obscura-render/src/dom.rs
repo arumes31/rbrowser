@@ -1087,11 +1087,11 @@ impl DomLayout {
             style.computed_visibility_hidden = visibility_hidden;
             let opacity_zero = parent_state.1 || style.opacity.is_some_and(|value| value <= 0.0);
             style.effectively_invisible = visibility_hidden || opacity_zero;
-            if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
-                pseudo.effectively_invisible = style.effectively_invisible;
-            }
-            if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
-                pseudo.effectively_invisible = style.effectively_invisible;
+            for pseudo in [style.before_pseudo.as_deref_mut(), style.after_pseudo.as_deref_mut()].into_iter().flatten() {
+                pseudo.computed_visibility_hidden = pseudo.visibility_hidden.unwrap_or(visibility_hidden);
+                pseudo.effectively_invisible = pseudo.computed_visibility_hidden
+                    || opacity_zero
+                    || pseudo.opacity.is_some_and(|value| value <= 0.0);
             }
             inherited.insert(id, (visibility_hidden, opacity_zero));
         }
@@ -6856,7 +6856,8 @@ fn layout_dom_once(
                 let host_italic = style.font_style_italic;
                 let host_text_align = style.text_align;
                 let host_text_indent = style.text_indent;
-                let host_invisible = style.effectively_invisible;
+                let host_hidden = style.computed_visibility_hidden;
+                let host_zero_opacity = inh.has_zero_opacity;
                 let host_display = style.display;
                 let host_direction = style.direction.unwrap_or(taffy::Direction::Ltr);
                 let host_display_contents = style.display_contents;
@@ -7094,7 +7095,12 @@ fn layout_dom_once(
                     } else if let Some(indent) = pseudo.text_indent {
                         pseudo.text_indent = Some(indent.resolve(pseudo_em, root_fs, vw, vh));
                     }
-                    pseudo.effectively_invisible = host_invisible;
+                    // rbrowser: a pseudo has its own `visibility` and `opacity` (`::before { visibility: hidden }`
+                    // reserves bold label widths on GitHub and was painted).
+                    pseudo.computed_visibility_hidden = pseudo.visibility_hidden.unwrap_or(host_hidden);
+                    pseudo.effectively_invisible = pseudo.computed_visibility_hidden
+                        || host_zero_opacity
+                        || pseudo.opacity.is_some_and(|value| value <= 0.0);
                 };
                 if let Some(pseudo) = style.before_pseudo.as_deref_mut() {
                     settle_pseudo(pseudo);
@@ -11455,6 +11461,15 @@ fn build_in_flow_pseudo(
     {
         return None;
     }
+    // rbrowser: generated text is registered under the host, whose paint does not see the
+    // pseudo's own visibility; a hidden pseudo keeps its space and draws its text transparent.
+    let transparent;
+    let pseudo = if pseudo.effectively_invisible && pseudo.before_content.is_some() {
+        transparent = crate::LayoutStyle { color: Some([0, 0, 0, 0]), ..pseudo.clone() };
+        &transparent
+    } else {
+        pseudo
+    };
     let content = pseudo.before_content.as_deref();
     if !pseudo_requires_generated_box(pseudo, content) {
         let leaves =

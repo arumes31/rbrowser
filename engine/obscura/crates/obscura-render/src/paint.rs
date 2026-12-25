@@ -17495,6 +17495,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pseudo_with_its_own_visibility_hidden_paints_nothing() {
+        let page = |rule: &str| {
+            let tree = parse_html(&format!(r#"<html><head><style>body {{ margin:0; font-size:20px }} {rule}</style></head><body><a class=u><span data-content="Issues">Issues</span></a></body></html>"#));
+            let pixmap = paint_dom(&tree, (300.0, 60.0), None).expect("pixmap");
+            pixmap.pixels().iter().filter(|px| px.red() < 128).count()
+        };
+        let plain = page("");
+        assert!(plain > 0);
+        let reserve = ".u [data-content]:before { content:attr(data-content); font-weight:600; height:0; display:block;";
+        let transparent = page(&format!("{reserve} color:transparent }}"));
+        assert!(transparent < plain * 2);
+        assert_eq!(page(&format!("{reserve} visibility:hidden }}")), transparent, "the hidden pseudo keeps its space and draws nothing");
+        assert_eq!(page(&format!(".u {{ visibility:hidden }} {reserve} visibility:visible }} .u span {{ color:transparent }}")), page(&format!("{reserve} }} .u span {{ color:transparent }}")), "a visible pseudo in a hidden host draws");
+        assert!(page(".u [data-content]:before { content:attr(data-content) }") > plain, "a visible pseudo draws");
+        assert_eq!(page(&format!("{reserve} opacity:0 }}")), transparent);
+    }
+
+    #[test]
     fn paints_positioned_empty_pseudo_background_box() {
         let tree = parse_html(
             r#"<html><head><style>
