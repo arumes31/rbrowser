@@ -73,6 +73,30 @@ fn text_width(
         + word_spacing_advance(text, word_spacing)
 }
 
+// rbrowser: native control labels were measured in the bundled fonts, so a web font wider than
+// them wrapped the label (MDN's "English (US)" button).
+#[cfg_attr(not(feature = "paint"), allow(unused_variables))]
+fn control_label_width(
+    engine: &mut crate::inline::TextEngine,
+    text: &str,
+    style: &crate::LayoutStyle,
+    size: f32,
+    is_bold: bool,
+) -> f32 {
+    #[cfg(feature = "paint")]
+    if let Some(width) = engine.max_content_text_width(text, style) {
+        return width;
+    }
+    text_width(
+        text,
+        size,
+        is_bold,
+        style.font_family.as_deref(),
+        style.letter_spacing.unwrap_or(0.0),
+        style.word_spacing.unwrap_or(0.0),
+    )
+}
+
 #[derive(Default)]
 struct NativeButtonIntrinsicContent {
     text: String,
@@ -7236,14 +7260,7 @@ fn layout_dom_once(
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let mut content_width = text_width(
-                    &label,
-                    font_size,
-                    bold,
-                    style.font_family.as_deref(),
-                    style.letter_spacing.unwrap_or(0.0),
-                    style.word_spacing.unwrap_or(0.0),
-                );
+                let mut content_width = control_label_width(&mut engine, &label, style, font_size, bold);
                 content_width += intrinsic_content
                     .map(|content| content.atomic_width)
                     .unwrap_or(0.0);
@@ -7306,16 +7323,7 @@ fn layout_dom_once(
                 let bold = crate::style::used_font_weight(style) >= 600;
                 let label_width = option_labels
                     .iter()
-                    .map(|label| {
-                        text_width(
-                            label,
-                            font_size,
-                            bold,
-                            style.font_family.as_deref(),
-                            style.letter_spacing.unwrap_or(0.0),
-                            style.word_spacing.unwrap_or(0.0),
-                        )
-                    })
+                    .map(|label| control_label_width(&mut engine, label, style, font_size, bold))
                     .fold(0.0f32, f32::max);
                 let horizontal_edges = style.padding.left
                     + style.padding.right
@@ -23859,6 +23867,41 @@ mod tests {
     /// comparison sees the same fallback face on both sides and finds the two
     /// widths equal. Gating only the field access would leave an assertion
     /// that compiles and then fails.
+    #[cfg(feature = "paint")]
+    #[test]
+    fn a_button_label_is_measured_in_its_loaded_webfont() {
+        let tree = parse_html(
+            r#"<style>
+                body { margin:0; font: 40px Fixture, sans-serif }
+                .bar { display:flex; justify-content:end }
+                button { display:flex; padding:0; border:none; font: inherit }
+                select { font: inherit }
+            </style>
+            <div class="bar"><button><span id="label">iiii iiii</span></button></div>
+            <div><span id="free" style="display:inline-block;white-space:nowrap">iiii iiii</span></div>
+            <select id="pick"><option>iiii iiii</option></select>
+            <select id="pick-fallback" style="font-family:sans-serif"><option>iiii iiii</option></select>"#,
+        );
+        let layout = layout_dom_with_web_fonts(
+            &tree,
+            (800.0, 300.0),
+            &HashMap::new(),
+            &[crate::inline::WebFont {
+                data: std::sync::Arc::new(
+                    include_bytes!("../assets/liberation-mono.ttf").to_vec(),
+                ),
+                family: Some("Fixture".to_string()),
+                weight: Some((400, 400)),
+                italic: Some(false),
+            }],
+        );
+        let rect = |id: &str| layout.rects[&tree.get_element_by_id(id).unwrap()];
+        let (label, free) = (rect("label"), rect("free"));
+        assert!((label.width - free.width).abs() < 1.0, "{label:?} vs {free:?}");
+        assert!(label.height < free.height * 1.5, "the label stays on one line: {label:?}");
+        assert_ne!(rect("pick").width, rect("pick-fallback").width, "select options use the web font too");
+    }
+
     #[cfg(feature = "paint")]
     #[test]
     fn generated_pseudo_content_shapes_with_the_loaded_webfont() {

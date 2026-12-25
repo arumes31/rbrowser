@@ -1836,6 +1836,16 @@ impl TextEngine {
     /// weight selection, transformations, and glyph rasterizer as an ordinary
     /// inline formatting context. The caller measures/finalizes/paints the
     /// returned item immediately against the pseudo's resolved content box.
+    /// rbrowser: one-line max-content width of `text` in the font `style` resolves to, web fonts
+    /// included, without leaving an item behind.
+    pub(crate) fn max_content_text_width(&mut self, text: &str, style: &LayoutStyle) -> Option<f32> {
+        let len = self.items.len();
+        let idx = self.push_generated_text(text, style)?;
+        let width = self.measure(idx, None).0;
+        self.items.truncate(len);
+        Some(width)
+    }
+
     pub(crate) fn push_generated_text(&mut self, text: &str, style: &LayoutStyle) -> Option<usize> {
         let mut collector = Collector::new();
         let font = resolve_loaded_font(
