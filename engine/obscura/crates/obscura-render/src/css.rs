@@ -7255,6 +7255,14 @@ fn parse_generated_content_items(
     while !rest.is_empty() {
         rest = rest.trim_start();
         let first = rest.chars().next()?;
+        // rbrowser: `content: "x" / "alt"`: the text after the slash is only for accessibility.
+        // shortcut: the alternative text is not validated.
+        if first == '/' {
+            if items.is_empty() {
+                return None;
+            }
+            break;
+        }
         if matches!(first, '"' | '\'') {
             let (raw, tail) = take_css_quoted(rest)?;
             items.push(crate::GeneratedContentItem::Text(unescape_css_string(raw)));
@@ -10377,6 +10385,16 @@ mod tests {
             extract_content(r#"content:"fallback";content:none"#, &tree, cta),
             Some(None)
         );
+    }
+
+    #[test]
+    fn generated_content_drops_the_alternative_text_after_a_slash() {
+        let tree = obscura_dom::parse_html(r#"<a id="a" data-x="X"></a>"#);
+        let a = tree.query_selector("#a").unwrap().unwrap();
+        let text = |value: &str| crate::GeneratedContentItem::Text(value.to_string());
+        assert_eq!(extract_content(r#"content:"\200b" / " (external)""#, &tree, a), Some(Some(vec![text("\u{200b}")])));
+        assert_eq!(extract_content(r#"content:attr(data-x) "!"/attr(data-x)"#, &tree, a), Some(Some(vec![text("X"), text("!")])));
+        assert_eq!(extract_content(r#"content:"kept";content:/ "alt""#, &tree, a), Some(Some(vec![text("kept")])));
     }
 
     #[test]

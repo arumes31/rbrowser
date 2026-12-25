@@ -5869,19 +5869,35 @@ fn paint_laid_dom_scrolled(
             };
             let positioned_pseudo_overflow_clip =
                 scroll_state.descendant_overflow_clip_for(laid, nid);
-            for pseudo in [
-                style.before_pseudo.as_deref(),
-                style.after_pseudo.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for (pseudo, after) in [
+                (style.before_pseudo.as_deref(), false),
+                (style.after_pseudo.as_deref(), true),
+            ] {
+                let Some(pseudo) = pseudo else { continue };
+                // rbrowser: the static position of an inset-less absolute pseudo of an inline host is
+                // where it would flow: ::before at the first line's content start, ::after at the last
+                // line's content end (MDN's external-link icons sat on the link text).
+                // shortcut: block hosts keep their border-box corner.
+                let inline_static = (style.display == crate::Display::Inline && !style.is_inline_block)
+                    .then(|| laid.inline_fragments.get(&nid))
+                    .flatten()
+                    .and_then(|fragments| if after { fragments.last() } else { fragments.first() })
+                    .map(|fragment| crate::Rect {
+                        x: fragment.x + ox + if after {
+                            fragment.width - style.padding.right - style.border.right
+                        } else {
+                            style.padding.left + style.border.left
+                        },
+                        y: fragment.y + oy + style.padding.top + style.border.top,
+                        width: 0.0,
+                        height: 0.0,
+                    });
                 paint_positioned_pseudo(
                     &mut laid.text_engine,
                     &mut pixmap,
                     pseudo,
                     &positioned_pseudo_containing_block,
-                    &rect,
+                    inline_static.as_ref().unwrap_or(&rect),
                     viewport,
                     root_font_size,
                     scroll_state.surface_extent.unwrap_or(viewport),
@@ -17492,6 +17508,25 @@ mod tests {
         assert_eq!(image.width, 112.0);
         assert_eq!(image.height, 28.0);
         assert_eq!(image.y, 16.0);
+    }
+
+    #[test]
+    fn an_inset_less_absolute_pseudo_of_an_inline_sits_where_it_would_flow() {
+        // shortcut: inlines with pseudos do not wrap across lines yet, so only one line is checked.
+        let ink = |css: &str, width: f32| {
+            let tree = parse_html(&format!(r#"<html><head><style>body {{ margin:0; font-size:20px }} .e {{ position:relative; padding-right:18px }} {css}</style></head><body><div style="width:{width}px">Before <a class=e>link text</a> after</div></body></html>"#));
+            let laid = crate::dom::layout_dom(&tree, (400.0, 80.0));
+            let link = laid.rects[&tree.query_selector(".e").unwrap().unwrap()];
+            let pixmap = paint_dom(&tree, (400.0, 80.0), None).expect("pixmap");
+            let red = |x: u32, y: u32| { let p = pixmap.pixel(x, y).unwrap(); p.red() > 200 && p.green() < 60 };
+            let x = (0..400u32).find(|x| (0..80u32).any(|y| red(*x, y)));
+            (link, x)
+        };
+        let shape = "content:'\\200b'; position:absolute; width:16px; height:16px; background:#f00";
+        let (link, x) = ink(&format!(".e::after {{ {shape} }}"), 400.0);
+        assert_eq!(x, Some((link.x + link.width - 18.0) as u32), "::after follows the text, before the end padding");
+        let (link, x) = ink(&format!(".e::before {{ {shape} }}"), 400.0);
+        assert_eq!(x, Some(link.x as u32));
     }
 
     #[test]

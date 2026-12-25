@@ -635,6 +635,11 @@ Every change is marked with an `rbrowser:` comment.
   every component and the next update rendered a second copy (MDN drew its language button twice).
   `attachShadow()` on a host with a declarative root now returns that root emptied, once, as the DOM
   standard says, instead of throwing.
+- **Generated content alt text and the static position of absolute pseudos** (`css.rs`, `paint.rs`):
+  `content: "x" / "alt"` dropped the whole declaration; the text after the slash is now ignored as
+  accessibility-only. An absolute `::before`/`::after` without insets on an inline host sits at the start
+  of its first or the end of its last line fragment instead of the host's corner (MDN's external-link
+  icons covered the link text).
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a
