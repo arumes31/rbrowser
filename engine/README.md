@@ -329,27 +329,29 @@ Every change is marked with an `rbrowser:` comment.
   layers hand their buffers back with the rows they wrote (a clip mask its clip rows, a layer its
   painted rows), and the next buffer of the same size zeroes only those rows: zeroing a whole cold
   1280x720 mask costs about 0.3 M cycles, as much as a fresh one. At most 4
-  buffers and 16 MiB are kept, and only until the outermost paint call returns. Interleaved A/B on
-  saved pages, median of 10: Twitch 205-211 to 122-137 ms, YouTube, theverge.com and dell.com
-  unchanged within noise; frame hashes of all 10 saved pages unchanged.
+  buffers and 16 MiB are kept, and only until the outermost paint call returns. Paint thread
+  cycles per frame of saved 1280x720 pages (fastest of 10, two interleaved rounds), before, with
+  reuse, and with row-only zeroing: Twitch 413-427 M, 254-301 M, 229-258 M; a Nova page 167-182 M,
+  108-112 M, 97-101 M; YouTube 169-181 M unchanged by reuse, then 149-156 M; dell.com and
+  theverge.com unchanged. Frame hashes of 10 saved pages unchanged.
 - **Rectangular clip masks set their inside directly** (`paint.rs` `box_clip_mask`): every
   overflow clip, and every box with a clip and no radius, rasterized its rectangle through
-  tiny-skia's anti-aliased path filler, about 0.5 M cycles for a large clip, and a Twitch channel
-  page builds about 300 such masks per frame (114 different clips, so a bigger cache would not
-  help). Whole pixels inside the rectangle are now set to full coverage directly, and only the four
-  edge strips with partial coverage are filled by tiny-skia. A test compares 20,000 random
-  rectangles, fractional, half- and whole-pixel, partly off the surface, against one fill of the
-  whole rectangle. Median paint of saved pages at 1280x720, before both paint changes and now:
-  Twitch 356 to 202 ms, YouTube 191 to 81, theverge.com 493 to 341, dell.com 183 to 109, with
-  unchanged frame hashes on all 10 pages.
+  tiny-skia's anti-aliased path filler, about 0.56 M cycles for a 1000x500 clip on a 1280x720
+  surface (0.08 M now). Whole pixels inside the rectangle are now set to full coverage directly,
+  and only the four edge strips with partial coverage are filled by tiny-skia. A test compares
+  20,000 random rectangles, fractional, half- and whole-pixel, partly off the surface, against one
+  fill of the whole rectangle. On five saved pages (Twitch, YouTube, dell.com, theverge.com, a Nova
+  page) the change is within noise: their clips are small, and the mask cost there was allocation
+  (next entry). Frame hashes of 10 saved pages unchanged.
 - **Opacity groups composite only where they painted** (`paint.rs` `composite_group_layer`):
   an element with `opacity < 1` paints into a viewport-sized layer, and `draw_pixmap` blended the
   whole layer back in tiny-skia's float pipeline, about 20 M cycles at 1280x720 however small the
   group (a button, a tooltip, or nothing at all). Only the rectangle holding its non-transparent
   pixels is blended now, and an empty group is skipped; outside it the layer is transparent, so the
-  pixels are the same. A saved YouTube watch page paints in 92 instead of 191 ms (median of 8 at
-  1280x720), theverge.com in 394 instead of 493 ms; the frame hashes of 10 saved pages are
-  unchanged. A unit test compares against `draw_pixmap` of the whole layer on a translucent base.
+  pixels are the same. Paint thread cycles per frame of a saved YouTube watch page at 1280x720
+  (fastest of 10, two interleaved rounds): 274-284 M to 171-181 M; Twitch, dell.com, theverge.com
+  and a Nova page within noise. The frame hashes of 10 saved pages are unchanged. A unit test
+  compares against `draw_pixmap` of the whole layer on a translucent base.
 - **Font caches outlive one layout** (`inline.rs` `FONT_CACHE_POOL`, `vendor/cosmic-text`
   `FontSystem::take_caches`): every layout builds a new `TextEngine` and with it a new
   `FontSystem`, so every layout loaded its fonts, matched every font request and shaped every text
