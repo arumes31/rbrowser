@@ -10760,7 +10760,8 @@ fn paint_positioned_pseudo(
     image_cache: &mut RenderResourceCache,
     raster_scale: f32,
 ) {
-    if style.position != Some(taffy::Position::Absolute) {
+    // rbrowser: hidden absolute pseudos (MDN's heading "#" until hover) were painted.
+    if style.position != Some(taffy::Position::Absolute) || style.effectively_invisible {
         return;
     }
     let em = style.font_size.unwrap_or(16.0);
@@ -17527,6 +17528,7 @@ mod tests {
         assert_eq!(x, Some((link.x + link.width - 18.0) as u32), "::after follows the text, before the end padding");
         let (link, x) = ink(&format!(".e::before {{ {shape} }}"), 400.0);
         assert_eq!(x, Some(link.x as u32));
+        assert_eq!(ink(&format!(".e::after {{ {shape}; visibility:hidden }}"), 400.0).1, None, "a hidden one paints nothing");
     }
 
     #[test]
