@@ -1275,6 +1275,7 @@ fn fetch_max_body_bytes() -> usize {
 async fn read_body_capped(
     mut response: reqwest::Response,
     max: usize,
+    stream: obscura_net::client::BodyStreamSlot,
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     if let Some(len) = response.content_length() {
         if len > max as u64 {
@@ -1283,20 +1284,20 @@ async fn read_body_capped(
             )));
         }
     }
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf = obscura_net::client::StreamingSink(stream);
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| deno_error::JsErrorBox::generic(e.to_string()))?
     {
-        if buf.len() + chunk.len() > max {
+        if buf.kept_len() + chunk.len() > max {
             return Err(deno_error::JsErrorBox::generic(format!(
                 "response body exceeds the maximum of {max} bytes"
             )));
         }
-        buf.extend_from_slice(&chunk);
+        buf.push_chunk(&chunk);
     }
-    Ok(buf)
+    Ok(buf.take_kept())
 }
 
 /// rbrowser: script fetches run on their own threads. The page thread also runs V8, layout
@@ -1568,6 +1569,42 @@ struct FetchBodyResource {
     body: RefCell<Option<AsyncResult<Vec<u8>>>>,
     cancel: Rc<CancelHandle>,
     opaque: bool,
+    stream: obscura_net::client::BodyStreamSlot,
+}
+
+/// rbrowser: the chunks of a body read through `Response.body` (op_fetch_body_stream).
+struct FetchChunkResource {
+    rx: RefCell<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    cancel: Rc<CancelHandle>,
+}
+
+impl Resource for FetchChunkResource {
+    fn close(self: Rc<Self>) { self.cancel.cancel(); }
+}
+
+/// rbrowser: from now on the body's chunks go to the returned resource as they arrive
+/// (0: the read is already over, or the body is opaque; use op_fetch_body). shortcut: a
+/// streamed body reaches network events and response callbacks only as what arrived before
+/// this call, usually nothing; keeping a copy would hold endless streams in memory.
+#[op2(fast)]
+#[smi]
+fn op_fetch_body_stream(state: &mut OpState, #[smi] rid: u32) -> u32 {
+    let Ok(resource) = state.resource_table.get::<FetchBodyResource>(rid) else { return 0 };
+    if resource.opaque {
+        return 0;
+    }
+    let Some(rx) = resource.stream.lock().ok().and_then(|mut stream| stream.start_streaming()) else { return 0 };
+    state.resource_table.add(FetchChunkResource { rx: RefCell::new(rx), cancel: CancelHandle::new_rc() })
+}
+
+/// rbrowser: the next chunk of a streamed body; empty once the read is over or the resource is
+/// closed (op_fetch_body then says whether the read failed).
+#[op2]
+#[buffer]
+async fn op_fetch_body_chunk(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Vec<u8> {
+    let Ok(resource) = state.borrow().resource_table.get::<FetchChunkResource>(rid) else { return Vec::new() };
+    let Ok(mut rx) = resource.rx.try_borrow_mut() else { return Vec::new() };
+    rx.recv().or_cancel(resource.cancel.clone()).await.ok().flatten().unwrap_or_default()
 }
 
 impl Resource for FetchBodyResource {
@@ -1652,6 +1689,7 @@ async fn fetch_body_result(
     body: AsyncResult<Vec<u8>>,
     internal_load: bool,
     cancel: Option<Rc<CancelHandle>>,
+    stream: obscura_net::client::BodyStreamSlot,
 ) -> Result<String, deno_error::JsErrorBox> {
     if internal_load {
         let bytes = body.await?;
@@ -1661,6 +1699,7 @@ async fn fetch_body_result(
         let rid = state.borrow_mut().resource_table.add(FetchBodyResource {
             body: RefCell::new(Some(body)), cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
             opaque: metadata["opaque"].as_bool().unwrap_or(false),
+            stream,
         });
         metadata["bodyRid"] = serde_json::json!(rid);
     }
@@ -5884,10 +5923,12 @@ async fn fetch_url_inner(
     });
     // A resource must not form an ownership cycle with its OpState table.
     let body_state = Rc::downgrade(&state);
+    let stream = obscura_net::client::BodyStreamSlot::default();
+    let body_stream = stream.clone();
     let body = Box::pin(async move {
         let _page_in_flight = _page_in_flight;
         let mut network_guard = network_guard;
-        let resp_bytes = on_net_runtime(read_body_capped(response, fetch_max_body_bytes())).await??;
+        let resp_bytes = on_net_runtime(read_body_capped(response, fetch_max_body_bytes(), body_stream)).await??;
         if let Some(ref cbs) = callbacks {
             if cbs.has_response_callbacks().await {
                 let resp = fetch_response(
@@ -5918,7 +5959,7 @@ async fn fetch_url_inner(
         tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
         Ok(resp_bytes)
     });
-    fetch_body_result(&state, metadata, body, internal_load, cancel).await
+    fetch_body_result(&state, metadata, body, internal_load, cancel, stream).await
 }
 
 /// Assemble a `Response` for the on_response interception callbacks from the
@@ -6140,6 +6181,7 @@ async fn stealth_fetch_all(
         "headers": script_headers,
     });
     let body_state = Rc::downgrade(&state);
+    let stream = response.stream.clone();
     let body = Box::pin(async move {
         let _page_in_flight = page_in_flight;
         let mut network_guard = network_guard;
@@ -6173,7 +6215,7 @@ async fn stealth_fetch_all(
         } else { network_guard.event = None; }
         Ok(resp_bytes)
     });
-    fetch_body_result(&state, metadata, body, internal_load, cancel).await
+    fetch_body_result(&state, metadata, body, internal_load, cancel, stream).await
 }
 
 pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {
@@ -7063,7 +7105,7 @@ mod tests {
             .send()
             .await
             .expect("request should reach the local server");
-        let err = read_body_capped(resp, 1024 * 1024)
+        let err = read_body_capped(resp, 1024 * 1024, Default::default())
             .await
             .expect_err("a body larger than the cap must be rejected");
         assert!(
@@ -7080,7 +7122,7 @@ mod tests {
             .send()
             .await
             .expect("request should reach the local server");
-        let body = read_body_capped(resp, 1024 * 1024)
+        let body = read_body_capped(resp, 1024 * 1024, Default::default())
             .await
             .expect("a small body must be read successfully");
         assert_eq!(body.len(), 1024, "should read the whole small body");
@@ -10009,6 +10051,8 @@ pub fn build_extension() -> Extension {
         op_ws_release(),
         op_abort_signal_state(),
         op_fetch_body(),
+        op_fetch_body_stream(),
+        op_fetch_body_chunk(),
         op_get_cookies(),
         op_set_cookie(),
         op_storage_access(),

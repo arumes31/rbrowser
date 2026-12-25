@@ -135,7 +135,7 @@ Every change is marked with an `rbrowser:` comment.
 
   Measured: document, frames, CSS, images, fonts, classic and module scripts, fetch, sync and async
   XHR, workers and media all carry Chrome's JA4 (`t13d1516h2_8daaf6152771_d8a2da3f94cd`) and
-  HTTP/2 fingerprint. WebSocket opens over the same client (see below); EventSource is still a stub.
+  HTTP/2 fingerprint. WebSocket and EventSource open over the same client (see below).
 - **Certificates on the stealth transport** (`wreq_client.rs` `stealth_cert_store`,
   `fetch_missing_intermediates`): wreq trusted only the Mozilla roots. It failed on servers that
   leave out their intermediate certificate (incomplete-chain.badssl.com, ncert.nic.in), which the
@@ -594,3 +594,16 @@ Every change is marked with an `rbrowser:` comment.
   shortcut: `bufferedAmount` is always 0, sockets opened by a child frame live until the page
   navigates, no permessage-deflate, interception cannot rewrite the URL, and the rustls path
   refuses proxies; revisit if a site depends on one of these.
+- **Streamed fetch bodies and EventSource** (`obscura-net` `client.rs` `BodyStream`, `ops.rs`
+  `op_fetch_body_stream`/`op_fetch_body_chunk`, `bootstrap.js`): a fetch body reached
+  `Response.body` only once it had ended, so an endless stream delivered nothing, and
+  `EventSource` faked an open and never received an event. A body read through `Response.body`
+  now hands over each chunk as it arrives, on both transports (what arrived before is handed
+  over first); `text()`/`arrayBuffer()` and cloned responses still get the whole body. A streamed
+  body is not held against the size limit, as in Chrome. `EventSource` reads such a stream:
+  `text/event-stream` parsing (BOM, CR/LF/CRLF also split across chunks, comments, `event`,
+  `data`, `id`, `retry`), `open`/`message`/custom events with `lastEventId` and `origin`,
+  reconnection after `retry` ms (3 s by default) with `Last-Event-ID`, and failure (CLOSED) on a
+  non-200 or non `text/event-stream` answer. shortcut: a streamed body reaches network events,
+  CDP response bodies and response callbacks only as what arrived before it was streamed
+  (usually nothing); keeping a copy would hold endless streams in memory.

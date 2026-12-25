@@ -372,6 +372,8 @@ pub struct StealthResponseHeaders {
     pub status: u16,
     pub headers: HashMap<String, String>,
     pub body: futures_util::future::BoxFuture<'static, Result<Vec<u8>, ObscuraNetError>>,
+    /// rbrowser: lets `Response.body` take the chunks of `body` as they arrive.
+    pub stream: crate::client::BodyStreamSlot,
 }
 
 #[cfg(feature = "stealth")]
@@ -873,6 +875,7 @@ impl StealthHttpClient {
                 status: 0,
                 headers: HashMap::new(),
                 body: Box::pin(async { Ok(Vec::new()) }),
+                stream: Arc::new(std::sync::Mutex::new(crate::client::BodyStream { done: true, ..Default::default() })),
             });
         }
 
@@ -934,15 +937,22 @@ impl StealthHttpClient {
             .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
             .collect();
         let body_url = url.clone();
+        let stream = crate::client::BodyStreamSlot::default();
+        let sink = crate::client::StreamingSink(stream.clone());
         Ok(StealthResponseHeaders {
             status: status.as_u16(),
             headers: response_headers,
+            stream,
             body: Box::pin(async move {
                 let _in_flight = in_flight;
                 // rbrowser: read on the network runtime, as the rustls path does. Polled from
                 // the page thread, an HTTP/1.1 body advances one chunk per wake-up of that thread,
                 // so a streamed video segment arrived at ~16 KB/s while layout or script ran.
-                crate::client::on_net_runtime(async move { read_wreq_body_limited(resp, &body_url, max_body_bytes).await })
+                crate::client::on_net_runtime(async move {
+                    let mut sink = sink;
+                    read_wreq_body_into(resp, &body_url, max_body_bytes, &mut sink).await.map_err(|failure| failure.error)?;
+                    Ok(sink.take_kept())
+                })
                     .await
                     .map_err(|e| ObscuraNetError::Network(format!("body task failed: {e}")))?
             }),

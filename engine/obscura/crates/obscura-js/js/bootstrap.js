@@ -10607,11 +10607,35 @@ if (typeof Response === 'undefined') {
               if (bytes.length) controller.enqueue(bytes);
               controller.close();
             };
-            if (this._fetchBody) this._fetchBody.promise.then(deliver, error => controller.error(error));
+            // rbrowser: chunks as they arrive (endless streams, EventSource), unless a clone
+            // shares the body; then it arrives whole.
+            const fetchBody = this._fetchBody;
+            const chunks = fetchBody && fetchBody.resource.consumers === 1
+              ? __obscuraCore.ops.op_fetch_body_stream(fetchBody.resource.rid) : 0;
+            if (chunks) {
+              this._bodyChunks = chunks;
+              (async () => {
+                try {
+                  for (;;) {
+                    const bytes = await __obscuraCore.ops.op_fetch_body_chunk(chunks);
+                    if (!bytes.length) break;
+                    controller.enqueue(bytes);
+                  }
+                  deliver(await fetchBody.promise);
+                } catch (error) {
+                  try { controller.error(error); } catch (e) {}
+                } finally {
+                  __obscuraCore.ops.op_try_close(chunks);
+                }
+              })();
+              return;
+            }
+            if (fetchBody) fetchBody.promise.then(deliver, error => controller.error(error));
             else deliver(this._bodyBytes);
           },
           cancel: () => {
             this._bodyUsed = true;
+            if (this._bodyChunks) __obscuraCore.ops.op_try_close(this._bodyChunks);
             if (this._fetchBody && --this._fetchBody.resource.consumers === 0) {
               __obscuraCore.ops.op_try_close(this._fetchBody.resource.rid);
             }
@@ -21160,25 +21184,133 @@ function _makeListenerBox(self) {
   };
 }
 
-if (typeof EventSource === 'undefined') {
-  globalThis.EventSource = class EventSource {
-    constructor(url, init) {
-      this.url = url;
-      this.readyState = 0; // CONNECTING
-      this.withCredentials = !!(init && init.withCredentials);
-      this.onopen = null; this.onmessage = null; this.onerror = null;
-      _makeListenerBox(this);
-      Promise.resolve().then(() => {
-        if (this.readyState !== 0) return;
-        this.readyState = 1; // OPEN
-        const ev = new Event('open');
-        if (typeof this.onopen === 'function') { try { this.onopen(ev); } catch (e) {} }
-        try { this.dispatchEvent(ev); } catch (e) {}
-      });
-    }
-    close() { this.readyState = 2; }
-    static CONNECTING = 0; static OPEN = 1; static CLOSED = 2;
+// rbrowser: EventSource (server-sent events) over fetch with a streamed body: events as they
+// arrive, reconnection after `retry` ms with Last-Event-ID, failure on a non-200 or non
+// text/event-stream answer.
+{
+  const states = new WeakMap();
+  const stateOf = (source) => {
+    const state = states.get(source);
+    if (!state) throw new TypeError('Illegal invocation');
+    return state;
   };
+  const fire = (source, event) => {
+    __obscuraCore.ops.op_begin_render_task?.();
+    try { source.dispatchEvent(event); } catch (e) { reportError?.(e); }
+  };
+  class EventSource extends EventTarget {
+    constructor(url, init = undefined) {
+      if (arguments.length === 0) {
+        throw new TypeError("Failed to construct 'EventSource': 1 argument required, but only 0 present.");
+      }
+      super();
+      let parsed;
+      try { parsed = new URL(String(url), globalThis.document?.baseURI ?? globalThis.location?.href); }
+      catch (e) { throw new DOMException(`Failed to construct 'EventSource': Cannot open an EventSource to '${url}'. The URL is invalid.`, 'SyntaxError'); }
+      const state = { url: parsed.href, readyState: 0, withCredentials: !!(init && init.withCredentials),
+        lastEventId: '', retry: 3000, abort: null, timer: 0 };
+      states.set(this, state);
+      connect(this, state);
+    }
+    get url() { return stateOf(this).url; }
+    get readyState() { return stateOf(this).readyState; }
+    get withCredentials() { return stateOf(this).withCredentials; }
+    close() {
+      const state = stateOf(this);
+      state.readyState = 2;
+      clearTimeout(state.timer);
+      if (state.abort) state.abort.abort();
+    }
+  }
+  function reconnect(source, state) {
+    if (state.readyState === 2) return;
+    state.readyState = 0;
+    fire(source, new Event('error'));
+    if (state.readyState === 2) return;
+    state.timer = setTimeout(() => connect(source, state), state.retry);
+  }
+  function failConnection(source, state) {
+    if (state.readyState === 2) return;
+    state.readyState = 2;
+    fire(source, new Event('error'));
+  }
+  async function connect(source, state) {
+    if (state.readyState === 2) return;
+    const abort = state.abort = new AbortController();
+    const headers = { 'Accept': 'text/event-stream', 'Cache-Control': 'no-cache' };
+    if (state.lastEventId) headers['Last-Event-ID'] = state.lastEventId;
+    let response;
+    try {
+      response = await fetch(state.url, { headers, cache: 'no-store', mode: 'cors',
+        credentials: state.withCredentials ? 'include' : 'same-origin', signal: abort.signal });
+    } catch (e) {
+      if (!abort.signal.aborted) reconnect(source, state);
+      return;
+    }
+    if (state.readyState === 2) return;
+    const type = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (response.status !== 200 || type !== 'text/event-stream') {
+      try { response.body?.cancel(); } catch (e) {}
+      failConnection(source, state);
+      return;
+    }
+    state.readyState = 1;
+    fire(source, new Event('open'));
+    const origin = new URL(response.url || state.url).origin;
+    const decoder = new TextDecoder();
+    let buffer = '', data = '', event = '', id = state.lastEventId, first = true, pendingCR = false;
+    const line = (text) => {
+      if (text === '') {
+        state.lastEventId = id;
+        if (data === '') { event = ''; return; }
+        const message = new MessageEvent(event || 'message', { data: data.endsWith('\n') ? data.slice(0, -1) : data, origin, lastEventId: state.lastEventId });
+        data = ''; event = '';
+        if (state.readyState !== 2) fire(source, message);
+        return;
+      }
+      if (text[0] === ':') return;
+      const colon = text.indexOf(':');
+      const field = colon < 0 ? text : text.slice(0, colon);
+      let value = colon < 0 ? '' : text.slice(colon + 1);
+      if (value[0] === ' ') value = value.slice(1);
+      if (field === 'data') data += value + '\n';
+      else if (field === 'event') event = value;
+      else if (field === 'id') { if (!value.includes('\0')) id = value; }
+      else if (field === 'retry') { if (/^[0-9]+$/.test(value)) state.retry = +value; }
+    };
+    const feed = (text) => {
+      if (first && text) { if (text[0] === '\uFEFF') text = text.slice(1); first = false; }
+      if (pendingCR && text[0] === '\n') text = text.slice(1);
+      pendingCR = false;
+      buffer += text;
+      let at;
+      while ((at = buffer.search(/[\r\n]/)) >= 0) {
+        if (buffer[at] === '\r' && at === buffer.length - 1) { pendingCR = true; line(buffer.slice(0, at)); buffer = ''; break; }
+        line(buffer.slice(0, at));
+        buffer = buffer.slice(at + (buffer[at] === '\r' && buffer[at + 1] === '\n' ? 2 : 1));
+      }
+    };
+    try {
+      const reader = response.body.getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (state.readyState === 2) { reader.cancel().catch(() => {}); return; }
+        feed(decoder.decode(value, { stream: true }));
+      }
+      feed(decoder.decode());
+    } catch (e) {
+      if (abort.signal.aborted) return;
+    }
+    reconnect(source, state);
+  }
+  for (const [name, value] of [['CONNECTING', 0], ['OPEN', 1], ['CLOSED', 2]]) {
+    Object.defineProperty(EventSource, name, { value, enumerable: true });
+    Object.defineProperty(EventSource.prototype, name, { value, enumerable: true });
+  }
+  _defineHandlers(EventSource.prototype, ['open', 'message', 'error']);
+  Object.defineProperty(EventSource.prototype, Symbol.toStringTag, { value: 'EventSource', configurable: true });
+  Object.defineProperty(globalThis, 'EventSource', { value: EventSource, writable: true, configurable: true, enumerable: false });
 }
 
 // rbrowser: a real WebSocket over op_ws_* (obscura-net ws.rs). Events are delivered one per op

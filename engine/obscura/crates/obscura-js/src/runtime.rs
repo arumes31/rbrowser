@@ -14336,6 +14336,78 @@ mod tests {
         (port, seen_rx)
     }
 
+    /// rbrowser: server-sent events. The first connection sends one event, waits 1.5 s with the
+    /// connection open, sends an `event: ping` and closes; later ones get "second" and stay open.
+    /// /plain answers text/plain. Each request's Last-Event-ID goes to the channel.
+    async fn event_stream_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let events = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (seen_tx, events) = (seen_tx.clone(), events.clone());
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 4096];
+                    let len = tcp.read(&mut request).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&request[..len]).to_ascii_lowercase();
+                    let last = request.lines().find_map(|l| l.strip_prefix("last-event-id: ")).unwrap_or("-").to_string();
+                    let _ = seen_tx.send(format!("{} last={last}", if request.contains("accept: text/event-stream") { "sse" } else { "other" }));
+                    if request.starts_with("get /plain") {
+                        let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 7\r\n\r\ndata: x").await;
+                        return;
+                    }
+                    let _ = tcp.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n").await;
+                    if events.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        let _ = tcp.write_all(b"\xEF\xBB\xBF: comment\n\nretry: 50\nid: 7\ndata: a\ndata:b\n\n").await;
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        let _ = tcp.write_all(b"event: ping\r\ndata: c\r\n\r").await;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        let _ = tcp.write_all(b"\ndata: unfinished").await;
+                    } else {
+                        let _ = tcp.write_all(b"data: second\n\n").await;
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+        (port, seen_rx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn event_source_delivers_events_as_they_arrive_and_reconnects_with_the_last_id() {
+        let (port, mut seen) = event_stream_server().await;
+        let mut rt = websocket_runtime(&format!("http://127.0.0.1:{port}/page"), true);
+        #[cfg(feature = "stealth")] // the Chrome-like transport streams through its own reader
+        rt.set_stealth_client(std::sync::Arc::new(obscura_net::StealthHttpClient::with_proxy(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.execute_script("sse", &format!(r#"
+            globalThis.log = [];
+            const es = new EventSource('/events');
+            log.push('state:' + es.readyState + ':' + es.url);
+            es.onopen = () => log.push('open:' + es.readyState);
+            es.onmessage = (e) => {{ log.push('message:' + JSON.stringify(e.data) + ':' + e.lastEventId + ':' + e.origin); if (e.data === 'second') es.close(); }};
+            es.addEventListener('ping', (e) => log.push('ping:' + e.data));
+            es.onerror = () => log.push('error:' + es.readyState);
+            const plain = new EventSource('http://127.0.0.1:{port}/plain');
+            plain.onerror = () => globalThis.plainLog = 'error:' + plain.readyState;
+        "#)).unwrap();
+        rt.run_event_loop_for_duration(800).await.unwrap();
+        // The first event arrives while its connection is still open.
+        assert_eq!(rt.evaluate("log.join('|')").unwrap(), serde_json::json!(format!(
+            "state:0:http://127.0.0.1:{port}/events|open:1|message:\"a\\nb\":7:http://127.0.0.1:{port}")));
+        assert_eq!(rt.evaluate("plainLog").unwrap(), serde_json::json!("error:2"), "a text/plain answer fails the connection");
+        rt.run_event_loop_for_duration(2_500).await.unwrap();
+        assert_eq!(rt.evaluate("log.slice(3).join('|') + '|' + es.readyState").unwrap(), serde_json::json!(format!(
+            "ping:c|error:0|open:1|message:\"second\":7:http://127.0.0.1:{port}|2")));
+        let mut requests = vec![];
+        while let Ok(r) = seen.try_recv() { requests.push(r); }
+        requests.sort();
+        assert_eq!(requests, ["sse last=-", "sse last=-", "sse last=7"]);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn websocket_echoes_text_and_binary_and_reports_the_server_close() {
         let (port, mut seen) = websocket_echo_server().await;

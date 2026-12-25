@@ -978,6 +978,70 @@ impl BodySink for ChannelSink {
     }
 }
 
+/// rbrowser: a script's body read keeps its chunks until the body ends, or, once a reader of
+/// `Response.body` asks (`to` set), hands them over as they arrive. `done`: the read is over.
+#[derive(Default)]
+pub struct BodyStream {
+    pub kept: Vec<u8>,
+    pub to: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    pub done: bool,
+}
+
+impl BodyStream {
+    /// Starts handing chunks over, what was kept first; None once the read is over.
+    pub fn start_streaming(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>> {
+        if self.done || self.to.is_some() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if !self.kept.is_empty() {
+            let _ = tx.send(std::mem::take(&mut self.kept));
+        }
+        self.to = Some(tx);
+        Some(rx)
+    }
+}
+
+pub type BodyStreamSlot = Arc<Mutex<BodyStream>>;
+
+/// The body reader's side of a [`BodyStream`]. Only kept bytes count against the size limit:
+/// a streamed body is unbounded, as in Chrome. Dropping it (the read ended, failed or was
+/// aborted) marks the stream done, which ends the reader's channel.
+pub struct StreamingSink(pub BodyStreamSlot);
+
+impl StreamingSink {
+    pub fn push_chunk(&mut self, chunk: &[u8]) {
+        let Ok(mut stream) = self.0.lock() else { return };
+        match &stream.to {
+            Some(tx) => if !chunk.is_empty() { let _ = tx.send(chunk.to_vec()); },
+            None => stream.kept.extend_from_slice(chunk),
+        }
+    }
+
+    pub fn kept_len(&self) -> usize {
+        self.0.lock().map_or(0, |stream| stream.kept.len())
+    }
+
+    pub fn take_kept(&mut self) -> Vec<u8> {
+        self.0.lock().map(|mut stream| std::mem::take(&mut stream.kept)).unwrap_or_default()
+    }
+}
+
+impl BodySink for StreamingSink {
+    fn len(&self) -> usize { self.kept_len() }
+    fn reserve(&mut self, _additional: usize) {}
+    fn push(&mut self, chunk: &[u8]) { self.push_chunk(chunk) }
+}
+
+impl Drop for StreamingSink {
+    fn drop(&mut self) {
+        if let Ok(mut stream) = self.0.lock() {
+            stream.done = true;
+            stream.to = None;
+        }
+    }
+}
+
 /// rbrowser: test server that sends a 1 MiB chunked body in 64 chunks, 10 ms apart.
 #[cfg(test)]
 pub(crate) fn serve_paced_chunked_body() -> u16 {
