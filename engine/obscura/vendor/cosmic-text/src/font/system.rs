@@ -80,6 +80,28 @@ impl FontCachedCodepointSupportInfo {
 }
 
 /// Access to the system fonts.
+/// rbrowser: the reusable caches of a [`FontSystem`], see [`FontSystem::take_caches`].
+pub struct FontSystemCaches {
+    font_cache: HashMap<fontdb::ID, Option<Arc<Font>>>,
+    font_codepoint_support_info_cache: HashMap<fontdb::ID, FontCachedCodepointSupportInfo>,
+    font_matches_cache: HashMap<FontMatchAttrs, Arc<Vec<FontMatchKey>>>,
+    #[cfg(feature = "shape-run-cache")]
+    shape_run_cache: crate::ShapeRunCache,
+}
+
+impl FontSystemCaches {
+    /// Whether no font was loaded or matched yet.
+    pub fn is_empty(&self) -> bool {
+        self.font_cache.is_empty() && self.font_matches_cache.is_empty()
+    }
+}
+
+impl fmt::Debug for FontSystemCaches {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FontSystemCaches").finish_non_exhaustive()
+    }
+}
+
 pub struct FontSystem {
     /// The locale of the system.
     locale: String,
@@ -225,6 +247,30 @@ impl FontSystem {
     /// Create a new [`FontSystem`] with a pre-specified locale and font database.
     pub fn new_with_locale_and_db(locale: String, db: fontdb::Database) -> Self {
         Self::new_with_locale_and_db_and_fallback(locale, db, PlatformFallback)
+    }
+
+    /// rbrowser: move out the loaded fonts, font matches, codepoint support and shaped runs. They
+    /// stay valid for another `FontSystem` with the same locale, database and fallback.
+    pub fn take_caches(&mut self) -> FontSystemCaches {
+        FontSystemCaches {
+            font_cache: core::mem::take(&mut self.font_cache),
+            font_codepoint_support_info_cache: core::mem::take(&mut self.font_codepoint_support_info_cache),
+            font_matches_cache: core::mem::take(&mut self.font_matches_cache),
+            #[cfg(feature = "shape-run-cache")]
+            shape_run_cache: core::mem::take(&mut self.shape_run_cache),
+        }
+    }
+
+    /// rbrowser: install caches taken from a `FontSystem` with the same locale, database and
+    /// fallback.
+    pub fn restore_caches(&mut self, caches: FontSystemCaches) {
+        self.font_cache = caches.font_cache;
+        self.font_codepoint_support_info_cache = caches.font_codepoint_support_info_cache;
+        self.font_matches_cache = caches.font_matches_cache;
+        #[cfg(feature = "shape-run-cache")]
+        {
+            self.shape_run_cache = caches.shape_run_cache;
+        }
     }
 
     /// Get the locale.

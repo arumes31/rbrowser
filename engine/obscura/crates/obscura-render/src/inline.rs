@@ -300,6 +300,57 @@ struct CachedWebFontSet {
 }
 
 static FONT_DIRECTORIES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// rbrowser: which font database a `FontSystem` was built from. A web font set is held, so its
+/// address cannot be reused by another set while a pooled cache refers to it.
+#[derive(Clone)]
+enum FontDatabaseIdentity {
+    Base(usize),
+    Web(Arc<CachedWebFontSet>),
+}
+
+impl FontDatabaseIdentity {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Base(a), Self::Base(b)) => a == b,
+            (Self::Web(a), Self::Web(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+// rbrowser: every layout builds a new TextEngine, so each one loaded its fonts and shaped every
+// text again. A dropped engine leaves its font caches here for the next one on the same database.
+const FONT_CACHE_POOL_ENTRIES: usize = 4;
+thread_local! {
+    static FONT_CACHE_POOL: std::cell::RefCell<Vec<(FontDatabaseIdentity, cosmic_text::FontSystemCaches)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_pooled_font_caches(database: &FontDatabaseIdentity) -> Option<cosmic_text::FontSystemCaches> {
+    FONT_CACHE_POOL.with_borrow_mut(|pool| {
+        let index = pool.iter().position(|(identity, _)| identity.same(database))?;
+        Some(pool.swap_remove(index).1)
+    })
+}
+
+impl Drop for TextEngine {
+    fn drop(&mut self) {
+        let Some(database) = self.font_database.take() else {
+            return;
+        };
+        let caches = self.font_system.take_caches();
+        // try_with: an engine dropped while the thread's locals are torn down keeps nothing.
+        let _ = FONT_CACHE_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            pool.retain(|(identity, _)| !identity.same(&database));
+            if pool.len() >= FONT_CACHE_POOL_ENTRIES {
+                pool.remove(0);
+            }
+            pool.push((database, caches));
+        });
+    }
+}
 static BASE_FONT_DATABASE: OnceLock<FontDatabase> = OnceLock::new();
 static EMOJI_FONT_DATABASE: OnceLock<FontDatabase> = OnceLock::new();
 static WEB_FONT_DATABASES: OnceLock<Mutex<VecDeque<Arc<CachedWebFontSet>>>> = OnceLock::new();
@@ -995,6 +1046,8 @@ struct MarkerPlacement {
 /// inline formatting context discovered while building the tree. Lives in
 /// [`crate::DomLayout`] so paint can rasterize the shaped glyphs.
 pub struct TextEngine {
+    /// rbrowser: the database `font_system` was built from, so its caches can pass to the next engine.
+    font_database: Option<FontDatabaseIdentity>,
     font_system: FontSystem,
     loaded_families: HashMap<String, LoadedFamily>,
     swash: SwashCache,
@@ -1426,10 +1479,15 @@ impl TextEngine {
     }
 
     pub(crate) fn new_with_web_fonts_and_emoji(fonts: &[WebFont], load_emoji: bool) -> Self {
+        let mut font_database = None;
         let (db, loaded_families) = if fonts.is_empty() {
-            (*base_font_database(load_emoji)).clone()
+            let base = base_font_database(load_emoji);
+            font_database = Some(FontDatabaseIdentity::Base(base as *const FontDatabase as usize));
+            (*base).clone()
         } else if let Some(cached) = cached_web_font_database(fonts, load_emoji) {
-            cached.database.clone()
+            let database = cached.database.clone();
+            font_database = Some(FontDatabaseIdentity::Web(cached));
+            database
         } else {
             let (mut db, mut loaded_families) = (*base_font_database(load_emoji)).clone();
             let mut declarations = Vec::new();
@@ -1449,8 +1507,12 @@ impl TextEngine {
             }
             cache_web_font_database(fonts, load_emoji, (db, loaded_families))
         };
-        let font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        if let Some(caches) = font_database.as_ref().and_then(take_pooled_font_caches) {
+            font_system.restore_caches(caches);
+        }
         TextEngine {
+            font_database,
             font_system,
             loaded_families,
             swash: SwashCache::new(),
@@ -6087,6 +6149,31 @@ gamma</div>"#,
         // A single-color list samples to that color everywhere.
         let flat = (0.0f32, vec![([7, 8, 9, 255], None)]);
         assert_eq!(sample_gradient(&flat, 3.0, 3.0, 20.0, 20.0), [7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn a_dropped_text_engine_leaves_its_font_caches_to_the_next_engine_on_the_same_database() {
+        FONT_CACHE_POOL.with_borrow_mut(Vec::clear);
+        let style = LayoutStyle::default();
+        let mut first = TextEngine::new_with_web_fonts_and_emoji(&[], false);
+        let item = first.push_generated_text("pooled caches", &style).unwrap();
+        let cold = first.measure(item, None);
+        drop(first);
+        assert_eq!(FONT_CACHE_POOL.with_borrow(Vec::len), 1);
+
+        // Another database leaves the entry alone.
+        let emoji = TextEngine::new_with_web_fonts_and_emoji(&[], true);
+        assert_eq!(FONT_CACHE_POOL.with_borrow(Vec::len), 1);
+
+        let mut second = TextEngine::new_with_web_fonts_and_emoji(&[], false);
+        assert_eq!(FONT_CACHE_POOL.with_borrow(Vec::len), 0);
+        let item = second.push_generated_text("pooled caches", &style).unwrap();
+        assert_eq!(second.measure(item, None), cold);
+        drop(second);
+        drop(emoji);
+        assert_eq!(FONT_CACHE_POOL.with_borrow(Vec::len), 2);
+        let mut third = TextEngine::new_with_web_fonts_and_emoji(&[], false);
+        assert!(!third.font_system.take_caches().is_empty());
     }
 
     #[test]

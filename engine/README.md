@@ -321,6 +321,17 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **Font caches outlive one layout** (`inline.rs` `FONT_CACHE_POOL`, `vendor/cosmic-text`
+  `FontSystem::take_caches`): every layout builds a new `TextEngine` and with it a new
+  `FontSystem`, so every layout loaded its fonts, matched every font request and shaped every text
+  again; the shaped-run cache never outlived one layout. A dropped engine now leaves its loaded
+  fonts, font matches, codepoint support and shaped runs to the next engine built from the same
+  font database (the static base databases, or a cached web font set held by `Arc`, so its
+  address cannot be reused); at most 4 per thread. Engines whose web fonts are not cached keep
+  nothing. Twitch, 60 s, two interleaved rounds, per layout: text shaping in the box build 43-44 M
+  to 13.4-13.8 M cycles, box build 67-70 M to 31-32 M, the whole layout 272-279 M to 218-226 M.
+  Checked by a unit test (another database takes nothing, a measured width matches the cold one), a
+  mutation check, and identical pixels for a cold and two pooled paints of 9 saved pages.
 - **Invalidation noting allocates less** (`css.rs` `note_compound_dependencies`,
   `invalidation_compounds`, `InvalidationMap::push`): compounds are slices of the selector instead
   of copies, a key is copied only when it is new, and compounds of ASCII names, `.` and `#` only
