@@ -9845,6 +9845,27 @@ fn op_canvas_register_surface(
     true
 }
 
+/// rbrowser: Canvas2D text: width, ascent, descent (f32), left, top (i32), w, h (u32), then with
+/// `mask` the w×h glyph coverage bytes (obscura-render `canvas_text`).
+#[cfg(feature = "render")]
+#[op2]
+#[buffer]
+fn op_canvas_text(#[string] text: &str, #[string] font: &str, mask: bool) -> Vec<u8> {
+    let t = obscura_render::canvas_text(text, font, mask);
+    let mut out = Vec::with_capacity(28 + t.coverage.len());
+    for v in [t.width, t.ascent, t.descent] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [t.left, t.top] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [t.w, t.h] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&t.coverage);
+    out
+}
+
 /// Report one coalesced Canvas2D paint at the JavaScript task boundary. Pixel
 /// bytes are already live through the retained backing store, so damage wakes
 /// screencast/readiness without throwing away otherwise-valid layout.
@@ -10116,6 +10137,7 @@ pub fn build_extension() -> Extension {
         ops.push(op_selected_font_faces());
         ops.push(op_canvas_register_surface());
         ops.push(op_canvas_paint_damage());
+        ops.push(op_canvas_text());
         ops.push(op_surface_damage());
         ops.extend(crate::media::declarations());
         ops.push(op_image_metadata());

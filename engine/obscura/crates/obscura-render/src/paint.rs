@@ -8418,6 +8418,132 @@ fn native_font_scale(font: &FontRef<'_>, size: f32) -> PxScale {
     PxScale::from(size)
 }
 
+/// rbrowser: one Canvas2D text run: its advance width, the font's ascent and descent, and the
+/// coverage of its glyphs (`w`×`h` bytes, top left at `left`,`top` from the start of the
+/// alphabetic baseline).
+#[derive(Debug, Default, PartialEq)]
+pub struct CanvasText {
+    pub width: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub left: i32,
+    pub top: i32,
+    pub w: u32,
+    pub h: u32,
+    pub coverage: Vec<u8>,
+}
+
+/// Size in px, boldness and family list of a CSS `font` shorthand ("italic bold 16px/2 Arial,
+/// sans-serif"); None if it has no size. em, rem and % are relative to Canvas2D's 10px.
+fn parse_canvas_font(font: &str) -> Option<(f32, bool, &str)> {
+    let mut bold = false;
+    let mut rest = font.trim();
+    loop {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let token = &rest[..end];
+        let size = token.split('/').next().unwrap_or("");
+        let number_end = size.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(size.len());
+        if let (Ok(n), unit) = (size[..number_end].parse::<f32>(), &size[number_end..]) {
+            let px = match unit.to_ascii_lowercase().as_str() {
+                "px" => n,
+                "pt" => n * 4.0 / 3.0,
+                "em" | "rem" => n * 10.0,
+                "%" => n / 10.0,
+                _ => f32::NAN,
+            };
+            if px.is_finite() && px > 0.0 {
+                return Some((px.min(1024.0), bold, rest[end..].trim()));
+            }
+        }
+        let lower = token.to_ascii_lowercase();
+        bold |= lower == "bold" || lower == "bolder" || lower.parse::<u32>().is_ok_and(|w| w >= 600);
+        if end == rest.len() {
+            return None;
+        }
+        rest = rest[end..].trim_start();
+    }
+}
+
+/// rbrowser: lays out and rasterizes `text` in the CSS `font` for Canvas2D (`fillText`,
+/// `measureText`), with the bundled fonts the page's text falls back to. Without `mask` only
+/// the metrics are filled in. shortcut: no web fonts, italics, shaping or fallback per glyph.
+pub fn canvas_text(text: &str, font: &str, mask: bool) -> CanvasText {
+    let (size, bold, family) = parse_canvas_font(font).unwrap_or((10.0, false, "sans-serif"));
+    let face = FontRef::try_from_slice(crate::inline::bundled_font_bytes(Some(family), bold)).unwrap();
+    let scaled = face.as_scaled(native_font_scale(&face, size));
+    let mut glyphs = Vec::new();
+    let mut x = 0.0;
+    let mut previous = None;
+    for c in text.chars() {
+        if c.is_control() {
+            continue;
+        }
+        let id = face.glyph_id(c);
+        if let Some(previous) = previous {
+            x += scaled.kern(previous, id);
+        }
+        glyphs.push(id.with_scale_and_position(scaled.scale(), ab_glyph::point(x, 0.0)));
+        x += scaled.h_advance(id);
+        previous = Some(id);
+    }
+    let mut out = CanvasText { width: x, ascent: scaled.ascent(), descent: -scaled.descent(), ..Default::default() };
+    if !mask {
+        return out;
+    }
+    let outlines: Vec<_> = glyphs.into_iter().filter_map(|g| face.outline_glyph(g)).collect();
+    let Some(bounds) = outlines.iter().map(|o| o.px_bounds()).reduce(|a, b| ab_glyph::Rect {
+        min: ab_glyph::point(a.min.x.min(b.min.x), a.min.y.min(b.min.y)),
+        max: ab_glyph::point(a.max.x.max(b.max.x), a.max.y.max(b.max.y)),
+    }) else { return out };
+    out.left = bounds.min.x.floor() as i32;
+    out.top = bounds.min.y.floor() as i32;
+    out.w = (bounds.max.x.ceil() as i32 - out.left).max(0) as u32;
+    out.h = (bounds.max.y.ceil() as i32 - out.top).max(0) as u32;
+    out.coverage = vec![0; out.w as usize * out.h as usize];
+    for outline in &outlines {
+        let b = outline.px_bounds();
+        let (ox, oy) = (b.min.x as i32 - out.left, b.min.y as i32 - out.top);
+        outline.draw(|gx, gy, c| {
+            let (px, py) = (ox + gx as i32, oy + gy as i32);
+            if px >= 0 && py >= 0 && (px as u32) < out.w && (py as u32) < out.h {
+                let cell = &mut out.coverage[py as usize * out.w as usize + px as usize];
+                *cell = (*cell as f32 + c * 255.0).round().min(255.0) as u8;
+            }
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod canvas_text_tests {
+    use super::*;
+
+    #[test]
+    fn canvas_font_shorthand_gives_size_weight_and_family() {
+        assert_eq!(parse_canvas_font("10px sans-serif"), Some((10.0, false, "sans-serif")));
+        assert_eq!(parse_canvas_font("italic bold 16px/2 Arial, serif"), Some((16.0, true, "Arial, serif")));
+        assert_eq!(parse_canvas_font("700 12pt monospace"), Some((16.0, true, "monospace")));
+        assert_eq!(parse_canvas_font("2em serif"), Some((20.0, false, "serif")));
+        assert_eq!(parse_canvas_font("bold"), None);
+    }
+
+    #[test]
+    fn canvas_text_draws_glyphs_above_the_baseline_and_scales_with_the_font() {
+        let small = canvas_text("Hello", "10px sans-serif", false);
+        let large = canvas_text("Hello", "20px sans-serif", true);
+        assert!((large.width / small.width - 2.0).abs() < 0.05, "{} vs {}", small.width, large.width);
+        assert_eq!(large.width, measure_text("Hello", 20.0, false, Some("sans-serif")));
+        assert!(canvas_text("Hello", "bold 20px sans-serif", false).width > large.width);
+        assert!(small.coverage.is_empty(), "no mask unless asked for");
+        // Cap height sits above the baseline, about 0.7 em; the mask spans the advance.
+        assert!(large.top < -10 && large.top > -20 && large.top + large.h as i32 <= 1, "{large:?}");
+        assert_eq!(large.coverage.len(), (large.w * large.h) as usize);
+        assert!(large.left <= 2 && (large.left + large.w as i32) as f32 >= large.width - 3.0);
+        assert!(large.coverage.iter().filter(|&&c| c == 255).count() > 50);
+        assert!(canvas_text(" ", "20px sans-serif", true).coverage.is_empty());
+    }
+}
+
 pub fn measure_text(text: &str, size: f32, is_bold: bool, family: Option<&str>) -> f32 {
     let font = FontRef::try_from_slice(crate::inline::bundled_font_bytes(family, is_bold)).unwrap();
     let scaled_font = font.as_scaled(native_font_scale(&font, size));

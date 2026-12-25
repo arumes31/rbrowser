@@ -19229,7 +19229,46 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
+  // rbrowser: text from the engine's fonts (op_canvas_text, render builds). The blocks drawn
+  // after it are the fallback without that op.
+  _textRun(text, mask) {
+    const op = __obscuraCore.ops.op_canvas_text;
+    if (typeof op !== 'function') return null;
+    const bytes = op(String(text), String(this.font), mask);
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    return { width: view.getFloat32(0, true), ascent: view.getFloat32(4, true), descent: view.getFloat32(8, true),
+      left: view.getInt32(12, true), top: view.getInt32(16, true), w: view.getUint32(20, true), h: view.getUint32(24, true),
+      coverage: bytes.subarray(28) };
+  }
+  // shortcut: no transform (this context has none), maxWidth, or real strokes (strokeText fills).
+  _drawText(text, x, y, paint) {
+    const run = this._textRun(text, true);
+    if (!run) return false;
+    const align = this.textAlign, rtl = this.direction === 'rtl';
+    const shift = align === 'center' ? -run.width / 2
+      : (align === 'right' || (align === 'end' && !rtl) || (align === 'start' && rtl)) ? -run.width : 0;
+    const base = this.textBaseline;
+    const lift = base === 'top' ? run.ascent : base === 'hanging' ? run.ascent * 0.8
+      : base === 'middle' ? (run.ascent - run.descent) / 2 : (base === 'bottom' || base === 'ideographic') ? -run.descent : 0;
+    const ox = Math.round(x + shift) + run.left, oy = Math.round(y + lift) + run.top;
+    const style = this._resolvePaint(paint);
+    const solid = typeof paint === 'string' ? style.at(0, 0) : null;
+    const globalAlpha = this.globalAlpha, multiply = this.globalCompositeOperation === 'multiply';
+    this._paintRows(ox, oy, ox + run.w, oy + run.h, (py, start, end) => {
+      const row = (py - oy) * run.w - ox;
+      let idx = (py * this._w + start) * 4;
+      for (let px = start; px < end; px++, idx += 4) {
+        const c = run.coverage[row + px];
+        if (!c) continue;
+        const color = solid || style.at(px, py);
+        _canvasBlendPixel(this._buf, idx, color[0], color[1], color[2], (color[3] / 255) * globalAlpha * (c / 255), multiply);
+      }
+    });
+    this._markPaintDamage();
+    return true;
+  }
   fillText(text, x, y) {
+    if (this._drawText(text, x, y, this.fillStyle)) return;
     const [r,g,b,a] = this._parseColor(this.fillStyle);
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
@@ -19255,8 +19294,14 @@ class _Canvas2D {
     }
     this._markPaintDamage();
   }
-  strokeText(text, x, y) { this.fillText(text, x, y); }
+  strokeText(text, x, y) { if (!this._drawText(text, x, y, this.strokeStyle)) this.fillText(text, x, y); }
   measureText(t) {
+    const run = this._textRun(t, false);
+    if (run) {
+      return { width: run.width, actualBoundingBoxLeft: 0, actualBoundingBoxRight: run.width,
+        actualBoundingBoxAscent: run.ascent, actualBoundingBoxDescent: run.descent,
+        fontBoundingBoxAscent: run.ascent, fontBoundingBoxDescent: run.descent };
+    }
     const fontSize = parseInt(this.font) || 10;
     const scale = Math.max(1, Math.round(fontSize / 10));
     return { width: String(t).length * 6 * scale, actualBoundingBoxAscent: 7*scale, actualBoundingBoxDescent: 2*scale };

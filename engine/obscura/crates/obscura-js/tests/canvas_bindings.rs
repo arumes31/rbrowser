@@ -112,3 +112,22 @@ fn empty_canvas_dimensions_do_not_read_string_prototype_indices() {
         }
     })()"#).unwrap(),json!([300,150]));
 }
+
+// rbrowser: fillText draws the font's glyphs where textAlign and textBaseline put them.
+#[cfg(feature = "render")]
+#[test]
+fn canvas_text_draws_real_glyphs_and_measures_them() {
+    let mut runtime = runtime();
+    assert_eq!(runtime.evaluate(r#"(() => {
+        const c=document.getElementById('canvas');c.width=200;c.height=60;
+        const ctx=c.getContext('2d');ctx.font='20px sans-serif';
+        const ink=(x0,x1)=>{let n=0;const d=ctx.getImageData(x0,0,x1-x0,60).data;for(let i=3;i<d.length;i+=4)if(d[i]>128)n++;return n;};
+        const rows=()=>{const d=ctx.getImageData(0,0,200,60).data;let top=60,bottom=-1;for(let y=0;y<60;y++)for(let x=0;x<200;x++)if(d[(y*200+x)*4+3]>128){top=Math.min(top,y);bottom=y;}return [top,bottom];};
+        const w=ctx.measureText('HH').width, w10=(ctx.font='10px sans-serif',ctx.measureText('HH').width);ctx.font='20px sans-serif';
+        ctx.fillText('HH',10,40);
+        const left=ink(0,10), inside=ink(10,10+Math.ceil(w)), [top,bottom]=rows();
+        ctx.clearRect(0,0,200,60);ctx.textAlign='center';ctx.textBaseline='top';ctx.fillText('HH',100,5);
+        const centered=ink(0,100)>0&&ink(100,200)>0&&Math.abs(ink(0,100)-ink(100,200))<20, [ctop]=rows();
+        return {ratio:Math.round(w/w10*10)/10, left, inside:inside>100, top, bottom, centered, ctop};
+    })()"#).unwrap(), json!({"ratio":2,"left":0,"inside":true,"top":26,"bottom":39,"centered":true,"ctop":9}));
+}

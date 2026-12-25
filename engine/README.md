@@ -595,6 +595,15 @@ Every change is marked with an `rbrowser:` comment.
   shortcut: `bufferedAmount` is always 0, sockets opened by a child frame live until the page
   navigates, no permessage-deflate, interception cannot rewrite the URL, and the rustls path
   refuses proxies; revisit if a site depends on one of these.
+- **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
+  `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
+  whatever the font, so chart labels were unreadable and libraries that size text through a
+  canvas got wrong widths. With the render feature both now use the bundled fonts the page's
+  text falls back to (the CSS `font` shorthand gives size in px/pt/em/rem/%, weight and family):
+  anti-aliased glyphs blended with the fill style (colour, gradient or pattern), `globalAlpha`
+  and clip, placed by `textAlign` and `textBaseline`; `measureText` reports the advance width and
+  the font's ascent and descent. shortcut: no web fonts, italics, shaping or per-glyph fallback,
+  `maxWidth` is ignored and `strokeText` fills; this context has no transforms at all.
 - **Streamed fetch bodies and EventSource** (`obscura-net` `client.rs` `BodyStream`, `ops.rs`
   `op_fetch_body_stream`/`op_fetch_body_chunk`, `bootstrap.js`): a fetch body reached
   `Response.body` only once it had ended, so an endless stream delivered nothing, and
