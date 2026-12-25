@@ -181,6 +181,7 @@ impl FrameRealm {
         self.execute_script(
             parent,
             "globalThis.__documentReadyState__ = 'interactive';\
+             try { document.dispatchEvent(new Event('readystatechange')); } catch (_) {}\
              try { document.dispatchEvent(new Event('DOMContentLoaded', \
                  { bubbles: false, cancelable: false })); } catch (_) {}\
              try { window.dispatchEvent(new Event('DOMContentLoaded', \
@@ -364,6 +365,9 @@ impl FrameRealm {
             return vec!["could not run frame scripts: missing realm".to_string()];
         };
 
+        // rbrowser: the parser is still running while these scripts do; dispatch_load_events,
+        // which always follows, moves the document on to interactive and complete.
+        let _ = self.execute_script(parent, "globalThis.__documentReadyState__ = 'loading';");
         let mut problems = Vec::new();
         for (index, script) in scripts.iter().enumerate() {
             if !script.is_classic() {
@@ -1349,6 +1353,32 @@ mod tests {
                 performance.timing.loadEventEnd >= load[2]];
         })()"#).unwrap(), serde_json::json!([true, true, true, true]));
         assert_eq!(parent.evaluate("performance.timing.loadEventEnd").unwrap().as_f64(), Some(0.0));
+    }
+
+    #[test]
+    fn script_elements_reflect_async_defer_and_nomodule() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
+            "<html><body><script id=a async src=a.js></script><script id=b defer nomodule integrity=sha384-x src=b.js></script></body></html>").unwrap();
+        let expr = "(() => { const a = document.getElementById('a'), b = document.getElementById('b'); \
+            const n = document.createElement('script'), m = document.createElement('script'); m.async = false; \
+            return [a.async, a.defer, b.async, b.defer, b.noModule, b.integrity, n.async, m.async, \
+              m.hasAttribute('async'), document.body.async === undefined]; })()";
+        assert_eq!(frame.evaluate(&mut parent, expr).unwrap(),
+            serde_json::json!([true, false, false, true, true, "sha384-x", true, false, false, true]));
+    }
+
+    #[test]
+    fn frame_parser_scripts_see_the_document_loading() {
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
+            "<html><body><script>globalThis.states = [document.readyState];\
+             document.addEventListener('readystatechange', () => states.push(document.readyState));\
+             document.addEventListener('DOMContentLoaded', () => states.push('dcl'));</script></body></html>").unwrap();
+        assert!(frame.run_document_scripts(&mut parent, |_| None).is_empty());
+        frame.dispatch_load_events(&mut parent).unwrap();
+        assert_eq!(frame.evaluate(&mut parent, "states.join()").unwrap(),
+            serde_json::json!("loading,interactive,dcl,complete"));
     }
 
     #[test]

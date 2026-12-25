@@ -657,6 +657,11 @@ Every change is marked with an `rbrowser:` comment.
   always laid out at its max-content width, so a lone float of text ran past its container on one line.
   Both float paths (the escaping float wrapper and taffy's native float layout) now clamp it to the
   available width, never below its min-content width.
+- **Frame readyState and script reflection** (`frame.rs`, `bootstrap.js`): a frame document reported
+  `readyState` "complete" while its parser scripts ran and never fired `readystatechange` at
+  "interactive"; it now goes loading, interactive, complete. `<script>` elements had no `async`, `defer`,
+  `noModule` or `integrity` properties (scripts that set `async` only made an expando); they now
+  reflect their attributes, and `createElement('script')` reports `async` true until it is assigned.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a
