@@ -7786,47 +7786,7 @@ fn two(value: &str) -> (&str, &str) {
 /// a percentage, deferring resolution to the containing-block width in the
 /// top-down pass (recorded in `margin_percent`).
 fn set_margin_side(style: &mut LayoutStyle, idx: usize, value: &str) {
-    let v = value.trim();
-    let is_auto = v.eq_ignore_ascii_case("auto");
-    if let Some(expression) = deferred_length_expression(v) {
-        style.margin_expressions[idx] = Some(expression);
-        style.margin_percent[idx] = None;
-        style.margin_relative[idx] = None;
-        style.margin_auto[idx] = false;
-        set_margin_px(&mut style.margin, idx, 0.0);
-        return;
-    }
-    style.margin_expressions[idx] = None;
-    if let Some(frac) = percent_fraction(v) {
-        style.margin_percent[idx] = Some(frac);
-        style.margin_relative[idx] = None;
-        set_margin_px(&mut style.margin, idx, 0.0);
-        style.margin_auto[idx] = false;
-        return;
-    }
-    let dimension = dimension_value(v);
-    match dimension {
-        crate::Dimension::Px(px) => {
-            set_margin_px(&mut style.margin, idx, px);
-            style.margin_relative[idx] = None;
-        }
-        crate::Dimension::Em(_)
-        | crate::Dimension::Ex(_)
-        | crate::Dimension::Rem(_)
-        | crate::Dimension::Vw(_)
-        | crate::Dimension::Vh(_)
-        | crate::Dimension::Vmin(_)
-        | crate::Dimension::Vmax(_) => {
-            set_margin_px(&mut style.margin, idx, 0.0);
-            style.margin_relative[idx] = Some(dimension);
-        }
-        _ => {
-            set_margin_px(&mut style.margin, idx, 0.0);
-            style.margin_relative[idx] = None;
-        }
-    }
-    style.margin_auto[idx] = is_auto;
-    style.margin_percent[idx] = None;
+    assign_margin_side(style, idx, margin_side(value));
 }
 
 fn set_margin_px(margin: &mut Edges, idx: usize, px: f32) {
@@ -7843,41 +7803,7 @@ fn set_margin_px(margin: &mut Edges, idx: usize, px: f32) {
 /// recorded in `padding_percent` and resolved against the containing-block
 /// width during the top-down pass; a length is stored directly.
 fn set_padding_side(style: &mut LayoutStyle, idx: usize, value: &str) {
-    let value = value.trim();
-    if let Some(expression) = deferred_length_expression(value) {
-        style.padding_expressions[idx] = Some(expression);
-        style.padding_percent[idx] = None;
-        style.padding_relative[idx] = None;
-        set_padding_px(&mut style.padding, idx, 0.0);
-        return;
-    }
-    style.padding_expressions[idx] = None;
-    if let Some(frac) = percent_fraction(value) {
-        style.padding_percent[idx] = Some(frac);
-        style.padding_relative[idx] = None;
-        set_padding_px(&mut style.padding, idx, 0.0);
-        return;
-    }
-    let dimension = dimension_value(value);
-    match dimension {
-        crate::Dimension::Px(px) => {
-            set_padding_px(&mut style.padding, idx, px);
-            style.padding_relative[idx] = None;
-            style.padding_percent[idx] = None;
-        }
-        crate::Dimension::Em(_)
-        | crate::Dimension::Ex(_)
-        | crate::Dimension::Rem(_)
-        | crate::Dimension::Vw(_)
-        | crate::Dimension::Vh(_)
-        | crate::Dimension::Vmin(_)
-        | crate::Dimension::Vmax(_) => {
-            set_padding_px(&mut style.padding, idx, 0.0);
-            style.padding_relative[idx] = Some(dimension);
-            style.padding_percent[idx] = None;
-        }
-        _ => {}
-    }
+    assign_padding_side(style, idx, padding_side(value));
 }
 
 fn set_padding_px(padding: &mut Edges, idx: usize, px: f32) {
@@ -7893,6 +7819,13 @@ fn set_padding_px(padding: &mut Edges, idx: usize, px: f32) {
 /// `padding: <t> <r>? <b>? <l>?`, percentage-aware per side.
 fn apply_padding_shorthand(style: &mut LayoutStyle, value: &str) {
     let toks = split_ws_paren(value);
+    if let [single] = toks.as_slice() {
+        let side = padding_side(single);
+        for idx in 0..4 {
+            assign_padding_side(style, idx, side.clone());
+        }
+        return;
+    }
     let (t, r, b, l) = match toks.as_slice() {
         [a] => (*a, *a, *a, *a),
         [v, h] => (*v, *h, *v, *h),
@@ -7921,8 +7854,92 @@ fn percent_fraction(tok: &str) -> Option<f32> {
 
 /// `margin: <t> <r>? <b>? <l>?` with per-side `auto` (so `margin: 0 auto`
 /// centers).
+/// rbrowser: one margin or padding side as a value sets it, parsed once so a shorthand with one
+/// value (`margin:0` in reset rules on every element) does not parse it four times.
+#[derive(Clone)]
+struct BoxSide {
+    expression: Option<String>,
+    percent: Option<f32>,
+    relative: Option<crate::Dimension>,
+    px: f32,
+    auto: bool,
+}
+
+fn margin_side(value: &str) -> BoxSide {
+    let v = value.trim();
+    if let Some(expression) = deferred_length_expression(v) {
+        return BoxSide { expression: Some(expression), percent: None, relative: None, px: 0.0, auto: false };
+    }
+    if let Some(frac) = percent_fraction(v) {
+        return BoxSide { expression: None, percent: Some(frac), relative: None, px: 0.0, auto: false };
+    }
+    let dimension = dimension_value(v);
+    let (px, relative) = match dimension {
+        crate::Dimension::Px(px) => (px, None),
+        crate::Dimension::Em(_)
+        | crate::Dimension::Ex(_)
+        | crate::Dimension::Rem(_)
+        | crate::Dimension::Vw(_)
+        | crate::Dimension::Vh(_)
+        | crate::Dimension::Vmin(_)
+        | crate::Dimension::Vmax(_) => (0.0, Some(dimension)),
+        _ => (0.0, None),
+    };
+    BoxSide { expression: None, percent: None, relative, px, auto: v.eq_ignore_ascii_case("auto") }
+}
+
+fn assign_margin_side(style: &mut LayoutStyle, idx: usize, side: BoxSide) {
+    style.margin_expressions[idx] = side.expression;
+    style.margin_percent[idx] = side.percent;
+    style.margin_relative[idx] = side.relative;
+    style.margin_auto[idx] = side.auto;
+    set_margin_px(&mut style.margin, idx, side.px);
+}
+
+/// None for a value padding ignores, which keeps the side as it was.
+fn padding_side(value: &str) -> Option<BoxSide> {
+    let value = value.trim();
+    if let Some(expression) = deferred_length_expression(value) {
+        return Some(BoxSide { expression: Some(expression), percent: None, relative: None, px: 0.0, auto: false });
+    }
+    if let Some(frac) = percent_fraction(value) {
+        return Some(BoxSide { expression: None, percent: Some(frac), relative: None, px: 0.0, auto: false });
+    }
+    let dimension = dimension_value(value);
+    match dimension {
+        crate::Dimension::Px(px) => Some(BoxSide { expression: None, percent: None, relative: None, px, auto: false }),
+        crate::Dimension::Em(_)
+        | crate::Dimension::Ex(_)
+        | crate::Dimension::Rem(_)
+        | crate::Dimension::Vw(_)
+        | crate::Dimension::Vh(_)
+        | crate::Dimension::Vmin(_)
+        | crate::Dimension::Vmax(_) => Some(BoxSide { expression: None, percent: None, relative: Some(dimension), px: 0.0, auto: false }),
+        // An ignored value still clears the side's expression, as before.
+        _ => None,
+    }
+}
+
+fn assign_padding_side(style: &mut LayoutStyle, idx: usize, side: Option<BoxSide>) {
+    let Some(side) = side else {
+        style.padding_expressions[idx] = None;
+        return;
+    };
+    style.padding_expressions[idx] = side.expression;
+    style.padding_percent[idx] = side.percent;
+    style.padding_relative[idx] = side.relative;
+    set_padding_px(&mut style.padding, idx, side.px);
+}
+
 fn apply_margin_shorthand(style: &mut LayoutStyle, value: &str) {
     let toks = split_ws_paren(value);
+    if let [single] = toks.as_slice() {
+        let side = margin_side(single);
+        for idx in 0..4 {
+            assign_margin_side(style, idx, side.clone());
+        }
+        return;
+    }
     let (t, r, b, l) = match toks.as_slice() {
         [a] => (*a, *a, *a, *a),
         [v, h] => (*v, *h, *v, *h),
@@ -10148,6 +10165,31 @@ mod tests {
         assert!(!supports_declaration("container-name", "main not"));
         assert!(supports_declaration("container", "main/inline-size"));
         assert!(!supports_declaration("container", "main/unknown"));
+    }
+
+    #[test]
+    fn single_value_box_shorthands_match_their_longhands() {
+        let sides = |s: &LayoutStyle| format!(
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            s.margin, s.margin_auto, s.margin_percent, s.margin_relative, s.margin_expressions,
+            s.padding, s.padding_percent, s.padding_relative, s.padding_expressions,
+        );
+        for value in ["0", "3px", "1.5em", "10%", "auto", "calc(1px + 2%)", "bogus"] {
+            let base = "margin:7px 1em 5% auto;padding:9px 2em 4% calc(3px)";
+            let short = compute_style("div", Some(&format!("{base};margin:{value};padding:{value}")));
+            let long = compute_style("div", Some(&format!(
+                "{base};margin-top:{value};margin-right:{value};margin-bottom:{value};margin-left:{value};\
+                 padding-top:{value};padding-right:{value};padding-bottom:{value};padding-left:{value}"
+            )));
+            assert_eq!(sides(&short), sides(&long), "{value}");
+        }
+        // An ignored padding value keeps the side but drops its expression; auto margins stay auto.
+        let s = compute_style("div", Some("margin:3px;margin:auto;padding:9px 2em 4% calc(3px);padding:bogus"));
+        assert_eq!(s.margin_auto, [true; 4]);
+        assert_eq!(s.margin, Edges::default());
+        assert_eq!(s.padding.top, 9.0);
+        assert_eq!(s.padding_percent[2], Some(0.04));
+        assert!(s.padding_relative[1].is_some() && s.padding_expressions[3].is_none());
     }
 
     #[test]

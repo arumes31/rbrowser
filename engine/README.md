@@ -321,6 +321,13 @@ Every change is marked with an `rbrowser:` comment.
   resumes after every source of a fixture with later `@keyframes`, `@layer`, `@property`,
   `@container` and pseudo-element rules, and by resuming after every source of the YouTube,
   theverge, tgju and nova styles: all equal to a full parse.
+- **One-value `margin` and `padding` parse their value once** (`style.rs` `margin_side`,
+  `padding_side`): reset rules give every element `margin:0;padding:0`, and the shorthand parsed the
+  same value for each of the four sides. The side is now parsed once and copied; the per-side rules
+  are unchanged (an ignored padding value keeps the side and drops only its expression). Twitch,
+  40 s, 200 cascades: margin 0.9-1.2 µs to 0.54-0.59 µs per declaration, padding 0.8-1.07 to
+  0.45-0.47 µs, all declaration application 0.70-0.93 s to 0.65 s. Checked by a unit test against
+  the longhands and fixed values, and a mutation check.
 - **Repeated full stylesheet parses reuse rule texts** (`css.rs` `RULE_TEXT_MEMO`): from a document's
   second full parse on, compiled selectors and split declarations are kept by their text and reused
   by the next full parse, which then keeps only what it used. Both depend only on the text and the
