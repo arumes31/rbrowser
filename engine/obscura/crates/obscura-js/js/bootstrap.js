@@ -2733,7 +2733,7 @@ function __prepareInsertedSubtree(root) {
 
 function _seedDetachedTreeState(node) {
   node._treeDetachedExact = true;
-  node._treeParent = null;
+  node[_kTreeParent] = null;
   node._treeParentEpoch = _treeMutationEpoch;
   node._treeConnected = false;
   node._treeConnectedEpoch = _treeMutationEpoch;
@@ -2741,7 +2741,7 @@ function _seedDetachedTreeState(node) {
 
 function _seedInsertedTreeState(node, parent, connected) {
   node._treeDetachedExact = false;
-  node._treeParent = parent;
+  node[_kTreeParent] = parent;
   node._treeParentEpoch = _treeMutationEpoch;
   node._treeConnected = !!connected;
   node._treeConnectedEpoch = _treeMutationEpoch;
@@ -3147,6 +3147,17 @@ function _attributePositionKey(node) {
   return _attributePositionOrder.get(node);
 }
 
+// rbrowser: engine references from a node to other objects stay out of Object.keys and
+// JSON.stringify, so JSON.stringify(element) does not throw a circular-structure error.
+// shortcut: primitive bookkeeping (_nid, _tagName, ...) stays enumerable, since defining
+// it per node doubled wrapper creation; hide it if a site inspects node keys.
+const _kTreeParent = Symbol("treeParent");
+function _slot(object, name, value) {
+  if (Object.hasOwn(object, name)) return (object[name] = value);
+  Object.defineProperty(object, name, { value, writable: true, configurable: true });
+  return value;
+}
+
 class Node {
   static ELEMENT_NODE = 1;
   static ATTRIBUTE_NODE = 2;
@@ -3234,9 +3245,9 @@ class Node {
   get parentNode() {
     if (this._shadowParent) return this._shadowParent;
     if (this._treeDetachedExact) return null;
-    if (this._treeParentEpoch === _treeMutationEpoch) return this._treeParent;
+    if (this._treeParentEpoch === _treeMutationEpoch) return this[_kTreeParent];
     const parent = _wrap(_domLink(this._nid, 0));
-    this._treeParent = parent;
+    this[_kTreeParent] = parent;
     this._treeParentEpoch = _treeMutationEpoch;
     return parent;
   }
@@ -4721,7 +4732,7 @@ class Element extends Node {
   get nextElementSibling() { let s = this.nextSibling; while(s && s.nodeType !== 1) s = s.nextSibling; return s; }
   get previousElementSibling() { let s = this.previousSibling; while(s && s.nodeType !== 1) s = s.previousSibling; return s; }
   get classList() {
-    if (!this._classList) this._classList = new DOMTokenList(this, "class");
+    if (!this._classList) _slot(this, "_classList", new DOMTokenList(this, "class"));
     return this._classList;
   }
   get relList() {
@@ -4916,7 +4927,7 @@ class Element extends Node {
   hasAttributes() { return this.attributes.length > 0; }
   getAttributeNames() { return _domParse("attribute_names", this._nid) || []; }
   get attributes() {
-    if (!this._attributes) this._attributes = new NamedNodeMap(this);
+    if (!this._attributes) _slot(this, "_attributes", new NamedNodeMap(this));
     return this._attributes;
   }
   getAttributeNS(ns, n) { return _domParse("get_attribute_ns", this._nid, String(ns == null ? "" : ns) + "\0" + String(n)); }
@@ -5045,7 +5056,7 @@ class Element extends Node {
     if (!_scriptingEnabled) return null;
     // name = 'onclick' / 'onsubmit' / etc. Compile the content attribute
     // as a function body on first read and cache it on the instance.
-    const cache = this.__inlineHandlerCache || (this.__inlineHandlerCache = {});
+    const cache = this.__inlineHandlerCache || _slot(this, "__inlineHandlerCache", {});
     if (Object.prototype.hasOwnProperty.call(cache, name)) return cache[name];
     const src = this.getAttribute && _attr('getAttribute', this, name);
     if (src == null) { cache[name] = null; return null; }
@@ -6075,6 +6086,7 @@ class Element extends Node {
     const dataKeys = () => el.getAttributeNames()
       .filter((n) => n.startsWith("data-"))
       .map((n) => _cssKebabToCamel(n.slice(5)));
+    _slot(this, "_dataset", undefined);
     this._dataset = new Proxy(new DOMStringMap(_domStringMapConstructionKey), {
       get(target, k, receiver) {
         if (typeof k === "string" && el.hasAttribute(attrFor(k))) return el.getAttribute(attrFor(k));
@@ -7535,7 +7547,7 @@ class Document extends Node {
   get scrollingElement() { return this.documentElement; }
   get implementation() {
     if (!this._implementation) {
-      this._implementation = new DOMImplementation(_domImplementationToken, this);
+      _slot(this, "_implementation", new DOMImplementation(_domImplementationToken, this));
     }
     return this._implementation;
   }
@@ -7552,7 +7564,7 @@ class Document extends Node {
   // rbrowser: undetectable like every browser's, so if (document.all) still takes the standards path.
   get all() {
     // The collection is falsy, so the cache test compares with undefined.
-    if (this._allCollection === undefined) this._allCollection = _makeAllCollection(this);
+    if (this._allCollection === undefined) _slot(this, "_allCollection", _makeAllCollection(this));
     return this._allCollection;
   }
   get cookie() {
@@ -16179,6 +16191,10 @@ Object.defineProperty(globalThis, '__obscura_webdriverElementInfo', { writable: 
 // "insert target is an iframe" branch took `contentDocument.head` of <head>
 // itself and failed with "Couldn't find a style target".
 globalThis.HTMLIFrameElement = class HTMLIFrameElement extends Element {
+  constructor(nid, token) {
+    super(nid, token);
+    for (const name of ["_iframeDoc", "_iframeWin", "_iframeRequest"]) _slot(this, name, undefined);
+  }
   get srcdoc() { return _attr('getAttribute', this, 'srcdoc') || ''; }
   set srcdoc(value) { _attr('setAttribute', this, 'srcdoc', value); }
 };
@@ -19864,7 +19880,7 @@ Element.prototype.attachShadow = function attachShadow(opts) {
   if (shadow._slotAssignment === 'manual') (_manualSlotHosts ??= new WeakSet()).add(this);
   _treeMutationEpoch++;
   shadow._treeDetachedExact = false;
-  shadow._treeParent = null;
+  shadow[_kTreeParent] = null;
   shadow._treeParentEpoch = _treeMutationEpoch;
   shadow._treeConnected = this.isConnected;
   shadow._treeConnectedEpoch = _treeMutationEpoch;
@@ -22502,7 +22518,7 @@ if (typeof FontFace === 'undefined') {
   };
   Object.defineProperty(Document.prototype, 'fonts', {
     get() {
-      if (!this._fonts) this._fonts = new FontFaceSet([], this);
+      if (!this._fonts) _slot(this, "_fonts", new FontFaceSet([], this));
       if (this === _document && typeof __obscuraCore.ops.op_selected_font_faces === 'function')
         _activeFontDemandSet = this._fonts;
       return this._fonts;

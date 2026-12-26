@@ -1380,6 +1380,18 @@ mod tests {
     }
 
     #[test]
+    fn nodes_serialize_without_engine_references() {
+        let mut parent = page("https://parent.example/", "<html><body><div id=d class=a data-x=1>t</div><iframe id=f></iframe></body></html>");
+        let expr = "(() => { const d = document.getElementById('d'); d.classList.add('b'); d.dataset.y = '2'; \
+            d.attributes.length; d.setAttribute('onclick', 'void 0'); d.onclick; d.firstChild.parentNode; d.parentNode; \
+            document.implementation; document.all; document.fonts; const f = document.getElementById('f'); f.contentWindow; \
+            const nodes = [document, document.documentElement, document.body, d, d.firstChild, f]; \
+            const refs = nodes.flatMap((n) => Object.keys(n).filter((k) => n[k] && typeof n[k] === 'object' && !(n[k] instanceof Map))); \
+            return [refs, typeof JSON.stringify(nodes), d.parentNode === document.body, d.firstChild.parentNode === d]; })()";
+        assert_eq!(parent.evaluate(expr).unwrap(), serde_json::json!([[], "string", true, true]));
+    }
+
+    #[test]
     fn frame_parser_scripts_see_the_document_loading() {
         let mut parent = page("https://parent.example/", "<html><body></body></html>");
         let frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
