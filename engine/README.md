@@ -884,3 +884,9 @@ Every change is marked with an `rbrowser:` comment.
   hiding YouTube's `#upload-info` channel name (`flex: 1; flex-basis: 1e-9px; overflow: hidden`
   inside `fit-content` `#owner`). Matching Chrome, row flex containers now measure the item's
   intrinsic content contribution; only column flex containers keep the `flex_basis` shortcut.
+- **Flow button vertical centering** (`obscura-render/src/dom.rs`): HTML `<button>` elements
+  using flow display (`block`/`inline-block`, not author `flex`/`grid`) now vertically center
+  their in-flow children in `compute_absolute_rects` (leaving `position: absolute` children at
+  their computed position) and their shaped text in the `ifc_items.whole` finalize pass
+  (overriding `vertical-align`), matching Chrome (YouTube's search magnifier moved from `y=9`
+  to `y=16` inside the `40px` button at `y=8`).

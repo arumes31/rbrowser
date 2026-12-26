@@ -8646,6 +8646,8 @@ fn layout_dom_once(
                 .collect();
             generated_rects.resize(ifc_items.generated.len(), None);
             compute_absolute_rects(
+                tree,
+                &styles,
                 &taffy_tree,
                 taffy_root,
                 initial_cb_x,
@@ -8703,7 +8705,18 @@ fn layout_dom_once(
             // neighbor) aligns its content per vertical-align; the pure-text
             // leaf path has no inner box to align, so shift the pinned origin
             // by the leftover space instead.
-            if let Some(va @ (crate::VerticalAlign::Middle | crate::VerticalAlign::Bottom)) =
+            // rbrowser: HTML flow buttons center their text vertically inside
+            // their content box, overriding inherited vertical-align.
+            if is_flow_button(tree, *nid, style) {
+                let (_, th) = engine.measure(idx, Some(cw));
+                let content_h = (rect.height
+                    - style.padding.top
+                    - style.padding.bottom
+                    - style.border.top
+                    - style.border.bottom)
+                    .max(0.0);
+                origin.1 += (content_h - th).max(0.0) / 2.0;
+            } else if let Some(va @ (crate::VerticalAlign::Middle | crate::VerticalAlign::Bottom)) =
                 style.vertical_align
             {
                 let (_, th) = engine.measure(idx, Some(cw));
@@ -9902,7 +9915,18 @@ fn resolve_named_placement(
     }
 }
 
+// rbrowser: HTML flow buttons (not author flex/grid) center their inner content vertically.
+fn is_flow_button(tree: &DomTree, id: NodeId, style: &crate::LayoutStyle) -> bool {
+    !matches!(style.display, crate::Display::Flex | crate::Display::Grid)
+        && tree.borrow_node(id).is_some_and(|node| {
+            node.as_element()
+                .is_some_and(|el| el.local.as_ref() == "button")
+        })
+}
+
 fn compute_absolute_rects(
+    tree: &DomTree,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     taffy_tree: &TaffyTree<usize>,
     taffy_id: taffy::NodeId,
     abs_x: f32,
@@ -9926,8 +9950,42 @@ fn compute_absolute_rects(
             height: layout.size.height,
         };
 
+        let mut in_flow_shift_y = 0.0;
         if let Some(dom_id) = id_map.get(&taffy_id) {
             rects.insert(*dom_id, rect);
+            if styles
+                .get(dom_id)
+                .is_some_and(|style| is_flow_button(tree, *dom_id, style))
+            {
+                if let Ok(children) = taffy_tree.children(taffy_id) {
+                    let mut min_top = f32::INFINITY;
+                    let mut max_bottom = f32::NEG_INFINITY;
+                    for &child_id in &children {
+                        if taffy_tree
+                            .style(child_id)
+                            .is_ok_and(|s| s.position == taffy::Position::Absolute)
+                        {
+                            continue;
+                        }
+                        if let Ok(cl) = taffy_tree.layout(child_id) {
+                            min_top = min_top.min(cl.location.y - cl.margin.top);
+                            max_bottom =
+                                max_bottom.max(cl.location.y + cl.size.height + cl.margin.bottom);
+                        }
+                    }
+                    if min_top.is_finite() {
+                        let content_top = layout.border.top + layout.padding.top;
+                        let content_h = (layout.size.height
+                            - content_top
+                            - layout.padding.bottom
+                            - layout.border.bottom)
+                            .max(0.0);
+                        let used_h = (max_bottom - min_top).max(0.0);
+                        let free = (content_h - used_h).max(0.0);
+                        in_flow_shift_y = (content_top + free / 2.0 - min_top).max(0.0);
+                    }
+                }
+            }
             if let taffy::tree::DetailedLayoutInfo::Grid(info) = taffy_tree.detailed_layout_info(taffy_id) {
                 let right = info.columns.end_offset;
                 let bottom = info.rows.end_offset;
@@ -9957,11 +10015,22 @@ fn compute_absolute_rects(
 
         if let Ok(children) = taffy_tree.children(taffy_id) {
             for child_id in children {
+                let child_abs_y = if in_flow_shift_y > 0.0
+                    && !taffy_tree
+                        .style(child_id)
+                        .is_ok_and(|s| s.position == taffy::Position::Absolute)
+                {
+                    y + in_flow_shift_y
+                } else {
+                    y
+                };
                 compute_absolute_rects(
+                    tree,
+                    styles,
                     taffy_tree,
                     child_id,
                     x,
-                    y,
+                    child_abs_y,
                     id_map,
                     words,
                     rects,
@@ -25754,5 +25823,87 @@ mod tests {
 
         let colvp = rect("colvp");
         assert!(colvp.height > 10.0, "colvp={colvp:?}");
+    }
+
+    #[test]
+    fn flow_button_centers_in_flow_children_and_text_vertically() {
+        let tree = parse_html(
+            r#"<style>
+                html, body { margin: 0; font: 14px Arial, sans-serif }
+                button { width: 64px; height: 40px; padding: 0; margin: 0; border: 1px solid #d3d3d3; box-sizing: border-box }
+            </style>
+            <button id="b_blk" style="display:block"><div id="c_blk" style="width:24px;height:10px"></div></button>
+            <button id="b_ib" style="display:inline-block"><div id="c_ib" style="width:24px;height:10px"></div></button>
+            <button id="b_if" style="display:block"><span id="c_if" style="display:inline-flex;width:24px;height:24px"></span></button>
+            <button id="b_fl" style="display:flex;align-items:flex-start"><span id="c_fl" style="width:24px;height:24px"></span></button>
+            <button id="b_abs" style="display:block;position:relative"><span id="c_abs" style="position:absolute;top:0;left:0;width:8px;height:8px"></span><div id="c_inflow" style="width:24px;height:10px"></div></button>
+            <button id="b_txt" style="display:block;vertical-align:bottom;color:#000">Go</button>"#,
+        );
+        #[cfg_attr(not(feature = "paint"), allow(unused_mut))]
+        let mut laid = layout_dom(&tree, (1280.0, 720.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert!(
+            (rect("c_blk").y - (rect("b_blk").y + 15.0)).abs() <= 0.5,
+            "b_blk={:?} c_blk={:?}",
+            rect("b_blk"),
+            rect("c_blk")
+        );
+        assert!(
+            (rect("c_ib").y - (rect("b_ib").y + 15.0)).abs() <= 0.5,
+            "b_ib={:?} c_ib={:?}",
+            rect("b_ib"),
+            rect("c_ib")
+        );
+        assert!(
+            (rect("c_if").y - (rect("b_if").y + 8.0)).abs() <= 0.5,
+            "b_if={:?} c_if={:?}",
+            rect("b_if"),
+            rect("c_if")
+        );
+        assert!(
+            (rect("c_fl").y - (rect("b_fl").y + 1.0)).abs() <= 0.5,
+            "b_fl={:?} c_fl={:?}",
+            rect("b_fl"),
+            rect("c_fl")
+        );
+        assert!(
+            (rect("c_abs").y - (rect("b_abs").y + 1.0)).abs() <= 0.5,
+            "b_abs={:?} c_abs={:?}",
+            rect("b_abs"),
+            rect("c_abs")
+        );
+        assert!(
+            (rect("c_inflow").y - (rect("b_abs").y + 15.0)).abs() <= 0.5,
+            "b_abs={:?} c_inflow={:?}",
+            rect("b_abs"),
+            rect("c_inflow")
+        );
+
+        #[cfg(feature = "paint")]
+        {
+            let b_txt_id = tree.get_element_by_id("b_txt").unwrap();
+            let b_txt = laid.rects[&b_txt_id];
+            let idx = laid.ifc_items[&b_txt_id];
+            let mut pixmap = tiny_skia::Pixmap::new(128, 300).unwrap();
+            laid.text_engine.paint_item(idx, &mut pixmap, (0.0, 0.0));
+            let mut min_y = u32::MAX;
+            let mut max_y = 0u32;
+            for py in 0..pixmap.height() {
+                for px in 0..pixmap.width() {
+                    if pixmap.pixel(px, py).is_some_and(|p| p.alpha() > 0) {
+                        min_y = min_y.min(py);
+                        max_y = max_y.max(py);
+                    }
+                }
+            }
+            assert!(min_y <= max_y, "no glyphs painted for b_txt");
+            let center_y = (min_y + max_y) as f32 / 2.0;
+            let box_center_y = b_txt.y + b_txt.height / 2.0;
+            assert!(
+                (center_y - box_center_y).abs() <= 4.0,
+                "b_txt={b_txt:?} min_y={min_y} max_y={max_y} center_y={center_y} box_center_y={box_center_y}"
+            );
+        }
     }
 }
