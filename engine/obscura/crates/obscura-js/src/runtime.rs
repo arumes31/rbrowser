@@ -1704,8 +1704,13 @@ impl ObscuraJsRuntime {
     }
 
     /// rbrowser: new windows the page opened since the last call.
-    pub fn take_pending_popups(&self) -> Vec<String> {
+    pub fn take_pending_popups(&self) -> Vec<crate::ops::PendingPopup> {
         std::mem::take(&mut self.state.borrow_mut().pending_popups)
+    }
+
+    /// rbrowser: requests for windows in other pages since the last call.
+    pub fn take_pending_window_requests(&self) -> Vec<crate::ops::WindowRequest> {
+        std::mem::take(&mut self.state.borrow_mut().pending_window_requests)
     }
 
     /// Session history index that accompanies the pending navigation when
@@ -5694,9 +5699,9 @@ mod tests {
         assert!(rt.take_pending_navigation_request().is_none());
         // One activation opens one window.
         rt.evaluate(&format!("{activate} window.open('/b'), window.open('/c')")).unwrap();
-        assert_eq!(rt.take_pending_popups(), vec!["http://example.com/b".to_string()]);
+        assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.url).collect::<Vec<_>>(), vec!["http://example.com/b".to_string()]);
         rt.evaluate(&format!("{activate} document.getElementById('blank').click()")).unwrap();
-        assert_eq!(rt.take_pending_popups(), vec!["http://example.com/next".to_string()]);
+        assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.url).collect::<Vec<_>>(), vec!["http://example.com/next".to_string()]);
         assert!(rt.take_pending_navigation_request().is_none(), "a _blank link keeps the page");
         // Other schemes are not opened; _self navigates this page.
         rt.evaluate(&format!("{activate} window.open('javascript:alert(1)')")).unwrap();
@@ -5712,8 +5717,44 @@ mod tests {
         // A GET form with a new-window target opens its submission there; the page stays.
         rt.evaluate("document.body.insertAdjacentHTML('beforeend', \"<form id=f action='/search' target=_blank><input name=q value='a b'></form>\")").unwrap();
         rt.evaluate(&format!("{activate} document.getElementById('f').requestSubmit()")).unwrap();
-        assert_eq!(rt.take_pending_popups(), vec!["http://example.com/search?q=a+b".to_string()]);
+        assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.url).collect::<Vec<_>>(), vec!["http://example.com/search?q=a+b".to_string()]);
         assert!(rt.take_pending_navigation_request().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opened_windows_and_openers_reach_each_other_through_the_cdp_layer() {
+        use crate::ops::WindowRequest;
+        let mut rt = setup_runtime("<p>x</p>");
+        let activate = "__obscura_markTrusted(new MouseEvent('mousedown')),";
+        // noopener keeps returning null; the tab still opens, unreachable (token 0).
+        assert_eq!(rt.evaluate(&format!("{activate} String(window.open('/a', '', 'noopener'))")).unwrap(), serde_json::json!("null"));
+        assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.token).collect::<Vec<_>>(), vec![0]);
+        rt.evaluate(&format!("{activate} globalThis.w = window.open('/b')")).unwrap();
+        assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.token).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(rt.evaluate("[w.closed, w.location.href, w === w.self, String(window.opener)].join()").unwrap(),
+            serde_json::json!("false,http://example.com/b,true,null"));
+        rt.evaluate("(() => { w.postMessage({a: 1}, '*'); w.location = '/c'; w.close(); })()").unwrap();
+        assert_eq!(rt.take_pending_window_requests(), vec![
+            WindowRequest::Message { token: 1, origin: "http://example.com".into(), target_origin: "*".into(), data_json: r#"{"v":{"a":1}}"#.into() },
+            WindowRequest::Navigate { token: 1, url: "http://example.com/c".into() },
+            WindowRequest::Close { token: 1 },
+        ]);
+        // The popup's URL is readable while same-origin only.
+        rt.evaluate("__obscura_windowLocation(1, 'https://accounts.example.org/x')").unwrap();
+        assert_eq!(rt.evaluate("(() => { try { return w.location.href; } catch (e) { return e.name; } })()").unwrap(), serde_json::json!("SecurityError"));
+        // Messages arrive as tasks, from the same window object, filtered by targetOrigin.
+        rt.evaluate("(() => { globalThis.got = []; addEventListener('message', e => got.push([e.data, e.origin, e.source === w, e.isTrusted].join()));            __obscura_windowMessage(1, '{\"v\":5}', 'https://accounts.example.org', 'http://example.com');            __obscura_windowMessage(1, '{\"v\":6}', 'https://accounts.example.org', 'https://elsewhere.example'); })()").unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("got.join('|')").unwrap(), serde_json::json!("5,https://accounts.example.org,true,true"));
+        rt.evaluate("__obscura_windowClosed(1)").unwrap();
+        assert_eq!(rt.evaluate("w.closed").unwrap(), serde_json::json!(true));
+        // A tab with an opener reaches it through token 0, and the page may drop it.
+        rt.evaluate("(() => { __obscura_hasOpener = true; opener.postMessage('done', '/'); close(); })()").unwrap();
+        assert_eq!(rt.take_pending_window_requests(), vec![
+            WindowRequest::Message { token: 0, origin: "http://example.com".into(), target_origin: "/".into(), data_json: r#"{"v":"done"}"#.into() },
+            WindowRequest::Close { token: 0 },
+        ]);
+        assert_eq!(rt.evaluate("[opener === opener, (opener = null, String(opener))].join()").unwrap(), serde_json::json!("true,null"));
     }
 
     #[tokio::test(flavor = "current_thread")]

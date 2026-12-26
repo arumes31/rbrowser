@@ -67,6 +67,17 @@ pub(crate) struct ExecutionContextRecord {
 
 pub(crate) type InterruptRoutes = Arc<std::sync::Mutex<HashMap<String, String>>>;
 
+/// rbrowser: a tab a page opened. `token` is the opener's name for it (0: noopener, the pages
+/// cannot reach each other, but the popup may still close itself); `href` is the popup URL last
+/// reported to the opener.
+#[derive(Debug, Clone)]
+pub struct WindowLink {
+    pub opener: String,
+    pub token: u32,
+    pub popup: String,
+    pub href: String,
+}
+
 pub struct CdpContext {
     pub pages: Vec<Page>,
     pub sessions: HashMap<String, String>, // session_id -> page_id
@@ -98,6 +109,8 @@ pub struct CdpContext {
     target_session_counter: u64,
     pub preload_scripts: Vec<(String, String)>, // (identifier, source)
     pub(crate) preload_script_pages: HashMap<String, String>,
+    /// rbrowser: tabs a page opened, so window.open's window and window.opener reach each other.
+    pub window_links: Vec<WindowLink>,
     pub preload_counter: u32,
     // Which sessions asked for each `Runtime.addBinding` name. A binding is a
     // session-scoped subscription in CDP, and a client discards any event whose
@@ -221,6 +234,7 @@ impl CdpContext {
             target_session_counter: 0,
             preload_scripts: Vec::new(),
             preload_script_pages: HashMap::new(),
+            window_links: Vec::new(),
             binding_sessions: HashMap::new(),
             runtime_enabled_sessions: HashSet::new(),
             lifecycle_enabled_sessions: HashSet::new(),
@@ -417,6 +431,7 @@ impl CdpContext {
         self.preload_scripts.retain(|(script_id, _)|
             self.preload_script_pages.get(script_id).is_none_or(|owner| owner != id));
         self.preload_script_pages.retain(|_, owner| owner != id);
+        self.window_links.retain(|link| link.opener != id && link.popup != id);
         self.dom_documents.retain(|_, document| document.page_id != id);
         self.pressed_mouse_frames.remove(id);
         self.hovered_mouse_frames.remove(id);

@@ -1503,7 +1503,7 @@ async fn cdp_processor(
                         runtime_pump_armed = ctx.pages.iter().any(|page| page.has_js());
                     }
                     if let Some(reply_tx) = connection_reply_tx.as_ref() {
-                        for create in take_live_pending_popups(&ctx) {
+                        for create in take_live_pending_popups(&mut ctx) {
                             process_with_interception(&create, &mut ctx, reply_tx, &mut rx, &mut intercept_rx,
                                 &mut intercepted_paused, &mut deferred, false).await;
                             idle_pages.clear();
@@ -1637,7 +1637,7 @@ async fn cdp_processor(
             ).await;
         }
         if let Some(reply_tx) = connection_reply_tx.as_ref() {
-            for create in take_live_pending_popups(&ctx) {
+            for create in take_live_pending_popups(&mut ctx) {
                 process_with_interception(&create, &mut ctx, reply_tx, &mut rx, &mut intercept_rx,
                     &mut intercepted_paused, &mut deferred, false).await;
             }
@@ -1963,15 +1963,78 @@ fn take_live_pending_navigation(
 
 /// rbrowser: `Target.createTarget` messages for the new windows live pages opened, each naming its
 /// opener, so the client sees `Target.targetCreated` with an `openerId` (as Chrome reports popups).
-fn take_live_pending_popups(ctx: &CdpContext) -> Vec<String> {
+/// Also routes what pages asked of their opener or popups (dispatch::WindowLink): messages are
+/// delivered here, closes and navigations become CDP messages, and openers learn popup URLs.
+/// shortcut: a popup lives on its opener's connection, so a popup with its own connection (open
+/// DocDR item) needs this routing moved to where both pages are reachable.
+fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
+    use obscura_js::ops::WindowRequest;
     let mut out = Vec::new();
+    let mut deliveries = Vec::new();
+    // Token 0 is the sender's opener, any other token a popup the sender opened.
+    let resolve = |links: &[dispatch::WindowLink], from: &str, token: u32| {
+        links.iter().find(|link| link.token != 0 && if token == 0 { link.popup == from } else {
+            link.opener == from && link.token == token
+        }).map(|link| if token == 0 { (link.opener.clone(), link.token) } else { (link.popup.clone(), 0) })
+    };
     for page in ctx.pages.iter().filter(|page| page.has_js()) {
-        for url in page.take_pending_popups() {
-            let mut params = json!({ "url": url, "__openerId": page.id });
+        let mut popups = page.take_pending_popups();
+        for request in page.take_pending_window_requests() {
+            match request {
+                WindowRequest::Message { token, origin, target_origin, data_json } => {
+                    if let Some((target, source)) = resolve(&ctx.window_links, &page.id, token) {
+                        let script = format!("globalThis.__obscura_windowMessage?.({source}, {}, {}, {})",
+                            json!(data_json), json!(origin), json!(target_origin));
+                        deliveries.push((target, script));
+                    }
+                }
+                WindowRequest::Close { token } => {
+                    // A window closed before its tab was created is not created.
+                    if token != 0 && popups.iter().any(|popup| popup.token == token) {
+                        popups.retain(|popup| popup.token != token);
+                        continue;
+                    }
+                    let target = if token == 0 {
+                        ctx.window_links.iter().any(|link| link.popup == page.id).then(|| page.id.clone())
+                    } else {
+                        resolve(&ctx.window_links, &page.id, token).map(|(target, _)| target)
+                    };
+                    if let Some(target) = target {
+                        out.push(json!({ "id": 0, "method": "Target.closeTarget", "params": { "targetId": target } }).to_string());
+                    }
+                }
+                WindowRequest::Navigate { token, url } => {
+                    if let Some(popup) = popups.iter_mut().find(|popup| token != 0 && popup.token == token) {
+                        popup.url = url;
+                        continue;
+                    }
+                    if let Some((target, _)) = resolve(&ctx.window_links, &page.id, token) {
+                        out.push(json!({ "id": 0, "method": "Page.navigate", "params": { "url": url },
+                            "sessionId": format!("{target}-session") }).to_string());
+                    }
+                }
+            }
+        }
+        for popup in popups {
+            let mut params = json!({ "url": popup.url, "__openerId": page.id, "__openerToken": popup.token });
             if page.context.id != ctx.default_context.id {
                 params["browserContextId"] = json!(page.context.id);
             }
             out.push(json!({ "id": 0, "method": "Target.createTarget", "params": params }).to_string());
+        }
+    }
+    for link in ctx.window_links.iter_mut().filter(|link| link.token != 0) {
+        let Some(url) = ctx.pages.iter().find(|page| page.id == link.popup).map(|page| page.url_string()) else { continue };
+        if url != link.href {
+            deliveries.push((link.opener.clone(), format!("globalThis.__obscura_windowLocation?.({}, {})", link.token, json!(url))));
+            link.href = url;
+        }
+    }
+    for (target, script) in deliveries {
+        if let Some(page) = ctx.get_page_mut(&target) {
+            if let Err(error) = page.evaluate_script(&script) {
+                tracing::debug!("window message failed: {error}");
+            }
         }
     }
     out
@@ -5318,6 +5381,56 @@ mod tests {
                 if ctx.get_page_mut(&ids[1]).unwrap().evaluate("upgraded") == json!(true) {break;}
             }
         }).await.expect("versionchange must wake the idle page and retain its delayed-close work");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn opened_tabs_and_their_opener_exchange_messages_and_closing() {
+        let mut ctx = crate::dispatch::CdpContext::new();
+        let mut idle_pages = Default::default();
+        let opener = ctx.create_page();
+        let session = Some(format!("{opener}-session"));
+        ctx.sessions.insert(session.clone().unwrap(), opener.clone());
+        crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title>"}), &mut ctx, &session).await.unwrap();
+        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("(() => { __obscura_markTrusted(new MouseEvent('mousedown'));\
+            globalThis.w = window.open('about:blank'); globalThis.got = [];\
+            addEventListener('message', e => got.push([e.data, e.origin, e.source === w].join())); return typeof w; })()"), json!("object"));
+        let create = crate::server::take_live_pending_popups(&mut ctx);
+        assert_eq!(create.len(), 1);
+        let create: serde_json::Value = serde_json::from_str(&create[0]).unwrap();
+        assert_eq!(create["params"]["__openerToken"], json!(1));
+        // A data: document instead of about:blank, which runs no preloads.
+        let mut params = create["params"].clone();
+        params["url"] = json!("data:text/html,<title>popup</title>");
+        let popup = crate::domains::target::handle("createTarget", &params, &mut ctx, &None).await.unwrap()["targetId"]
+            .as_str().unwrap().to_string();
+        let popup_session = Some(format!("{popup}-session"));
+        // The opener survives the popup's next document, and messages flow both ways.
+        crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>step</title>"}), &mut ctx, &popup_session).await.unwrap();
+        assert_eq!(ctx.get_page_mut(&popup).unwrap().evaluate("(() => { globalThis.got = [];\
+            addEventListener('message', e => got.push([e.data, e.source === opener].join()));\
+            opener.postMessage('from-popup', '*'); opener.postMessage('wrong-origin', 'https://example.org'); return opener !== null; })()"), json!(true));
+        ctx.get_page_mut(&opener).unwrap().evaluate("w.postMessage('from-opener', '*')");
+        assert!(crate::server::take_live_pending_popups(&mut ctx).is_empty());
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                pump_live_page_event_loop(&mut ctx, &mut idle_pages).await.unwrap();
+                let opener_got = ctx.get_page_mut(&opener).unwrap().evaluate("got.join('|')");
+                let popup_got = ctx.get_page_mut(&popup).unwrap().evaluate("got.join('|')");
+                if opener_got != json!("") && popup_got != json!("") { break (opener_got, popup_got); }
+            }
+        }).await.unwrap();
+        assert_eq!(delivered, (json!("from-popup,null,true"), json!("from-opener,true")));
+        // The popup closes itself; the opener sees `closed`.
+        ctx.get_page_mut(&popup).unwrap().evaluate("close()");
+        let closes = crate::server::take_live_pending_popups(&mut ctx);
+        assert_eq!(closes.len(), 1);
+        let close: serde_json::Value = serde_json::from_str(&closes[0]).unwrap();
+        crate::domains::target::handle("closeTarget", &close["params"], &mut ctx, &None).await.unwrap();
+        assert!(ctx.get_page(&popup).is_none());
+        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("w.closed"), json!(true));
+        // A page nobody opened cannot close itself.
+        ctx.get_page_mut(&opener).unwrap().evaluate("close()");
+        assert!(crate::server::take_live_pending_popups(&mut ctx).is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]

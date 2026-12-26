@@ -64,9 +64,10 @@ registry, which only works when both are on the same drive (no symlink privilege
 | Window | drag the empty part of the tab row, double-click it to maximize, drag the edges to resize |
 
 Pages that open new windows (`target=_blank` links, `window.open`) open them as new tabs, only
-right after a click or key press (Chrome's popup blocker rule). The new tab has no link back to
-its opener: `window.open` returns `null`, so sign-in popups that report back to the page that
-opened them do not work yet. WebSocket connects for real (Twitch chat arrives); EventSource is still
+right after a click or key press (Chrome's popup blocker rule). `window.open` returns a window
+the page can post messages to, close, navigate and watch for `closed`, and the new tab's
+`window.opener` reaches back across its redirects, so sign-in popups that report to the page that
+opened them work (`noopener` and `_blank` links still give no link back). WebSocket connects for real (Twitch chat arrives); EventSource is still
 a stand-in that opens no connection. A new tab runs on its opener's engine thread, so a busy page in
 one of the two slows the other. Forms with `target=_blank` still submit in the same tab. Cookies and localStorage (`storage\`, written when a tab closes and
 on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
@@ -153,7 +154,7 @@ Gaps the crawl found and that are fixed since: synchronous `XMLHttpRequest` ran 
 iframes were never painted and laid out at 300x150 (which also hid closed shadow roots such as
 Cloudflare Turnstile's), `document.all` was missing, faces of unused font families were fetched, and
 all tabs shared one engine thread. Still open: bot walls that remain with Chrome's fingerprint, YouTube's
-stream refusal, popups that talk to their opener, and layout cost: layout is not incremental, so a page that
+stream refusal, and layout cost: layout is not incremental, so a page that
 inserts nodes one at a time (theverge.com fills its ad slots so, as in Chromium) pays a full
 layout of about 0.7 s each. The CSS cascade is no longer what costs: on a synthetic page of 9,000
 nodes it takes about 15 ms of a 300 ms layout, the rest goes to building the box tree, shaping

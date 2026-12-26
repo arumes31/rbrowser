@@ -157,9 +157,20 @@ Every change is marked with an `rbrowser:` comment.
   transient user activation (5 s after a trusted click or key press) and consumes it, so scripts
   cannot open windows on their own; only http(s) and about:blank open. Links naming a child frame
   load in that frame. GET forms with `target=_blank` (or a name no frame has) open their
-  submission in a new window the same way. shortcut: new windows are always noopener, so
-  `window.open` returns `null`; the window is a target of the opener's connection, so it shares
-  the opener's thread. POST forms with such a target still submit in place.
+  submission in a new window the same way. The window is a target of the opener's connection, so
+  it shares the opener's thread. POST forms with such a target still submit in place.
+- **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
+  `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
+  always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no
+  `window.opener`. Now `window.open` (unless `noopener`/`noreferrer`) returns a window with
+  `postMessage`, `closed`, `close()`, `focus()` and a `location` that navigates the popup and reads
+  its URL while same-origin. The popup's `window.opener` comes from an owned preload, so it
+  survives redirects, and a script-opened tab may `close()` itself. The server routes messages
+  only within a recorded opener/popup pair, checks `targetOrigin` against the receiver at
+  delivery, pushes `closed` when either side's target closes and the popup URL after each change.
+  Tested end to end in the app (open, redirect, post to opener, self-close). shortcut: no
+  `document` access, no MessagePort transfer between tabs, named targets do not reuse an open
+  window, and a popup opened after the opener navigated takes over an older popup's token.
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
   page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
   constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,

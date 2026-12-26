@@ -584,9 +584,13 @@ pub struct ObscuraState {
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
     pub pending_navigation: Option<PendingNavigation>,
-    /// rbrowser: URLs of new windows the page opened (`window.open`, `target=_blank` links), for
-    /// the CDP layer to turn into targets with this page as opener.
-    pub pending_popups: Vec<String>,
+    /// rbrowser: new windows the page opened (`window.open`, `target=_blank` links), for the CDP
+    /// layer to turn into targets with this page as opener.
+    pub pending_popups: Vec<PendingPopup>,
+    /// rbrowser: the last popup token handed out; tokens start at 1, 0 names this page's opener.
+    pub last_window_token: u32,
+    /// rbrowser: messages, closes and navigations for windows in other pages (the opener or a popup).
+    pub pending_window_requests: Vec<WindowRequest>,
     /// The tab's session history as the owning page sees it: entry URLs, the
     /// index of this document's first entry, and the current index. Empty
     /// for frames and for runtimes outside a page, where `history` only
@@ -804,6 +808,24 @@ pub struct PendingFrame {
     pub parent_frame_id: u32,
 }
 
+/// rbrowser: a new window the page opened.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingPopup {
+    pub url: String,
+    /// The page's name for the new window, or 0 for a noopener window the page cannot reach.
+    pub token: u32,
+}
+
+/// rbrowser: what a page asked of a window in another page. `token` is a popup token of the
+/// sending page, or 0 for its opener; the CDP layer resolves it against the pair it recorded.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowRequest {
+    Message { token: u32, origin: String, target_origin: String, data_json: String },
+    /// `window.close()` with token 0 closes the page itself, if a script opened it.
+    Close { token: u32 },
+    Navigate { token: u32, url: String },
+}
+
 /// One `postMessage` in flight between two realms.
 pub struct PendingFrameMessage {
     /// Where it is going. 0 is the page's realm.
@@ -941,6 +963,8 @@ impl ObscuraState {
             stealth_client: None,
             pending_navigation: None,
             pending_popups: Vec::new(),
+            last_window_token: 0,
+            pending_window_requests: Vec::new(),
             session_history: SessionHistory::default(),
             pending_history_traversal: None,
             intercept_tx: None,
@@ -8166,16 +8190,68 @@ fn op_navigate(
     });
 }
 
-/// rbrowser: queues a new window (noopener) for the page's top-level browsing context. The page
-/// checked user activation; frames open windows for the page too.
+/// rbrowser: queues a new window for the page's top-level browsing context and returns its token
+/// (0 when nothing was queued or the window is noopener). The page checked user activation; frames
+/// open windows for the page too.
 #[op2(fast)]
-fn op_open_window(state: &OpState, #[string] url: &str) {
+fn op_open_window(state: &OpState, #[string] url: &str, opener: bool) -> u32 {
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     // A page that loops on window.open must not queue without bound.
-    if gs.pending_popups.len() < 16 {
-        gs.pending_popups.push(url.to_string());
+    if gs.pending_popups.len() >= 16 {
+        return 0;
     }
+    let token = if opener {
+        gs.last_window_token = gs.last_window_token.wrapping_add(1).max(1);
+        gs.last_window_token
+    } else {
+        0
+    };
+    gs.pending_popups.push(PendingPopup { url: url.to_string(), token });
+    token
+}
+
+fn push_window_request(state: &OpState, request: WindowRequest) {
+    let gs = state.borrow::<SharedState>().clone();
+    let mut gs = gs.borrow_mut();
+    // Same bound as frame messages: a page posting in a loop must not grow the queue without end.
+    if gs.pending_window_requests.len() < frame_message_queue_entry_limit() {
+        gs.pending_window_requests.push(request);
+    }
+}
+
+/// rbrowser: `postMessage` to the opener (token 0) or to a popup, from the calling realm's origin.
+#[op2(fast)]
+fn op_post_window_message(
+    scope: &mut v8::PinScope,
+    state: &OpState,
+    token: u32,
+    #[string] target_origin: &str,
+    #[string] data_json: &str,
+) {
+    if data_json.len() > frame_message_queue_byte_limit() {
+        return;
+    }
+    let source = realm_state(scope, state);
+    let source = source.borrow();
+    let origin = source.inherited_origin.clone().unwrap_or_else(|| {
+        url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".to_string())
+    });
+    drop(source);
+    push_window_request(state, WindowRequest::Message {
+        token, origin, target_origin: target_origin.to_string(), data_json: data_json.to_string(),
+    });
+}
+
+#[op2(fast)]
+fn op_close_window(state: &OpState, token: u32) {
+    push_window_request(state, WindowRequest::Close { token });
+}
+
+#[op2(fast)]
+fn op_navigate_window(state: &OpState, token: u32, #[string] url: &str) {
+    push_window_request(state, WindowRequest::Navigate { token, url: url.to_string() });
 }
 
 #[op2]
@@ -10223,6 +10299,9 @@ pub fn build_extension() -> Extension {
         op_session_storage(),
         op_navigate(),
         op_open_window(),
+        op_post_window_message(),
+        op_close_window(),
+        op_navigate_window(),
         op_navigate_post(),
         op_session_history(),
         op_history_traverse(),

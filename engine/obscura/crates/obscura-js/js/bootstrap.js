@@ -13256,15 +13256,16 @@ globalThis.__obscura_markTrusted = function(ev) {
   return ev;
 };
 
-// rbrowser: opens a new window (always noopener) for http(s) or about:blank. Like Chrome's popup
-// blocker it needs transient user activation, 5 s after a click or key press, and consumes it.
-function _openWindow(url) {
-  if (!(_activationClock() - _lastActivationAt < 5000)) return false;
+// rbrowser: opens a new window for http(s) or about:blank and returns the window this page can
+// reach (null when refused or noopener). Like Chrome's popup blocker it needs transient user
+// activation, 5 s after a click or key press, and consumes it.
+function _openWindow(url, opener) {
+  if (!(_activationClock() - _lastActivationAt < 5000)) return null;
   const href = _resolveUrl(url === undefined || url === null || String(url) === '' ? 'about:blank' : url);
-  if (!/^(https?:\/\/|about:blank$)/i.test(href)) return false;
+  if (!/^(https?:\/\/|about:blank$)/i.test(href)) return null;
   _lastActivationAt = -Infinity;
-  __obscuraCore.ops.op_open_window(href);
-  return true;
+  const token = __obscuraCore.ops.op_open_window(href, !!opener);
+  return token ? _openedWindow(token, href) : null;
 }
 
 // rbrowser: follows an activated link to its target: a new window for `_blank` or a name no frame
@@ -20049,7 +20050,18 @@ navigator.keyboard = {
 navigator.gpu = { requestAdapter() { return Promise.resolve(null); } };
 navigator.wakeLock = { request() { return Promise.reject(new DOMException('Not allowed', 'NotAllowedError')); } };
 
-globalThis.opener = null;
+// rbrowser: a tab a script opened without noopener has an opener; the CDP layer sets
+// __obscura_hasOpener before the scripts of every document in that tab run.
+let _openerValue;
+Object.defineProperty(globalThis, 'opener', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    if (_openerValue !== undefined) return _openerValue;
+    return globalThis.__obscura_hasOpener === true && _realmFrameId === 0 ? _openedWindow(0, '') : null;
+  },
+  set(value) { _openerValue = value; },
+});
 
 const WORKER_GLOBALS = [
   'Object', 'Function', 'Array', 'Number', 'parseFloat', 'parseInt', 'Infinity', 'NaN', 'undefined',
@@ -20427,19 +20439,107 @@ globalThis.print = function() {}; _markNative(globalThis.print);
 globalThis.alert = function() {}; _markNative(globalThis.alert);
 globalThis.confirm = function() { return false; }; _markNative(globalThis.confirm);
 globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
-// rbrowser: new windows open as new tabs (see _openWindow). shortcut: they are always noopener, so
-// this returns null as `window.open(url, '', 'noopener')` does; pages that need the new window's
-// WindowProxy (OAuth popups that post back to their opener) do not work yet.
+// rbrowser: new windows open as new tabs (see _openWindow) and return a window that reaches the
+// tab, unless the features ask for noopener or noreferrer. shortcut: a named target opens a new tab
+// each time instead of reusing the open window of that name.
 globalThis.open = function open() {
   const url = arguments[0], target = arguments.length > 1 ? String(arguments[1]).trim().toLowerCase() : '';
   if (target === '_self' || target === '_top' || target === '_parent') {
     if (url !== undefined && url !== null && String(url) !== '') __locationNavigate(String(url), false);
     return globalThis;
   }
-  _openWindow(url);
-  return null;
+  const features = arguments.length > 2 ? String(arguments[2]).toLowerCase().split(/[\s,]+/) : [];
+  const noopener = features.some(feature => {
+    const [key, value = ''] = feature.split(/\s*=\s*/);
+    return (key === 'noopener' || key === 'noreferrer')
+      && (value === '' || value === 'yes' || value === 'true' || (value.trim() !== '' && Number(value) !== 0 && !Number.isNaN(Number(value))));
+  });
+  return _openWindow(url, !noopener);
 }; _markNative(globalThis.open);
-globalThis.close = function() {}; _markNative(globalThis.close);
+// rbrowser: only a window a script opened closes itself; the CDP layer checks that.
+globalThis.close = function() { if (_realmFrameId === 0) __obscuraCore.ops.op_close_window(0); };
+_markNative(globalThis.close);
+
+// rbrowser: a window in another tab: one this page opened, or this page's opener (token 0). Only
+// the cross-origin surface: postMessage, closed, close(), focus/blur and location, whose href reads
+// only while same-origin. The CDP layer routes requests and reports closing and the current URL.
+// shortcut: no document access and no MessagePort transfer across tabs.
+let _openedWindowClosed, _openedWindowHref;
+const _openedWindows = new Map();
+class _OpenedWindow {
+  #token; #href; #closed = false; #location = null;
+  constructor(token, href) { this.#token = token; this.#href = href; }
+  static {
+    _openedWindowClosed = win => { win.#closed = true; };
+    _openedWindowHref = (win, href) => { win.#href = href; };
+  }
+  get closed() { return this.#closed; }
+  close() { if (!this.#closed) __obscuraCore.ops.op_close_window(this.#token); }
+  focus() {}
+  blur() {}
+  postMessage(data, targetOrigin, _transfer) {
+    const to = _postMessageTargetOrigin(targetOrigin);
+    const json = _serializeFrameMessage(data);
+    if (!this.#closed) __obscuraCore.ops.op_post_window_message(this.#token, to, json);
+  }
+  get opener() { return null; }
+  get self() { return this; }
+  get window() { return this; }
+  get frames() { return this; }
+  get top() { return this; }
+  get parent() { return this; }
+  get length() { return 0; }
+  get location() {
+    if (this.#location) return this.#location;
+    const win = this, token = this.#token;
+    const go = value => {
+      const href = _resolveUrl(String(value));
+      if (/^(https?:\/\/|about:blank$)/i.test(href) && !win.#closed) __obscuraCore.ops.op_navigate_window(token, href);
+    };
+    const readable = () => {
+      const href = win.#href;
+      let origin = 'null';
+      try { origin = new URL(href).origin; } catch (_) {}
+      if (href !== 'about:blank' && origin !== _realmOrigin()) {
+        throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
+      }
+      return href;
+    };
+    this.#location = {
+      get href() { return readable(); },
+      set href(value) { go(value); },
+      assign(value) { go(value); },
+      replace(value) { go(value); },
+      toString() { return readable(); },
+    };
+    return this.#location;
+  }
+  set location(value) { this.location.href = value; }
+}
+function _openedWindow(token, href) {
+  let win = _openedWindows.get(token);
+  if (!win) {
+    win = new _OpenedWindow(token, href);
+    _openedWindows.set(token, win);
+  }
+  return win;
+}
+// Called by the CDP layer: a message from the window `token` names, as a task.
+globalThis.__obscura_windowMessage = function(token, dataJson, origin, targetOrigin) {
+  setTimeout(() => {
+    if (!_targetOriginAllows(targetOrigin, _realmOrigin(), origin)) return;
+    let packet = { v: null };
+    try { packet = JSON.parse(dataJson); } catch (_) {}
+    try {
+      _eventTargetDispatch(globalThis, globalThis.__obscura_markTrusted(
+        new MessageEvent('message', { data: packet.v, origin, source: _openedWindow(token, '') })));
+    } catch (error) {
+      console.error('message listener failed:', error && error.message || error);
+    }
+  }, 0);
+};
+globalThis.__obscura_windowClosed = function(token) { _openedWindowClosed(_openedWindow(token, '')); };
+globalThis.__obscura_windowLocation = function(token, href) { _openedWindowHref(_openedWindow(token, href), href); };
 globalThis.stop = function() {}; _markNative(globalThis.stop);
 // `window.postMessage` targets this same window. It was a no-op, so a page
 // that posted to itself and waited for the `message` event waited forever.

@@ -6380,8 +6380,13 @@ impl Page {
     }
 
     /// rbrowser: new windows this page opened (`window.open`, `target=_blank`) since the last call.
-    pub fn take_pending_popups(&self) -> Vec<String> {
+    pub fn take_pending_popups(&self) -> Vec<obscura_js::ops::PendingPopup> {
         self.js.as_ref().map(|js| js.take_pending_popups()).unwrap_or_default()
+    }
+
+    /// rbrowser: requests for windows in other pages (see obscura_js::ops::WindowRequest).
+    pub fn take_pending_window_requests(&self) -> Vec<obscura_js::ops::WindowRequest> {
+        self.js.as_ref().map(|js| js.take_pending_window_requests()).unwrap_or_default()
     }
 
     pub fn take_pending_navigation_request(&self) -> Option<(String, String, Vec<u8>, Option<String>)> {

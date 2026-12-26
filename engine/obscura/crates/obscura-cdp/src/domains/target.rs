@@ -87,6 +87,24 @@ pub async fn handle(
 
             let page_id = ctx.create_page_in_context(context_id)?;
             let session_id = format!("{}-session", page_id);
+            // rbrowser: a window a page opened (see server.rs take_live_pending_popups). The opener
+            // flag is an owned preload, so every document of the tab has it before its scripts run.
+            if let Some(opener) = params.get("__openerId").and_then(|v| v.as_str()) {
+                let token = params.get("__openerToken").and_then(Value::as_u64).unwrap_or(0) as u32;
+                // shortcut: a new opener document numbers its popups from 1 again, so an older popup with
+                // the same token loses its link; give tokens to the page instead if that shows up.
+                ctx.window_links.retain(|link| token == 0 || link.opener != opener || link.token != token);
+                ctx.window_links.push(crate::dispatch::WindowLink {
+                    opener: opener.to_string(), token, popup: page_id.clone(), href: String::new(),
+                });
+                if token != 0 {
+                    let identifier = format!("rbrowser-opener-{page_id}");
+                    ctx.preload_scripts.push((identifier.clone(), "globalThis.__obscura_hasOpener = true;".to_string()));
+                    ctx.preload_script_pages.insert(identifier, page_id.clone());
+                    let sources = ctx.preload_sources_for_page(&page_id);
+                    if let Some(page) = ctx.get_page_mut(&page_id) { page.set_preload_scripts(sources); }
+                }
+            }
 
             let committed_document = if let Some(page) = ctx.get_page_mut(&page_id) {
                 if url == "about:blank" || url.is_empty() {
@@ -334,6 +352,19 @@ pub async fn handle(
 
 /// Detach the target's sessions, announce destruction, and release its state.
 pub(crate) fn close_target(ctx: &mut CdpContext, target_id: &str) {
+    // rbrowser: the other side of a window.open pair sees `closed` turn true.
+    let notices = ctx.window_links.iter().filter(|link| link.token != 0).filter_map(|link| {
+        if link.popup == target_id { Some((link.opener.clone(), link.token)) }
+        else if link.opener == target_id { Some((link.popup.clone(), 0)) }
+        else { None }
+    }).collect::<Vec<_>>();
+    for (page_id, token) in notices {
+        if let Some(page) = ctx.get_page_mut(&page_id) {
+            if let Err(error) = page.evaluate_script(&format!("globalThis.__obscura_windowClosed?.({token})")) {
+                tracing::debug!("window close notice failed: {error}");
+            }
+        }
+    }
     let mut sessions = ctx.sessions
         .iter()
         .filter(|(_, page_id)| page_id.as_str() == target_id)
