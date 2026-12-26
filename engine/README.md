@@ -911,3 +911,12 @@ Every change is marked with an `rbrowser:` comment.
   descendants (clipping `Log In`/`Sign Up` by `28px`); and `definite_row_flex_intrinsic_width`
   summed `flex-basis` for `flex-grow > 0` children (collapsing `Recommended For You` to `20px`).
   All three now match Chrome (`sw === cw` on every Twitch directory button).
+- **PerformanceResourceTiming** (`obscura-js/js/bootstrap.js`): implemented
+  `PerformanceResourceTiming`, `buffers.resource` (default cap 250), `'resource'` in
+  `PerformanceObserver.supportedEntryTypes`, `clearResourceTimings()`, and
+  `setResourceTimingBufferSize(maxSize)` on `Performance.prototype` (replacing the empty stubs).
+  Records `http(s)` requests across dynamic scripts, stylesheets, iframes, `fetch()`, async/sync
+  XHR, `sendBeacon`, and media fetches with same-origin/`Timing-Allow-Origin` gating for sizes,
+  timing fields, and `responseStatus`. Observers still receive entries when the buffer is full.
+  shortcut: streamed `bodyRid` fetches record at header arrival, and `resourcetimingbufferfull`
+  is not dispatched.

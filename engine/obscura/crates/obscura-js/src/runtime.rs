@@ -9884,6 +9884,133 @@ mod tests {
                 [false, 0, "clearMeasures"]], [false, false, false, false]]));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn resource_timing_records_requests_respects_tao_and_buffer_limit() {
+        let mut rt = setup_runtime_at_deep_url(BASE_HREF_PAGE);
+        let result = rt
+            .call_function_on_for_cdp(
+                r#"async () => {
+                    const origAsync = __obscura_test_ops.op_fetch_url;
+                    const origSync = __obscura_test_ops.op_fetch_url_sync;
+                    const observed = [];
+                    const obs = new PerformanceObserver((list) => {
+                        for (const e of list.getEntriesByType('resource')) observed.push(e.name + ':' + e.initiatorType);
+                    });
+                    try {
+                        let illegal = 'none', missingArg = 'none';
+                        try { new PerformanceResourceTiming(); } catch (e) { illegal = e.name; }
+                        try { performance.setResourceTimingBufferSize(); } catch (e) { missingArg = e.name; }
+                        __obscura_test_ops.op_fetch_url = (url) => {
+                            if (url.includes('blocked')) return JSON.stringify({ status: 0, blocked: true });
+                            if (url.includes('cross-no-tao')) return JSON.stringify({ status: 200, cors: true, headers: { 'content-length': '9' }, body: '123456789', url });
+                            if (url.includes('cross-tao')) return JSON.stringify({ status: 200, cors: true, headers: { 'timing-allow-origin': 'http://example.com' }, body: 'abc', url });
+                            if (url.includes('opaque')) return JSON.stringify({ status: 0, opaque: true, headers: {}, url });
+                            return JSON.stringify({ status: 200, headers: {}, body: 'hello', url });
+                        };
+                        __obscura_test_ops.op_fetch_url_sync = (url) =>
+                            JSON.stringify({ status: 200, headers: { 'content-length': '12' }, body: 'sync', url });
+
+                        await fetch('data/one.json');
+                        await fetch('data/blocked.json').catch(() => {});
+                        await fetch('https://other.test/cross-no-tao');
+                        await fetch('https://other.test/cross-tao');
+                        await fetch('https://other.test/opaque', { mode: 'no-cors' });
+                        const axhr = new XMLHttpRequest();
+                        axhr.open('GET', 'data/async-xhr.json');
+                        axhr.send();
+                        await new Promise((r) => setTimeout(r, 0));
+                        const sxhr = new XMLHttpRequest();
+                        sxhr.open('GET', 'data/sync-xhr.json', false);
+                        sxhr.send();
+
+                        const all = performance.getEntriesByType('resource');
+                        const by = (part) => all.find((e) => e.name.endsWith('/' + part));
+                        const one = by('one.json');
+                        const noTao = by('cross-no-tao');
+                        const tao = by('cross-tao');
+                        const opq = by('opaque');
+                        const sx = by('sync-xhr.json');
+                        const ax = by('async-xhr.json');
+
+                        obs.observe({ type: 'resource', buffered: true });
+                        await new Promise((r) => setTimeout(r, 0));
+
+                        performance.clearResourceTimings();
+                        const afterClear = performance.getEntriesByType('resource').length;
+                        performance.setResourceTimingBufferSize(1);
+                        await fetch('data/cap1.json');
+                        await fetch('data/cap2.json');
+                        await new Promise((r) => setTimeout(r, 0));
+                        const afterCap = performance.getEntriesByType('resource').map((e) => e.name);
+
+                        return {
+                            supported: PerformanceObserver.supportedEntryTypes.includes('resource'),
+                            nonEnum: Object.getOwnPropertyDescriptor(globalThis, 'PerformanceResourceTiming').enumerable,
+                            ownClear: Object.hasOwn(performance, 'clearResourceTimings'),
+                            ownSet: Object.hasOwn(performance, 'setResourceTimingBufferSize'),
+                            illegal,
+                            missingArg,
+                            count: all.length,
+                            hasBlocked: !!by('blocked.json'),
+                            oneInst: one instanceof PerformanceResourceTiming && one instanceof PerformanceEntry,
+                            oneInit: one.initiatorType,
+                            oneSizes: [one.decodedBodySize, one.encodedBodySize, one.transferSize, one.responseStatus],
+                            oneJsonHasDetail: Object.hasOwn(one.toJSON(), 'detail'),
+                            oneJsonInit: one.toJSON().initiatorType,
+                            oneTimingOk: one.duration === one.responseEnd - one.startTime && one.responseStart >= one.fetchStart && one.requestStart === one.fetchStart,
+                            noTaoSizes: [noTao.requestStart, noTao.responseStart, noTao.decodedBodySize, noTao.encodedBodySize, noTao.transferSize, noTao.responseStatus],
+                            noTaoEndOk: noTao.responseEnd >= noTao.fetchStart,
+                            taoSizes: [tao.decodedBodySize, tao.transferSize, tao.responseStatus, tao.responseStart >= tao.fetchStart],
+                            opqSizes: [opq.responseStatus, opq.transferSize, opq.responseStart],
+                            axInit: ax.initiatorType,
+                            sxInit: sx.initiatorType,
+                            sxSizes: [sx.decodedBodySize, sx.encodedBodySize, sx.transferSize],
+                            afterClear,
+                            afterCap,
+                            observedCap2: observed.some((s) => s.includes('cap2.json:fetch')),
+                            observedCount: observed.length,
+                        };
+                    } finally {
+                        obs.disconnect();
+                        __obscura_test_ops.op_fetch_url = origAsync;
+                        __obscura_test_ops.op_fetch_url_sync = origSync;
+                    }
+                }"#,
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        let v = result.value.expect("resource timing report");
+        assert_eq!(v["supported"], true);
+        assert_eq!(v["nonEnum"], false);
+        assert_eq!(v["ownClear"], false);
+        assert_eq!(v["ownSet"], false);
+        assert_eq!(v["illegal"], "TypeError");
+        assert_eq!(v["missingArg"], "TypeError");
+        assert_eq!(v["count"], 6);
+        assert_eq!(v["hasBlocked"], false);
+        assert_eq!(v["oneInst"], true);
+        assert_eq!(v["oneInit"], "fetch");
+        assert_eq!(v["oneSizes"], serde_json::json!([5, 5, 305, 200]));
+        assert_eq!(v["oneJsonHasDetail"], false);
+        assert_eq!(v["oneJsonInit"], "fetch");
+        assert_eq!(v["oneTimingOk"], true);
+        assert_eq!(v["noTaoSizes"], serde_json::json!([0, 0, 0, 0, 0, 200]));
+        assert_eq!(v["noTaoEndOk"], true);
+        assert_eq!(v["taoSizes"], serde_json::json!([3, 303, 200, true]));
+        assert_eq!(v["opqSizes"], serde_json::json!([0, 0, 0]));
+        assert_eq!(v["axInit"], "xmlhttprequest");
+        assert_eq!(v["sxInit"], "xmlhttprequest");
+        assert_eq!(v["sxSizes"], serde_json::json!([4, 12, 312]));
+        assert_eq!(v["afterClear"], 0);
+        assert_eq!(v["afterCap"], serde_json::json!(["http://example.com/app/data/cap1.json"]));
+        assert_eq!(v["observedCap2"], true);
+        assert_eq!(v["observedCount"], 8);
+    }
+
     #[test]
     fn performance_now_is_monotonic_under_bursty_calls() {
         let mut rt = setup_runtime("<html><body></body></html>");

@@ -445,15 +445,18 @@ function _decodeDataScriptUrl(url, encoding) {
 globalThis.__markParserScripts = function(nids) {
   for (const nid of nids || []) __obscuraCore.ops.op_script_mark_started(+nid, _realmFrameId);
 };
+let _recordResourceTiming = () => {};
 async function __fetchDynClassicScript(task) {
   let body;
   if (task.url.startsWith('data:')) {
     body = _decodeDataScriptUrl(task.url);
   } else {
+    const startTime = _performanceNow();
     const raw = await __obscuraCore.ops.op_fetch_url(
       task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
     );
     const parsed = JSON.parse(raw);
+    _recordResourceTiming(task.url, 'script', startTime, _performanceNow(), task.pageOrigin, parsed);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
     // as a network error. Evaluating its response body is both observably
     // unlike browsers and dangerous: JSON error payloads and diagnostic HTML
@@ -699,10 +702,12 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
     return { css: "", responseUrl: url, originClean: true };
   }
   seen.add(url);
+  const startTime = _performanceNow();
   const raw = await __obscuraCore.ops.op_fetch_url(
     url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
   );
   const parsed = JSON.parse(raw);
+  _recordResourceTiming(url, 'link', startTime, _performanceNow(), pageOrigin, parsed);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
     throw new Error("Stylesheet fetch failed: " + url);
   }
@@ -5786,6 +5791,7 @@ class Element extends Node {
     const method = submission?.method || 'GET';
     const headers = method === 'POST' ? '{"Content-Type":"application/x-www-form-urlencoded"}' : '{}';
     const body = submission?.body ? new TextEncoder().encode(submission.body) : new Uint8Array(0);
+    const iframeStart = _performanceNow();
     const load = fullUrl.startsWith('data:')
       ? Promise.resolve().then(() => {
           const meta = fullUrl.slice(5, fullUrl.indexOf(','));
@@ -5804,6 +5810,7 @@ class Element extends Node {
     load.then(raw => {
       if (el._iframeRequest !== request) return;
       const response = JSON.parse(raw);
+      _recordResourceTiming(fullUrl, 'iframe', iframeStart, _performanceNow(), pageOrigin, response);
       if (!response.blocked && response.status > 0 && response.status < 400) {
         const html = response.body || '';
         const loadedUrl = response.url || fullUrl;
@@ -10194,6 +10201,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
     }
   };
   let raw;
+  const fetchStart = _performanceNow();
   try {
     raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
       signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
@@ -10203,6 +10211,7 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   }
   if (signalState && signalState.aborted) { cleanup(); throw signalState.reason; }
   const parsed = JSON.parse(raw);
+  _recordResourceTiming(url, resourceType, fetchStart, _performanceNow(), pageOrigin, parsed);
   if (parsed.blocked) {
     cleanup();
     const err = new TypeError('net::ERR_FAILED');
@@ -10500,6 +10509,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     const bytes = _serializeBody(body, headers);
     const pageOrigin = (() => { try { return new URL(_domParse("document_url") || "about:blank").origin; } catch (e) { return ""; } })();
     let parsed;
+    const syncStart = _performanceNow();
     try {
       parsed = JSON.parse(__obscuraCore.ops.op_fetch_url_sync(url, String(this.#method).toUpperCase(), JSON.stringify(headers),
         bytes, pageOrigin, this.#withCredentials ? 'include' : 'same-origin', this.#timeout >>> 0));
@@ -10507,6 +10517,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       parsed = { failed: String(error && error.message || error) };
     }
     if (parsed.syncUnavailable) return false;
+    _recordResourceTiming(url, 'xmlhttprequest', syncStart, _performanceNow(), pageOrigin, parsed);
     if (parsed.failed !== undefined || parsed.blocked || parsed.corsBlocked) {
       this.#status = 0;
       this.#readyState = 4;
@@ -14544,8 +14555,6 @@ globalThis.XMLSerializer = class XMLSerializer {
 };
 globalThis.performance = globalThis.performance || {
   now: _performanceNow,
-  clearResourceTimings(){},
-  setResourceTimingBufferSize(){},
   timeOrigin: 0,
   timing: { navigationStart: 0, domContentLoadedEventEnd: 0, loadEventEnd: 0 },
   navigation: { type: 0, redirectCount: 0 },
@@ -14565,14 +14574,32 @@ globalThis.performance = globalThis.performance || {
     constructor() { throw new TypeError('Illegal constructor'); }
   };
   Object.setPrototypeOf(perf, Performance.prototype);
-  const buffers = Object.assign(Object.create(null), {mark: [], measure: []});
+  const buffers = Object.assign(Object.create(null), {mark: [], measure: [], resource: []});
+  let maxResourceTimingBufferSize = 250;
   const latestMarks = new Map();
   const entryState = new WeakMap();
   const observerState = new WeakMap();
   const listState = new WeakMap();
   const observers = new Set();
   const entryKey = {};
-  const supported = Object.freeze(['mark', 'measure']);
+  const supported = Object.freeze(['mark', 'measure', 'resource']);
+  const initiatorMap = Object.assign(Object.create(null), {
+    Script: 'script',
+    script: 'script',
+    Stylesheet: 'link',
+    link: 'link',
+    Document: 'iframe',
+    iframe: 'iframe',
+    Fetch: 'fetch',
+    fetch: 'fetch',
+    XHR: 'xmlhttprequest',
+    xmlhttprequest: 'xmlhttprequest',
+    Ping: 'beacon',
+    beacon: 'beacon',
+    Image: 'img',
+    img: 'img',
+    Media: 'other',
+  });
   const timingNames = new Set([
     'navigationStart', 'unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd',
     'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
@@ -14623,7 +14650,7 @@ globalThis.performance = globalThis.performance || {
       return (name === undefined || data.name === name) && (type === undefined || data.entryType === type);
     }).sort((a, b) => entryState.get(a).startTime - entryState.get(b).startTime);
   }
-  function allEntries() { return buffers.mark.concat(buffers.measure); }
+  function allEntries() { return buffers.mark.concat(buffers.measure, buffers.resource); }
   function checkPerformance(receiver) {
     if (receiver !== perf) throw new TypeError('Illegal invocation');
   }
@@ -14666,6 +14693,128 @@ globalThis.performance = globalThis.performance || {
       return data.detail;
     }
   };
+  // rbrowser: PerformanceResourceTiming for fetch/XHR/dynamic script/stylesheet/iframe requests.
+  // shortcut: streamed bodyRid fetches record at header arrival, and resourcetimingbufferfull is not dispatched.
+  function headerValue(headers, target) {
+    if (!headers || typeof headers !== 'object') return '';
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) return String(v);
+    }
+    return '';
+  }
+  function timingAllowed(url, pageOrigin, headers) {
+    if (!pageOrigin) return false;
+    try {
+      if (new URL(url).origin === pageOrigin) return true;
+    } catch (_) {
+      return false;
+    }
+    const tao = headerValue(headers, 'timing-allow-origin');
+    return !!tao && tao.split(',').some(v => {
+      const token = v.trim();
+      return token === '*' || token === pageOrigin;
+    });
+  }
+  function responseBodyBytes(parsed) {
+    if (typeof parsed.bodyBase64 === 'string') {
+      const s = parsed.bodyBase64;
+      const pad = s.endsWith('==') ? 2 : s.endsWith('=') ? 1 : 0;
+      return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
+    }
+    if (typeof parsed.body === 'string' && parsed.body.length) {
+      return new TextEncoder().encode(parsed.body).byteLength;
+    }
+    return 0;
+  }
+  function resourceData(receiver) {
+    const data = state(entryState, receiver);
+    if (data.entryType !== 'resource') throw new TypeError('Illegal invocation');
+    return data;
+  }
+  globalThis.PerformanceResourceTiming = class PerformanceResourceTiming extends PerformanceEntry {
+    constructor() { throw new TypeError('Illegal constructor'); }
+    get initiatorType() { return resourceData(this).initiatorType; }
+    get deliveryType() { return resourceData(this).deliveryType; }
+    get nextHopProtocol() { return resourceData(this).nextHopProtocol; }
+    get workerStart() { return resourceData(this).workerStart; }
+    get redirectStart() { return resourceData(this).redirectStart; }
+    get redirectEnd() { return resourceData(this).redirectEnd; }
+    get fetchStart() { return resourceData(this).fetchStart; }
+    get domainLookupStart() { return resourceData(this).domainLookupStart; }
+    get domainLookupEnd() { return resourceData(this).domainLookupEnd; }
+    get connectStart() { return resourceData(this).connectStart; }
+    get secureConnectionStart() { return resourceData(this).secureConnectionStart; }
+    get connectEnd() { return resourceData(this).connectEnd; }
+    get requestStart() { return resourceData(this).requestStart; }
+    get responseStart() { return resourceData(this).responseStart; }
+    get firstInterimResponseStart() { return resourceData(this).firstInterimResponseStart; }
+    get finalResponseHeadersStart() { return resourceData(this).finalResponseHeadersStart; }
+    get responseEnd() { return resourceData(this).responseEnd; }
+    get transferSize() { return resourceData(this).transferSize; }
+    get encodedBodySize() { return resourceData(this).encodedBodySize; }
+    get decodedBodySize() { return resourceData(this).decodedBodySize; }
+    get responseStatus() { return resourceData(this).responseStatus; }
+    get renderBlockingStatus() { return resourceData(this).renderBlockingStatus; }
+    get serverTiming() { return []; }
+    toJSON() {
+      const d = resourceData(this);
+      return {
+        name: d.name, entryType: d.entryType, startTime: d.startTime, duration: d.duration,
+        initiatorType: d.initiatorType, deliveryType: d.deliveryType, nextHopProtocol: d.nextHopProtocol,
+        workerStart: d.workerStart, redirectStart: d.redirectStart, redirectEnd: d.redirectEnd,
+        fetchStart: d.fetchStart, domainLookupStart: d.domainLookupStart, domainLookupEnd: d.domainLookupEnd,
+        connectStart: d.connectStart, secureConnectionStart: d.secureConnectionStart, connectEnd: d.connectEnd,
+        requestStart: d.requestStart, responseStart: d.responseStart,
+        firstInterimResponseStart: d.firstInterimResponseStart, finalResponseHeadersStart: d.finalResponseHeadersStart,
+        responseEnd: d.responseEnd, transferSize: d.transferSize, encodedBodySize: d.encodedBodySize,
+        decodedBodySize: d.decodedBodySize, responseStatus: d.responseStatus,
+        renderBlockingStatus: d.renderBlockingStatus, serverTiming: [],
+      };
+    }
+  };
+  _recordResourceTiming = function recordResourceTiming(url, initiator, startTime, endTime, pageOrigin, parsed) {
+    if (!parsed || typeof url !== 'string' || !/^https?:\/\//i.test(url)) return;
+    if (parsed.blocked || parsed.corsBlocked || parsed.syncUnavailable || parsed.failed !== undefined) return;
+    const end = endTime >= startTime ? endTime : startTime;
+    const headers = parsed.headers || {};
+    const tao = timingAllowed(url, pageOrigin, headers);
+    const isOpaque = !!parsed.opaque || !(parsed.status > 0);
+    const cl = parseInt(headerValue(headers, 'content-length'), 10);
+    const decoded = tao && !isOpaque ? responseBodyBytes(parsed) : 0;
+    const encoded = tao && !isOpaque ? (Number.isFinite(cl) && cl >= 0 ? cl : decoded) : 0;
+    const transfer = tao && !isOpaque ? (parsed.status === 304 ? 300 : encoded + 300) : 0;
+    const status = isOpaque ? 0 : (tao || parsed.cors ? (parsed.status | 0) : 0);
+    const entry = Object.create(PerformanceResourceTiming.prototype);
+    entryState.set(entry, {
+      name: url,
+      entryType: 'resource',
+      startTime,
+      duration: end - startTime,
+      initiatorType: initiatorMap[initiator] || 'other',
+      deliveryType: '',
+      nextHopProtocol: '',
+      workerStart: 0,
+      redirectStart: 0,
+      redirectEnd: 0,
+      fetchStart: startTime,
+      domainLookupStart: tao ? startTime : 0,
+      domainLookupEnd: tao ? startTime : 0,
+      connectStart: tao ? startTime : 0,
+      secureConnectionStart: tao && /^https:/i.test(url) ? startTime : 0,
+      connectEnd: tao ? startTime : 0,
+      requestStart: tao ? startTime : 0,
+      responseStart: tao ? end : 0,
+      firstInterimResponseStart: 0,
+      finalResponseHeadersStart: tao ? end : 0,
+      responseEnd: end,
+      transferSize: transfer,
+      encodedBodySize: encoded,
+      decodedBodySize: decoded,
+      responseStatus: status,
+      renderBlockingStatus: 'non-blocking',
+    });
+    record(entry);
+  };
   function queueDelivery() {
     if (deliveryPending) return;
     deliveryPending = true;
@@ -14691,7 +14840,9 @@ globalThis.performance = globalThis.performance || {
   }
   function record(entry) {
     const data = entryState.get(entry);
-    buffers[data.entryType].push(entry);
+    if (data.entryType !== 'resource' || buffers.resource.length < maxResourceTimingBufferSize) {
+      buffers[data.entryType].push(entry);
+    }
     if (data.entryType === 'mark') {
       const previous = latestMarks.get(data.name);
       if (!previous || entryState.get(previous).startTime <= data.startTime) latestMarks.set(data.name, entry);
@@ -14751,6 +14902,12 @@ globalThis.performance = globalThis.performance || {
   }
   perf.clearMarks = function clearMarks(name = undefined) { checkPerformance(this); clear('mark', name); };
   perf.clearMeasures = function clearMeasures(name = undefined) { checkPerformance(this); clear('measure', name); };
+  perf.clearResourceTimings = function clearResourceTimings() { checkPerformance(this); clear('resource'); };
+  perf.setResourceTimingBufferSize = function setResourceTimingBufferSize(maxSize) {
+    checkPerformance(this);
+    if (!arguments.length) throw new TypeError('1 argument required, but only 0 present');
+    maxResourceTimingBufferSize = maxSize >>> 0;
+  };
   perf.getEntries = function getEntries() { checkPerformance(this); return entries(allEntries()); };
   perf.getEntriesByType = function getEntriesByType(type) {
     checkPerformance(this);
@@ -14825,11 +14982,11 @@ globalThis.performance = globalThis.performance || {
     }
     static get supportedEntryTypes() { return supported; }
   };
-  for (const name of ['mark', 'measure', 'clearMarks', 'clearMeasures', 'getEntries', 'getEntriesByType', 'getEntriesByName']) {
+  for (const name of ['mark', 'measure', 'clearMarks', 'clearMeasures', 'clearResourceTimings', 'setResourceTimingBufferSize', 'getEntries', 'getEntriesByType', 'getEntriesByName']) {
     Object.defineProperty(Performance.prototype, name, Object.getOwnPropertyDescriptor(perf, name));
     delete perf[name];
   }
-  for (const name of ['Performance', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceObserverEntryList', 'PerformanceObserver']) {
+  for (const name of ['Performance', 'PerformanceEntry', 'PerformanceMark', 'PerformanceMeasure', 'PerformanceResourceTiming', 'PerformanceObserverEntryList', 'PerformanceObserver']) {
     Object.defineProperty(globalThis, name, {enumerable: false});
     const proto = globalThis[name].prototype;
     Object.defineProperty(proto, Symbol.toStringTag, {value: name, configurable: true});
