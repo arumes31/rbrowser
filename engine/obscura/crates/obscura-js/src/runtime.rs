@@ -22981,6 +22981,18 @@ mod tests {
         assert_eq!(is_form, serde_json::json!(true));
     }
 
+    /// A form's controls are its indexed and named properties, as in Chrome (form.q, this.form.email).
+    #[test]
+    fn html_form_element_exposes_controls_by_name_and_index() {
+        let mut rt = setup_runtime(r#"<form id="f" action="/x"><input type=hidden name=q value=a><input name=user id=u>
+            <input type=radio name=c value=r1><input type=radio name=c value=r2 checked><input name=action></form>"#);
+        let v = rt.evaluate(r#"(function(){ const f = document.forms[0];
+            f.q.value = "xyz"; f.c.value = "r1";
+            return [f.q.name, f.user.id, f.u.id, f[1].id, String(f[9]), String(f.missing), f.c.length, f.c.value,
+                f.c[0].checked, new FormData(f).get("q"), typeof f.action, f instanceof Element, f.elements.length].join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("q|u|u|u|undefined|undefined|2|r1|true|xyz|string|true|5"));
+    }
+
     /// Regression for #105: `Element.prepend` must actually insert at the
     /// start, not silently no-op.
     #[test]

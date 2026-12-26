@@ -16062,6 +16062,29 @@ globalThis.HTMLFormElement = class HTMLFormElement extends Element {
     }
   }
 };
+// rbrowser: a form's controls are its indexed and named properties (form[0], form.email,
+// this.form.q), as in Chrome. A proxy between HTMLFormElement.prototype and Element.prototype
+// sees only keys no prototype member has, so form wrappers stay plain objects.
+// shortcut: members win over control names (Chrome lets <input name=submit> shadow submit),
+// `in` does not see names, past names and names starting with "_" are not looked up, and a shared
+// name gives an HTMLCollection with a radio `value`, not a RadioNodeList.
+Object.setPrototypeOf(HTMLFormElement.prototype, new Proxy(Object.create(Element.prototype), {
+  get(target, key, receiver) {
+    if (typeof key !== 'string' || key === '' || key[0] === '_' || Reflect.has(target, key)
+        || !receiver || _nodeCacheGet(receiver._nid) !== receiver) return Reflect.get(target, key, receiver);
+    const controls = _formControls(receiver);
+    if (/^(0|[1-9]\d*)$/.test(key)) return controls[key];
+    const matches = [];
+    for (const el of controls) if (el.id === key || el.getAttribute('name') === key) matches.push(el);
+    if (matches.length < 2) return matches[0];
+    const list = HTMLCollection._from(matches);
+    Object.defineProperty(list, 'value', {
+      get() { const on = matches.find(el => el.type === 'radio' && el.checked); return on ? on.value : ''; },
+      set(value) { const el = matches.find(el => el.type === 'radio' && el.value === String(value)); if (el) el.checked = true; },
+    });
+    return list;
+  },
+}));
 globalThis.HTMLTextAreaElement = class HTMLTextAreaElement extends Element {
   get readOnly() { return _attr('hasAttribute', this, 'readonly'); }
   set readOnly(v) { if (v) _attr('setAttribute', this, 'readonly', ''); else _attr('removeAttribute', this, 'readonly'); }
