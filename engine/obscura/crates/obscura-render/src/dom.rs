@@ -14038,6 +14038,28 @@ fn defer_cyclic_flex_inline_sizes(
         let mut candidate = rendered_parent(tree, id);
         let mut flex_item = None;
         while let Some(item) = candidate {
+            // rbrowser: a definite pixel-width ancestor breaks the cyclic flex walk; otherwise
+            // <svg style="width:100%"> inside <div style="width:24px"> under an outer auto-width
+            // flex row gets deferred to Px(0.0), clearing zero_inline_min_content and blocking
+            // flex-shrink on the 24px wrapper (YouTube verified badge overlapping "Blender").
+            let item_has_definite_px_width = styles.get(&item).is_some_and(|style| {
+                let expr_has_pct = |slot: usize| {
+                    style.size_expressions[slot]
+                        .as_deref()
+                        .is_some_and(|expression| expression.contains('%'))
+                };
+                !style.display_contents
+                    && !(style.display == crate::Display::Inline && !style.is_inline_block)
+                    && matches!(style.width, crate::Dimension::Px(_))
+                    && !expr_has_pct(0)
+                    && !matches!(style.min_width, crate::Dimension::Percent(_))
+                    && !matches!(style.max_width, crate::Dimension::Percent(_))
+                    && !expr_has_pct(2)
+                    && !expr_has_pct(4)
+            });
+            if item_has_definite_px_width {
+                break;
+            }
             let mut parent = rendered_parent(tree, item);
             while let Some(parent_id) = parent {
                 let Some(parent_style) = styles.get(&parent_id) else {
@@ -26115,5 +26137,37 @@ mod tests {
         assert_eq!(rect("fit_auto").width, 24.0, "fit_auto={:?}", rect("fit_auto"));
         assert_eq!(rect("h_pct").width, 48.0, "h_pct={:?}", rect("h_pct"));
         assert_eq!(rect("h_pct").height, 48.0, "h_pct={:?}", rect("h_pct"));
+    }
+
+    #[test]
+    fn definite_px_ancestor_stops_cyclic_flex_deferral_for_nested_svg_badge() {
+        let tree = parse_html(
+            r#"<style>html, body { margin: 0 }</style>
+            <div style="display:flex;width:fit-content">
+              <span>Blender</span>
+              <div style="display:flex;height:18px;align-items:center">
+                <div style="width:12px;height:12px;display:block">
+                  <span id="host" style="display:flex;width:100%;height:100%;justify-content:center;align-items:center">
+                    <div id="inner" style="width:24px;height:24px;display:block">
+                      <svg id="svg" width="24" height="24" viewBox="0 0 24 24" style="display:inherit;width:100%;height:100%"></svg>
+                    </div>
+                  </span>
+                </div>
+              </div>
+            </div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!(rect("host").width, 12.0, "host={:?}", rect("host"));
+        assert_eq!(rect("inner").width, 12.0, "inner={:?}", rect("inner"));
+        assert_eq!(rect("svg").width, 12.0, "svg={:?}", rect("svg"));
+        assert_eq!(
+            rect("inner").x,
+            rect("host").x,
+            "inner={:?} host={:?}",
+            rect("inner"),
+            rect("host")
+        );
     }
 }

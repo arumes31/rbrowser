@@ -938,3 +938,9 @@ Every change is marked with an `rbrowser:` comment.
   `height * aspect-ratio`. Matches Docker Chromium (`d_pct`/`d_px` shrink to `12px`, `auto`
   keeps `24px`, unresolved `height: 100%` keeps `[48, 48]`), fixing YouTube's verified badge
   overlapping `"Blender"`.
+- **Definite pixel-width ancestors stop cyclic flex deferral**
+  (`obscura-render/src/dom.rs` `defer_cyclic_flex_inline_sizes`): walking past a definite
+  `px`-width ancestor falsely deferred `<svg style="width: 100%">` inside a `24×24` wrapper
+  under an outer auto-width flex row to `Px(0.0)`, clearing `zero_inline_min_content` and
+  blocking `flex-shrink`. Fixes YouTube's `12×12` verified badge SVG overflowing to `24×24`
+  onto `"Blender"`.
