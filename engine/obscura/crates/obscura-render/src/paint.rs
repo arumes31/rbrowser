@@ -5980,8 +5980,9 @@ fn paint_laid_dom_scrolled(
                 let Some(pseudo) = pseudo else { continue };
                 // rbrowser: the static position of an inset-less absolute pseudo of an inline host is
                 // where it would flow: ::before at the first line's content start, ::after at the last
-                // line's content end (MDN's external-link icons sat on the link text).
-                // shortcut: block hosts keep their border-box corner.
+                // line's content end (MDN's external-link icons sat on the link text). For block hosts,
+                // inline-level ::after sits after the last in-flow inline content (Verge nav "/" separators).
+                // shortcut: ::before on block hosts and block-level ::after keep their border-box corner.
                 let inline_static = (style.display == crate::Display::Inline && !style.is_inline_block)
                     .then(|| laid.inline_fragments.get(&nid))
                     .flatten()
@@ -5995,6 +5996,11 @@ fn paint_laid_dom_scrolled(
                         y: fragment.y + oy + style.padding.top + style.border.top,
                         width: 0.0,
                         height: 0.0,
+                    })
+                    .or_else(|| {
+                        (after && pseudo.static_position_inline)
+                            .then(|| block_after_inline_static_position(tree, nid, style, laid, ox, oy))
+                            .flatten()
                     });
                 paint_positioned_pseudo(
                     &mut laid.text_engine,
@@ -10962,6 +10968,94 @@ fn paint_in_flow_generated_box(
         element_clip_mask.as_ref(),
         raster_scale,
     );
+}
+
+/// rbrowser: static position for an inline-level `position: absolute` `::after`
+/// pseudo on a block container host (CSS 2.1 §10.3.7).
+fn block_after_inline_static_position(
+    tree: &DomTree,
+    host: obscura_dom::tree::NodeId,
+    host_style: &crate::LayoutStyle,
+    laid: &crate::DomLayout,
+    ox: f32,
+    oy: f32,
+) -> Option<crate::Rect> {
+    if !(host_style.display == crate::Display::Block
+        || host_style.is_inline_block
+        || host_style.internal_flex_container)
+    {
+        return None;
+    }
+    let (x, y) = if let Some(&item_idx) = laid.ifc_items.get(&host) {
+        laid.text_engine.item_last_line_end(item_idx)?
+    } else {
+        fn last_inline_end(
+            tree: &DomTree,
+            parent: obscura_dom::tree::NodeId,
+            laid: &crate::DomLayout,
+        ) -> Option<(f32, f32)> {
+            for child in crate::dom::rendered_children(tree, parent)
+                .into_iter()
+                .rev()
+            {
+                let Some(node) = tree.get_node(child) else {
+                    continue;
+                };
+                if let obscura_dom::tree::NodeData::Text { contents } = &node.data {
+                    if contents.bytes().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    return laid
+                        .word_ifc_items
+                        .get(&child)
+                        .and_then(|v| v.last())
+                        .and_then(|&idx| laid.text_engine.item_last_line_end(idx))
+                        .or_else(|| laid.rects.get(&child).map(|r| (r.x + r.width, r.y)));
+                }
+                if node.as_element().is_none() {
+                    continue;
+                }
+                let Some(cs) = laid.styles.get(&child) else {
+                    continue;
+                };
+                if cs.display == crate::Display::None
+                    || matches!(cs.position, Some(taffy::Position::Absolute))
+                    || cs.float.is_some()
+                {
+                    continue;
+                }
+                if cs.display_contents {
+                    return last_inline_end(tree, child, laid);
+                }
+                if cs.display == crate::Display::Inline
+                    && !cs.is_inline_block
+                    && !cs.is_replaced_box
+                {
+                    if let Some(frag) = laid.inline_fragments.get(&child).and_then(|fs| fs.last()) {
+                        return Some((frag.x + frag.width + cs.margin.right, frag.y));
+                    }
+                    return last_inline_end(tree, child, laid).map(|(x, y)| {
+                        (x + cs.padding.right + cs.border.right + cs.margin.right, y)
+                    });
+                }
+                if crate::is_inline_level_box(cs) {
+                    return laid
+                        .rects
+                        .get(&child)
+                        .map(|r| (r.x + r.width + cs.margin.right, r.y));
+                }
+                return None;
+            }
+            None
+        }
+        last_inline_end(tree, host, laid)?
+    };
+    Some(crate::Rect {
+        x: x + ox,
+        y: y + oy,
+        width: 0.0,
+        height: 0.0,
+    })
 }
 
 fn paint_positioned_pseudo(
@@ -23306,5 +23400,72 @@ mod tests {
         );
         assert_eq!(px(80, 90), [255, 255, 255, 255], "opacity + mask right half is transparent");
         assert_eq!(px(50, 140), [255, 0, 0, 255], "mask-image: none clears gradient mask");
+    }
+
+    #[test]
+    fn block_host_inline_level_after_pseudo_sits_after_inline_content() {
+        let tree = parse_html(
+            r##"<!doctype html><style>
+            body { margin: 0; font-family: Arial, sans-serif; font-size: 16px; }
+            .box { position: relative; display: block; width: 200px; height: 40px; background: #eee; }
+            .a a, .b a { margin: -14px 0 -14px -14px; padding: 14px 0 14px 14px; }
+            .a span, .b span { display: inline-flex; white-space: nowrap; margin: 0 12px; }
+            .a::after { content: ""; position: absolute; bottom: 9px; width: 6px; height: 10px; background: #ff0000; }
+            .b::after { content: ""; display: block; position: absolute; bottom: 9px; width: 6px; height: 10px; background: #ff0000; }
+            .c::after { content: ""; position: absolute; bottom: 9px; width: 6px; height: 10px; background: #ff0000; }
+            .d::after { content: ""; position: absolute; bottom: 9px; width: 6px; height: 10px; background: #ff0000; }
+            .e::after { content: ""; position: absolute; width: 6px; height: 10px; background: #ff0000; }
+            </style>
+            <div class="box a" id="a"><a href="#"><span id="as">Tech</span></a></div>
+            <div class="box b" id="b"><a href="#"><span>Tech</span></a></div>
+            <div class="box c" id="c">Tech</div>
+            <div class="box d" id="d"><div style="display:block;width:50px">Tech</div></div>
+            <div class="box e" id="e">Tech</div>"##,
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (240.0, 220.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let pixmap = paint_prepared_region_with_scroll(
+            &tree,
+            &mut prepared,
+            &mut resources,
+            &scroll,
+            CaptureRegion::new(0.0, 0.0, 240.0, 220.0, 1.0),
+        )
+        .unwrap();
+        let red_bounds = |id: &str| {
+            let r = prepared.document_rect(tree.get_element_by_id(id).unwrap()).unwrap();
+            let (mut min_x, mut min_y) = (None::<u32>, None::<u32>);
+            for y in r.y as u32..(r.y + r.height) as u32 {
+                for x in r.x as u32..(r.x + r.width) as u32 {
+                    let p = pixmap.pixel(x, y).unwrap();
+                    if p.red() > 200 && p.green() < 60 && p.blue() < 60 {
+                        min_x = Some(min_x.map_or(x, |m| m.min(x)));
+                        min_y = Some(min_y.map_or(y, |m| m.min(y)));
+                    }
+                }
+            }
+            (r, min_x.expect(id), min_y.expect(id))
+        };
+        let as_rect = prepared.document_rect(tree.get_element_by_id("as").unwrap()).unwrap();
+        let (_ra, ax, _) = red_bounds("a");
+        assert!(
+            ((ax as f32) - (as_rect.x + as_rect.width + 12.0)).abs() <= 1.5,
+            "a: expected red after span margin right ({}), got {ax} (span={as_rect:?})",
+            as_rect.x + as_rect.width + 12.0
+        );
+        let (_rb, bx, _) = red_bounds("b");
+        assert_eq!(bx, 0, "b: display:block ::after stays at x=0, got {bx}");
+        let (_rc, cx, _) = red_bounds("c");
+        assert!(cx > 20, "c: inline-level ::after sits after text, got {cx}");
+        let (_rd, dx, _) = red_bounds("d");
+        assert_eq!(dx, 0, "d: ::after after block child stays at x=0, got {dx}");
+        let (re, ex, ey) = red_bounds("e");
+        assert!(ex > 20, "e: inline-level ::after without insets sits after text, got {ex}");
+        assert!(
+            ey as f32 - re.y < 10.0,
+            "e: inline-level ::after without vertical inset sits near line top, got ey={ey} box_y={}",
+            re.y
+        );
     }
 }

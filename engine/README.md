@@ -966,3 +966,11 @@ Every change is marked with an `rbrowser:` comment.
   `mask-mode: alpha`, `mask-clip`/`mask-origin: border-box`); ignores `mask-size`,
   `mask-repeat`, `mask-position`, `mask-composite`, `mask-mode: luminance`, and clamps negative
   stops before `0%` to `0%` in `paint_linear_gradient_layer`.
+- **Block-host inline-level `::after` static position** (`obscura-render/src/inline.rs`,
+  `paint.rs`): added `TextEngine::item_last_line_end` and `block_after_inline_static_position`
+  so an inset-less `position: absolute` `::after` pseudo whose authored display is inline sits
+  after the host's last in-flow inline content (matching CSS 2.1 §10.3.7 and Docker Chromium),
+  stopping at preceding block children and leaving `display: block` `::after` at the border-box
+  corner. Fixes The Verge's top-nav `/` separators overlapping `T`ech, `R`eviews, `S`cience,
+  `E`ntertainment, `A`I, and `P`olicy. shortcut: `::before` on block hosts and block-level
+  `::after` keep their border-box corner.

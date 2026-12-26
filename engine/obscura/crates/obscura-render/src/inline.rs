@@ -2572,6 +2572,36 @@ impl TextEngine {
         out
     }
 
+    /// rbrowser: end x and top y of an inline item's last shaped line, used as
+    /// the static position of an inline-level `position: absolute` `::after` pseudo.
+    pub(crate) fn item_last_line_end(&self, index: usize) -> Option<(f32, f32)> {
+        let item = self.items.get(index)?;
+        let (line_index, run) = item.buffer.layout_runs().enumerate().last()?;
+        let first_line_offset = if line_index == 0 {
+            item.first_line_offset
+        } else {
+            0.0
+        };
+        let (alignment_shift, edge_adv) = if let Some(source) = item.owner_text.as_deref() {
+            let line_starts = source_line_starts(&item.buffer, source);
+            if let Some(&paragraph_start) = line_starts.get(run.line_i) {
+                let (line_start, line_end) = visual_line_source_bounds(item, &run, paragraph_start);
+                (
+                    line_edge_alignment_shift(item, line_start, line_end),
+                    line_edge_advance(item, line_start, line_end),
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        Some((
+            item.origin.0 + first_line_offset + alignment_shift + run.line_w + edge_adv,
+            item.origin.1 + run.line_top,
+        ))
+    }
+
     fn caret_source(
         &self,
         index: usize,
