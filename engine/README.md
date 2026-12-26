@@ -260,6 +260,21 @@ Every change is marked with an `rbrowser:` comment.
   192->99 (-48%), `SplitWhitespace` fell 480->330 (-31%), `layout_dom_once` fell 637->508 (-20%),
   and `cascade_node_style` fell 131->91 (-31%); in 2-round live YouTube 25 s A/B, `r2-new` reached
   all 20 lockups, all 10 dialog SVGs, and masthead `Sign in` within 25 s.
+- **Functional percentage padding and Taffy block padding axis** (`obscura-render` `dom.rs`,
+  vendored `taffy` `src/compute/block.rs`): YouTube's `#player-container-inner` uses
+  `padding-top: calc(var(--ytd-watch-flexy-height-ratio)/var(--ytd-watch-flexy-width-ratio)*100%)`
+  inside a flex column (`880 px` final width, `1248 px` pre-flex width), which left a 207 px
+  vertical gap (`702 px` instead of `495 px`) and pushed the title off screen. `layout_dom_once`
+  now preserves pure percentage `calc()` padding expressions via `functional_percentage_factor`
+  in `style.padding_percent` (clamped at 0) so Taffy resolves them against the final flex/grid
+  width. In addition, Taffy's `generate_item_list` passed `node_inner_size` (`Size<Option<f32>>`)
+  to `padding().resolve_or_zero` and `border().resolve_or_zero`, resolving vertical percentage
+  padding/border against parent height instead of width (900 * 0.5625 = 506 px in the unit test);
+  it now passes `node_inner_size.width`. Verified with
+  `functional_percentage_padding_resolves_against_final_flex_item_width` (both mutants caught:
+  675 px and 506 px vs 450 px), `obscura-render` 700/2, and live YouTube post-consent probe
+  (`#player-container-inner` and `<video>` both `[16, 68, 880, 495]` with `top: 0px`, revealing
+  the title, avatar, Subscribe, actions, and description card inside the 1280x800 viewport).
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`

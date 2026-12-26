@@ -7026,7 +7026,11 @@ fn layout_dom_once(
                 // back into `LayoutStyle` after the final layout.
                 for i in 0..4 {
                     if let Some(expression) = style.padding_expressions[i].as_deref() {
-                        if let Some(px) = crate::style::resolve_contextual_length(
+                        // rbrowser: preserve pure percentage calc() padding (e.g. calc(9/16*100%))
+                        // as typed padding_percent so Taffy resolves it against the final flex/grid width.
+                        if let Some(percent) = crate::style::functional_percentage_factor(expression) {
+                            style.padding_percent[i] = Some(percent.max(0.0));
+                        } else if let Some(px) = crate::style::resolve_contextual_length(
                             expression, em_px, root_fs, vw, vh, cb_w,
                         ) {
                             match i {
@@ -25652,5 +25656,45 @@ mod tests {
         let style = &laid.styles[&tree.get_element_by_id("plain").unwrap()];
         assert_eq!(style.display, crate::Display::Inline);
         assert!(style.is_inline_block);
+    }
+
+    #[test]
+    fn functional_percentage_padding_resolves_against_final_flex_item_width() {
+        let tree = parse_html(
+            r#"<style>
+                html, body { margin: 0 }
+                #row { display: flex; width: 1200px }
+                #primary { flex: 1; min-width: 0 }
+                #secondary { width: 400px; flex-shrink: 0 }
+                #spacer { height: 0; padding-top: calc(9 / 16 * 100%) }
+                #tight { height: 0; padding-top: calc(9/16*100%) }
+                #neg { height: 0; padding-top: calc(-10%) }
+                #fixed { width: 200px }
+                #mixed { height: 0; padding-top: calc(10% + 20px) }
+            </style>
+            <div id="row">
+                <div id="primary">
+                    <div id="spacer"></div>
+                    <div id="tight"></div>
+                    <div id="neg"></div>
+                </div>
+                <div id="secondary"></div>
+            </div>
+            <div id="fixed"><div id="mixed"></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 720.0));
+        let spacer_id = tree.get_element_by_id("spacer").unwrap();
+        let tight_id = tree.get_element_by_id("tight").unwrap();
+        let neg_id = tree.get_element_by_id("neg").unwrap();
+        let mixed_id = tree.get_element_by_id("mixed").unwrap();
+
+        let spacer = laid.rects[&spacer_id];
+        let tight = laid.rects[&tight_id];
+        assert!((spacer.width - 800.0).abs() < 0.5, "{spacer:?}");
+        assert!((spacer.height - 450.0).abs() < 0.5, "{spacer:?}");
+        assert!((laid.styles[&spacer_id].padding.top - 450.0).abs() < 0.5);
+        assert!((tight.height - 450.0).abs() < 0.5, "{tight:?}");
+        assert_eq!(laid.styles[&neg_id].padding.top, 0.0);
+        assert!((laid.rects[&mixed_id].height - 40.0).abs() < 0.5, "{:?}", laid.rects[&mixed_id]);
     }
 }
