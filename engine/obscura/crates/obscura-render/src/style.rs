@@ -46,6 +46,10 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         "tr" => Display::Flex,
         _ => Display::Block,
     };
+    // rbrowser: the UA sheet shifts sub and sup off the baseline (approximated as the line top).
+    if matches!(tag, "sub" | "sup") {
+        style.vertical_align = Some(crate::VerticalAlign::Top);
+    }
     if tag == "slot" {
         // HTML's UA sheet makes a slot transparent to box generation; its
         // assigned nodes or fallback children participate at the slot's
@@ -1824,10 +1828,14 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "vertical-align" => {
             style.vertical_align = match value.trim().to_ascii_lowercase().as_str() {
-                "top" | "baseline" | "text-top" => Some(crate::VerticalAlign::Top),
+                "baseline" => Some(crate::VerticalAlign::Baseline),
+                "top" | "text-top" => Some(crate::VerticalAlign::Top),
                 "middle" => Some(crate::VerticalAlign::Middle),
                 "bottom" | "text-bottom" => Some(crate::VerticalAlign::Bottom),
-                // sub/super/lengths are text-level; leave the cell default.
+                // rbrowser: sub/super and lengths shift a box off the baseline; it keeps the top of
+                // the line. shortcut: no real shift, upgrade with per-line ascent metrics.
+                "sub" | "super" => Some(crate::VerticalAlign::Top),
+                v if v.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.' || c == '+') => Some(crate::VerticalAlign::Top),
                 _ => style.vertical_align,
             };
         }

@@ -2467,7 +2467,7 @@ impl PreparedRender {
                 Some(crate::VerticalAlign::Top) => "top",
                 Some(crate::VerticalAlign::Middle) => "middle",
                 Some(crate::VerticalAlign::Bottom) => "bottom",
-                None => "baseline",
+                Some(crate::VerticalAlign::Baseline) | None => "baseline",
             }
             .to_string(),
         );

@@ -290,6 +290,11 @@ pub trait LeafMeasure<NodeContext> {
         style: &Style,
     ) -> Size<f32>;
 
+    /// rbrowser: the first baseline of a measured leaf, from its content-box top, if it has one.
+    fn first_baseline(&mut self, _node_id: NodeId, _node_context: Option<&mut NodeContext>) -> Option<f32> {
+        None
+    }
+
     /// Measure content within its inherited block formatting context.
     #[cfg(feature = "block_layout")]
     fn measure_with_block_context(
@@ -410,7 +415,21 @@ where
                     let measure_function = |known_dimensions, available_space| {
                         tree.measure_function.measure(known_dimensions, available_space, node_id, node_context, style)
                     };
-                    compute_leaf_layout(inputs, style, |_, _| 0.0, measure_function)
+                    let mut output = compute_leaf_layout(inputs, style, |_, _| 0.0, measure_function);
+                    // rbrowser: a measured leaf (shaped text) reports its first baseline, so baseline
+                    // alignment uses it instead of the leaf's bottom edge.
+                    if has_context && inputs.run_mode == RunMode::PerformLayout {
+                        let node_context = tree.taffy.node_context_data.get_mut(node_key);
+                        if let Some(baseline) = tree.measure_function.first_baseline(node_id, node_context) {
+                            use crate::util::ResolveOrZero;
+                            let style = &tree.taffy.nodes[node_key].style;
+                            let width = inputs.parent_size.width;
+                            let top = style.padding.top.resolve_or_zero(width, |_, _| 0.0)
+                                + style.border.top.resolve_or_zero(width, |_, _| 0.0);
+                            output.first_baselines.y = Some(top + baseline);
+                        }
+                    }
+                    output
                 }
             }
         };

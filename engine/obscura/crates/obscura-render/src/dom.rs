@@ -11052,7 +11052,18 @@ fn build_any(
             Some(crate::VerticalAlign::Middle) => Some(taffy::AlignSelf::CENTER),
             Some(crate::VerticalAlign::Bottom) => Some(taffy::AlignSelf::FLEX_END),
             Some(crate::VerticalAlign::Top) => Some(taffy::AlignSelf::FLEX_START),
-            None => None,
+            // rbrowser: an atomic inline (inline-block or replaced) sits on the baseline.
+            // shortcut: an inline element mapped to its own row keeps its content at the top of
+            // the line, as before; its first item is not the line's baseline. A BR's marker too.
+            Some(crate::VerticalAlign::Baseline) | None => Some(
+                if (style.is_inline_block || style.has_replaced_sizing || style.svg_atomic_inline)
+                    && !inside_top_aligned_inline(tree, id, styles)
+                {
+                    taffy::AlignSelf::BASELINE
+                } else {
+                    taffy::AlignSelf::FLEX_START
+                },
+            ),
         }
     });
     let needs_outer = styles.get(&id).is_some_and(|style| {
@@ -14983,6 +14994,7 @@ fn build_mixed_block(
                                 height: taffy::Dimension::length(0.0),
                             },
                             flex_shrink: 0.0,
+                            align_self: Some(taffy::AlignSelf::FLEX_START),
                             ..Default::default()
                         }).ok()?;
                         ifc_items.static_positions.insert(rc, placeholder);
@@ -15040,9 +15052,18 @@ fn build_mixed_block(
                     // Whitespace-only run between blocks: no anonymous box.
                     continue;
                 }
-                let wrapper = taffy_tree
-                    .new_with_children(run_wrapper_style(style, has_text_strut), &atoms)
-                    .ok()?;
+                let mut wrapper_style = run_wrapper_style(style, has_text_strut);
+                // rbrowser: a line with an atomic inline on the baseline aligns its text there too.
+                // shortcut: lines inside inline elements and float bands keep their text at the top;
+                // a line without text has no strut below its baseline (no gap under a lone image); an
+                // inline-block uses its first line's baseline, not its last, and keeps it with overflow
+                // other than visible. Upgrade with a real line box builder.
+                if atoms.iter().any(|&atom| taffy_tree.style(atom)
+                    .is_ok_and(|atom| atom.align_self == Some(taffy::AlignSelf::BASELINE)))
+                {
+                    wrapper_style.align_items = Some(taffy::AlignItems::BASELINE);
+                }
+                let wrapper = taffy_tree.new_with_children(wrapper_style, &atoms).ok()?;
                 child_ids.push(wrapper);
             }
         }
@@ -15285,6 +15306,27 @@ pub(crate) fn flatten_boxless_inline_children(
             out.push(cid);
         }
     }
+}
+
+/// rbrowser: whether a plain inline ancestor (such as a superscript, laid out at the top of the
+/// line instead of shifted up) holds this atom; the atom then stays at the top with it.
+fn inside_top_aligned_inline(
+    tree: &DomTree,
+    id: NodeId,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    let mut parent = rendered_parent(tree, id);
+    while let Some(parent_id) = parent {
+        let Some(style) = styles.get(&parent_id) else { return false };
+        if style.display != crate::Display::Inline || style.is_inline_block {
+            return false;
+        }
+        if style.vertical_align == Some(crate::VerticalAlign::Top) {
+            return true;
+        }
+        parent = rendered_parent(tree, parent_id);
+    }
+    false
 }
 
 /// Style for a single-leaf inline run: a block-level box that fills the
@@ -22696,6 +22738,31 @@ mod tests {
             crate::Dimension::Percent(1.0),
             "a fit-content maximum must not be frozen from intrinsic geometry"
         );
+    }
+
+    #[test]
+    fn atomic_inlines_sit_on_the_text_baseline() {
+        // Expected offsets from Chromium for the same markup.
+        let tree = parse_html(r#"<!doctype html><style>body{margin:0}</style>
+            <div id=t1 style='font:20px/30px sans-serif'>Ab<span id=i1 style='display:inline-block;font:10px/12px sans-serif'>x</span></div>
+            <div id=t2 style='font:20px/30px sans-serif'>Ab<span id=i2 style='display:inline-block;width:10px;height:10px'></span></div>
+            <div id=t3 style='font:20px/30px sans-serif'>Ab<img id=i3 style='width:10px;height:10px'></div>
+            <div id=t4 style='font:16px/20px sans-serif'>Ab<span id=i4 style='display:inline-block;width:10px;height:40px'></span></div>
+            <div id=t5 style='font:20px/30px sans-serif'>Ab<img id=i5 style='width:10px;height:10px;vertical-align:top'></div>
+            <div id=t6 style='font:20px/30px sans-serif'>Ab<sup><span id=i6 style='display:inline-block;font:10px/12px sans-serif'>1</span></sup></div>
+            <style>#i7::before{content:'^';font-size:10px;line-height:10px}</style><div id=t7 style='font:20px/30px sans-serif'>Ab<a id=i7 href=#x><b style='position:absolute'>label</b>1</a><span style='display:inline-block;width:5px;height:5px'></span></div>"#);
+        let laid = layout_dom(&tree, (400.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let offset = |i: usize| rect(&format!("i{i}")).y - rect(&format!("t{i}")).y;
+        // 7: an inline element with its own row keeps its first item's position instead of taking
+        // that item's baseline.
+        for (i, chrome) in [(1, 13.0), (2, 12.0), (3, 12.0), (4, 0.0), (5, 0.0), (7, 4.0)] {
+            assert!((offset(i) - chrome).abs() <= 1.0, "case {i}: {} vs {chrome}", offset(i));
+        }
+        // 6: an atom in a superscript stays at the top of the line (not shifted up like Chrome's).
+        assert!(offset(6).abs() < 0.5, "case 6: {}", offset(6));
+        // The tall box raises the baseline, so the line grows below it by the strut descent.
+        assert!((rect("t4").height - 45.0).abs() <= 1.0, "{:?}", rect("t4"));
     }
 
     #[test]

@@ -1920,12 +1920,13 @@ impl Default for ObjectPosition {
     }
 }
 
-/// `vertical-align` positions for table-cell content. `baseline` (and the
-/// text-level values like sub/super, which do not apply to cells) map to
-/// `Top` as an approximation: real per-row baseline alignment needs shared
-/// ascent metrics across the row.
+/// `vertical-align` positions. Table cells treat `Baseline` (and the
+/// text-level values like sub/super, which do not apply to cells) as `Top`:
+/// real per-row baseline alignment needs shared ascent metrics across the row.
+/// Atomic inlines align their baselines, as does an unset value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerticalAlign {
+    Baseline,
     Top,
     Middle,
     Bottom,

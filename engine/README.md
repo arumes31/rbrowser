@@ -711,6 +711,15 @@ Every change is marked with an `rbrowser:` comment.
   interleaved rounds: twitch.tv/directory 12.3-13.0 s CPU visible, 9.7-10.6 s hidden; theverge.com
   unchanged (its load and layout, not timers, cost the time). shortcut: no intensive throttling,
   no exemption for WebRTC or WebSocket pages, a minimized window does not hide its tab.
+- **Baseline alignment of atomic inlines** (`dom.rs` `build_any`/`build_mixed_block`, vendored taffy
+  `LeafMeasure::first_baseline`, `inline.rs`): inline-blocks, images, form controls and inline SVG sat at
+  the top of their line. A line that holds one now aligns baselines: shaped text reports the baseline of
+  its first line to taffy, the atom takes its content's baseline (an empty box or image its bottom edge),
+  and the line grows below a tall atom. `vertical-align: baseline` is its own value (it was `top`), and
+  `sub`, `super` and lengths keep the top of the line, also for the UA styles of `sub`/`sup` and atoms
+  inside them. Shortcuts: no strut gap under a lone image, first instead of last line baseline,
+  overflow other than visible keeps the content baseline, inline elements with their own row and
+  float bands keep their content at the top.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

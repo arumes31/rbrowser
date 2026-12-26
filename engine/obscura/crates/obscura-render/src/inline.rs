@@ -920,6 +920,13 @@ impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
         context.map_or(taffy::Size::ZERO, |idx| self.0.measure_taffy(*idx, known, available))
     }
 
+    // rbrowser: shaped text has its first baseline at the first layout run; replaced content has none.
+    fn first_baseline(&mut self, _: taffy::NodeId, context: Option<&mut usize>) -> Option<f32> {
+        let idx = *context?;
+        if idx & REPLACED_CONTEXT_BIT != 0 { return None; }
+        self.0.items.get(idx)?.buffer.layout_runs().next().map(|run| run.line_y)
+    }
+
     fn measure_with_block_context(&mut self, known: taffy::Size<Option<f32>>,
         available: taffy::Size<taffy::AvailableSpace>, _node: taffy::NodeId,
         context: Option<&mut usize>, style: &taffy::Style,
