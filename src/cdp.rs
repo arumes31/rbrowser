@@ -237,7 +237,8 @@ impl Link {
                             None => v["result"]["targetId"].as_str(),
                             // Every connection also announces the browser itself; that is no tab.
                             // shortcut: a page's popups are created on its connection, so they share
-                            // its engine thread; give them their own connection if that shows up.
+                            // its engine thread, as linked windows share one event loop in Chrome;
+                            // noopener popups could get their own connection.
                             Some("Target.targetCreated" | "Target.attachedToTarget") if v["params"]["targetInfo"]["type"] != "browser" => {
                                 v["params"]["targetInfo"]["targetId"].as_str()
                             }
