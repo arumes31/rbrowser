@@ -209,6 +209,12 @@ Every change is marked with an `rbrowser:` comment.
     setters.
   shortcut: the tag-member prototype sits where Chrome has HTMLElement.prototype (Element.prototype
   here), so `Object.getPrototypeOf(HTMLDivElement.prototype) === HTMLElement.prototype` is false.
+- **Percentage heights under deferred cyclic flex widths** (`obscura-render` `dom.rs`):
+  `resolve_inline_percentage_heights` ran before `resolve_deferred_flex_inline_sizes`, when a
+  deferred cyclic percentage width was still `0`, pinning descendant `height: 100%` elements at
+  `0` (YouTube related-video thumbnails were 1 px tall). Both branches of `layout_dom_once` now
+  re-run it (and recompute layout only when a height actually changes) after deferred cyclic
+  widths resolve.
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`

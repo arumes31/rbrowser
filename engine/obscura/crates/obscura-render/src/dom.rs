@@ -2095,6 +2095,7 @@ fn resolve_inline_percentage_heights(
                     let mut resolved = current.clone();
                     let height = (percent * containing_block_height).max(0.0);
                     resolved.size.height = taffy::Dimension::length(height);
+                    let differs = current.size.height != resolved.size.height;
                     // rbrowser: the children's basis is this repaired height, not the preliminary
                     // one: a 100% box inside a 100% inline-flex under a flex row measured 0 there,
                     // and its own 100% child stayed 0 (Twitch icon SVGs had no height).
@@ -2104,7 +2105,7 @@ fn resolve_inline_percentage_heights(
                         height
                     }
                     .max(0.0);
-                    if taffy_tree.set_style(node, resolved).is_ok() {
+                    if differs && taffy_tree.set_style(node, resolved).is_ok() {
                         *changed = true;
                     }
                 }
@@ -8264,6 +8265,22 @@ fn layout_dom_once(
                         }
                     },
                 );
+                // rbrowser: a deferred cyclic percentage width is still 0 in the layout the repair above
+                // read, so it pinned descendant percentage heights at 0 (thumbnails in a flex row item
+                // were 1px high). Repair again against the resolved widths.
+                if !deferred_cyclic_inline_sizes.is_empty()
+                    && resolve_inline_percentage_heights(
+                        tree,
+                        &mut taffy_tree,
+                        taffy_root,
+                        &id_map,
+                        &styles,
+                        &definite_height_nodes,
+                    )
+                {
+                    let _ =
+                        taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
                 // rbrowser: a fixed table whose percentage width was deferred as cyclic (a table in a
                 // flex row item) had its columns pinned against 0px above, stacking every cell at x=0.
                 let mut repinned = false;
@@ -8418,6 +8435,12 @@ fn layout_dom_once(
                         }
                     },
                 );
+                // rbrowser: see the paint branch; repair percentage heights against resolved cyclic widths.
+                if !deferred_cyclic_inline_sizes.is_empty()
+                    && resolve_inline_percentage_heights(tree, &mut taffy_tree, taffy_root, &id_map, &styles, &definite_height_nodes)
+                {
+                    let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
+                }
                 if apply_multicol_balance(&mut taffy_tree, &ifc_items.multicol) {
                     let _ = taffy_tree.compute_layout_with_measure_context(taffy_root, available, &mut measure);
                 }
@@ -17141,6 +17164,19 @@ mod tests {
         assert!(rect("c").y >= rect("a").y + 40.0, "an authored block svg takes its own line");
         #[cfg(feature = "paint")]
         assert_eq!(crate::paint::computed_display(&laid.styles[&tree.get_element_by_id("a").unwrap()]), "inline");
+    }
+
+    #[test]
+    fn percentage_heights_under_a_deferred_cyclic_width_use_the_resolved_width() {
+        // A percentage-width flex item inside a flex row item is deferred as cyclic and lays out
+        // at 0 first; an inline-block height:100% below it must not keep that preliminary 0.
+        let tree = parse_html(
+            r#"<html><body style="margin:0"><div style="display:flex"><div style="display:flex;flex:1"><div style="width:352px"><div style="display:flex;position:relative"><a style="width:62.5%"><div style="padding-top:56.25%"><div id="p" style="position:absolute;top:0;left:0;width:100%;height:100%"><img id="i" style="display:inline-block;min-height:1px;height:100%;width:100%" alt=""></div></div></a></div></div></div></div></body></html>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert_eq!(rect("p").height, 124.0);
+        assert_eq!(rect("i").height, 124.0);
     }
 
     #[test]
