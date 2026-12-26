@@ -173,6 +173,10 @@ Every change is marked with an `rbrowser:` comment.
   Tested end to end in the app (open, redirect, post to opener, self-close). shortcut: no
   `document` access, no MessagePort transfer between tabs, named targets do not reuse an open
   window, and a popup opened after the opener navigated takes over an older popup's token.
+  An embedder that sets `NOOPENER_WINDOWS_AS_EVENTS` gets windows the opener cannot reach
+  (noopener, `_blank` links) as `Page.windowOpen` events instead, as Chrome reports them, and
+  opens them as tabs on their own connection; CDP clients keep `Target.targetCreated`.
+  shortcut: form POSTs and private browser contexts still open on the opener's connection.
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
   page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
   constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,

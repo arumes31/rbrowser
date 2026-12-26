@@ -111,6 +111,9 @@ pub struct CdpContext {
     pub(crate) preload_script_pages: HashMap<String, String>,
     /// rbrowser: tabs a page opened, so window.open's window and window.opener reach each other.
     pub window_links: Vec<WindowLink>,
+    /// rbrowser: report windows their opener cannot reach (noopener) as Page.windowOpen instead of
+    /// creating them here, so the embedder opens them as ordinary tabs on their own connection.
+    pub noopener_windows_as_events: bool,
     pub preload_counter: u32,
     // Which sessions asked for each `Runtime.addBinding` name. A binding is a
     // session-scoped subscription in CDP, and a client discards any event whose
@@ -235,6 +238,7 @@ impl CdpContext {
             preload_scripts: Vec::new(),
             preload_script_pages: HashMap::new(),
             window_links: Vec::new(),
+            noopener_windows_as_events: crate::server::NOOPENER_WINDOWS_AS_EVENTS.load(std::sync::atomic::Ordering::Relaxed),
             binding_sessions: HashMap::new(),
             runtime_enabled_sessions: HashSet::new(),
             lifecycle_enabled_sessions: HashSet::new(),

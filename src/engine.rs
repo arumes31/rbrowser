@@ -59,6 +59,8 @@ pub fn start_with(storage_dir: Option<PathBuf>, chrome_network: bool) -> anyhow:
         std::env::set_var("OBSCURA_BLOCK_TRACKERS", "0");
     }
     obscura_js::set_v8_flags(V8_FLAGS);
+    // Windows their opener cannot reach open as ordinary tabs, each on its own connection and thread.
+    obscura_cdp::NOOPENER_WINDOWS_AS_EVENTS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     crate::media_backend::install();
     if let Some(dir) = font_dir() {

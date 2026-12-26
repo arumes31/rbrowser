@@ -1509,6 +1509,7 @@ async fn cdp_processor(
                             idle_pages.clear();
                             runtime_pump_armed = true;
                         }
+                        forward_pending_events(&mut ctx, Some(reply_tx));
                     }
                     // Ready page tasks must not keep this root future running
                     // indefinitely while Tokio's network tasks wait to run.
@@ -1641,6 +1642,7 @@ async fn cdp_processor(
                 process_with_interception(&create, &mut ctx, reply_tx, &mut rx, &mut intercept_rx,
                     &mut intercepted_paused, &mut deferred, false).await;
             }
+            forward_pending_events(&mut ctx, Some(reply_tx));
         }
 
         // Dispatch may have created pages or scheduled work on an idle page.
@@ -1961,6 +1963,10 @@ fn take_live_pending_navigation(
     None
 }
 
+/// rbrowser: set by an embedder that opens noopener windows itself (see
+/// CdpContext::noopener_windows_as_events); off for CDP clients, which expect Target.targetCreated.
+pub static NOOPENER_WINDOWS_AS_EVENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// rbrowser: `Target.createTarget` messages for the new windows live pages opened, each naming its
 /// opener, so the client sees `Target.targetCreated` with an `openerId` (as Chrome reports popups).
 /// Also routes what pages asked of their opener or popups (dispatch::WindowLink): messages are
@@ -1971,6 +1977,7 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
     use obscura_js::ops::WindowRequest;
     let mut out = Vec::new();
     let mut deliveries = Vec::new();
+    let mut window_opens = Vec::new();
     // Token 0 is the sender's opener, any other token a popup the sender opened.
     let resolve = |links: &[dispatch::WindowLink], from: &str, token: u32| {
         links.iter().find(|link| link.token != 0 && if token == 0 { link.popup == from } else {
@@ -2016,6 +2023,13 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
             }
         }
         for popup in popups {
+            // A window its opener cannot reach needs no link, so the embedder opens it as a tab of
+            // its own. shortcut: form POSTs and private contexts still open here.
+            if ctx.noopener_windows_as_events && popup.token == 0 && popup.post.is_none() && page.context.id == ctx.default_context.id {
+                window_opens.push(crate::types::CdpEvent::with_session("Page.windowOpen", json!({ "url": popup.url, "windowName": "",
+                    "windowFeatures": ["noopener"], "userGesture": true }), format!("{}-session", page.id)));
+                continue;
+            }
             let mut params = json!({ "url": popup.url, "__openerId": page.id, "__openerToken": popup.token });
             // A form POST: createTarget submits it, as Page.navigate does for a POST in place.
             if let Some((body, content_type)) = popup.post {
@@ -2047,6 +2061,7 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
             }
         }
     }
+    ctx.pending_events.extend(window_opens);
     out
 }
 
@@ -5441,6 +5456,32 @@ mod tests {
         // A page nobody opened cannot close itself.
         ctx.get_page_mut(&opener).unwrap().evaluate("close()");
         assert!(crate::server::take_live_pending_popups(&mut ctx).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn noopener_windows_become_window_open_events_for_an_embedder() {
+        for as_events in [false, true] {
+            let mut ctx = crate::dispatch::CdpContext::new();
+            ctx.noopener_windows_as_events = as_events;
+            let opener = ctx.create_page();
+            let session = Some(format!("{opener}-session"));
+            ctx.sessions.insert(session.clone().unwrap(), opener.clone());
+            crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title>"}), &mut ctx, &session).await.unwrap();
+            for open in ["window.open('https://example.org/a', '', 'noopener')", "window.open('about:blank')"] {
+                // One activation per window: opening a popup consumes it, as in Chrome.
+                ctx.get_page_mut(&opener).unwrap().evaluate(&format!("(() => {{ __obscura_markTrusted(new MouseEvent('mousedown')); return String({open}); }})()"));
+            }
+            let create = crate::server::take_live_pending_popups(&mut ctx);
+            let opens: Vec<_> = ctx.pending_events.iter().filter(|event| event.method == "Page.windowOpen").collect();
+            // A window the opener can reach is always created here, with its link.
+            assert_eq!(create.len(), if as_events { 1 } else { 2 }, "{create:?}");
+            assert!(create[create.len() - 1].contains("\"__openerToken\":1"), "{create:?}");
+            assert_eq!(opens.len(), usize::from(as_events));
+            if as_events {
+                assert_eq!(opens[0].params["url"], json!("https://example.org/a"));
+                assert_eq!(opens[0].session_id, session);
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

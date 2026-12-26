@@ -420,6 +420,12 @@ impl BrowserApp {
                     }
                 }
             }
+            "Page.windowOpen" => {
+                // A noopener window (target=_blank link, window.open with noopener): a new tab of its own.
+                if let Some(url) = params["url"].as_str() {
+                    self.new_tab(url.to_string());
+                }
+            }
             "Target.targetCreated" => {
                 // Pages opened by a page (window.open, target=_blank) become new tabs.
                 let info = &params["targetInfo"];
