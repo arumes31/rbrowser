@@ -814,6 +814,9 @@ pub struct PendingPopup {
     pub url: String,
     /// The page's name for the new window, or 0 for a noopener window the page cannot reach.
     pub token: u32,
+    /// A form POST to submit in the new window: the body and its content type (empty: the
+    /// default form encoding).
+    pub post: Option<(Vec<u8>, String)>,
 }
 
 /// rbrowser: what a page asked of a window in another page. `token` is a popup token of the
@@ -8207,8 +8210,20 @@ fn op_open_window(state: &OpState, #[string] url: &str, opener: bool) -> u32 {
     } else {
         0
     };
-    gs.pending_popups.push(PendingPopup { url: url.to_string(), token });
+    gs.pending_popups.push(PendingPopup { url: url.to_string(), token, post: None });
     token
+}
+
+/// rbrowser: a form POST whose target is a new window (noopener, as `target=_blank` forms are).
+#[op2]
+fn op_open_window_post(state: &OpState, #[string] url: &str, #[buffer] body: JsBuffer, #[string] content_type: &str) {
+    let gs = state.borrow::<SharedState>().clone();
+    let mut gs = gs.borrow_mut();
+    if gs.pending_popups.len() < 16 {
+        gs.pending_popups.push(PendingPopup {
+            url: url.to_string(), token: 0, post: Some((body.to_vec(), content_type.to_string())),
+        });
+    }
 }
 
 fn push_window_request(state: &OpState, request: WindowRequest) {
@@ -10299,6 +10314,7 @@ pub fn build_extension() -> Extension {
         op_session_storage(),
         op_navigate(),
         op_open_window(),
+        op_open_window_post(),
         op_post_window_message(),
         op_close_window(),
         op_navigate_window(),

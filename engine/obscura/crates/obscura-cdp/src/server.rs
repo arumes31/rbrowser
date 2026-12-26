@@ -2017,6 +2017,16 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
         }
         for popup in popups {
             let mut params = json!({ "url": popup.url, "__openerId": page.id, "__openerToken": popup.token });
+            // A form POST: createTarget submits it, as Page.navigate does for a POST in place.
+            if let Some((body, content_type)) = popup.post {
+                params["__method"] = json!("POST");
+                if content_type.is_empty() {
+                    params["__body"] = json!(String::from_utf8_lossy(&body));
+                } else {
+                    params["__bodyBase64"] = json!(BASE64.encode(&body));
+                    params["__contentType"] = json!(content_type);
+                }
+            }
             if page.context.id != ctx.default_context.id {
                 params["browserContextId"] = json!(page.context.id);
             }

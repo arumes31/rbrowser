@@ -158,7 +158,9 @@ Every change is marked with an `rbrowser:` comment.
   cannot open windows on their own; only http(s) and about:blank open. Links naming a child frame
   load in that frame. GET forms with `target=_blank` (or a name no frame has) open their
   submission in a new window the same way. The window is a target of the opener's connection, so
-  it shares the opener's thread. POST forms with such a target still submit in place.
+  it shares the opener's thread. POST forms with such a target open the window at about:blank
+  and submit there (`op_open_window_post`, `target.rs` createTarget with `__method`), urlencoded
+  and multipart; they used to submit in place.
 - **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
   `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
   always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no

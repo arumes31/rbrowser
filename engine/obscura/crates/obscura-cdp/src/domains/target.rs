@@ -106,8 +106,10 @@ pub async fn handle(
                 }
             }
 
+            // rbrowser: a form POST into a new window opens at about:blank and then submits.
+            let post = params.get("__method").and_then(Value::as_str) == Some("POST");
             let committed_document = if let Some(page) = ctx.get_page_mut(&page_id) {
-                if url == "about:blank" || url.is_empty() {
+                if post || url == "about:blank" || url.is_empty() {
                     page.navigate_blank();
                     // Chrome keeps the new tab's about:blank as the first
                     // session history entry, so history.back() can return to it.
@@ -166,6 +168,12 @@ pub async fn handle(
                         "waitingForDebugger": false,
                     }),
                 ));
+            }
+
+            if post {
+                if let Err(error) = crate::domains::page::handle("navigate", params, ctx, &Some(session_id.clone())).await {
+                    tracing::debug!("new window form submission failed: {error}");
+                }
             }
 
             Ok(json!({ "targetId": page_id }))

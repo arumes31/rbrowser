@@ -1,6 +1,7 @@
 //! A sign-in style popup against the real engine: `window.open` returns a window, the popup is
 //! redirected, posts its result to `window.opener` and closes itself; the opener sees the message
-//! and `closed`, and the tab goes away. (Its own test binary: one embedded engine per process.)
+//! and `closed`, and the tab goes away. A POST form with `target=_blank` submits in a new tab.
+//! (Its own test binary: one embedded engine per process.)
 
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use rbrowser::app::BrowserApp;
@@ -15,14 +16,32 @@ fn serve() -> String {
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
+            // Read the headers and, for a POST, the whole body.
+            let mut data = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data).to_string();
+                let Some(end) = text.find("\r\n\r\n") else { if n == 0 { break } else { continue } };
+                let length = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                if n == 0 || data.len() >= end + 4 + length { break; }
+            }
+            let req = String::from_utf8_lossy(&data).to_string();
+            if req.starts_with("POST /echo") {
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let page = format!("<!doctype html><title>echo {body}</title>");
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+                continue;
+            }
             if req.starts_with("GET /login") {
                 let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: /callback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            let page = if req.starts_with("GET /callback") {
+            let page = if req.starts_with("GET /form") {
+                "<!doctype html><title>form</title><body style='margin:0'><form method=post action=/echo target=_blank>\
+                 <input type=hidden name=q value='a b'><button style='display:block;width:100vw;height:100vh'>send</button></form>"
+            } else if req.starts_with("GET /callback") {
                 "<!doctype html><title>callback</title><script>\
                  opener.postMessage('token-' + (opener !== null), location.origin);\
                  setTimeout(() => close(), 300);</script>"
@@ -69,4 +88,11 @@ fn a_popup_posts_to_its_opener_and_closes_itself() {
     wait("popup tab opened", &mut app, &mut frame, &|a| a.tab_summary().len() == 2);
     wait("popup closed itself and the opener got its message", &mut app, &mut frame,
         &|a| a.tab_summary().len() == 1 && a.active_title() == "done token-true");
+
+    app.open_url_in_active(&format!("{base}form"));
+    wait("form page shown", &mut app, &mut frame, &|a| a.active_title() == "form" && a.active_has_picture());
+    frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
+    frame(&mut app, vec![button(false)]);
+    wait("POST submitted in a new tab", &mut app, &mut frame,
+        &|a| a.tab_summary().len() == 2 && a.active_title() == "echo q=a+b");
 }

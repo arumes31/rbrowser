@@ -5998,10 +5998,17 @@ class Element extends Node {
       }
     }
     // rbrowser: _blank, or a name no frame has, opens a new window, as a link does (after user
-    // activation). shortcut: a POST still submits in this window; a new tab opens by URL only.
+    // activation); a POST is submitted there.
     const targetName = target.toLowerCase();
-    if (target && targetName !== '_self' && targetName !== '_parent' && targetName !== '_top' && method !== 'POST') {
-      _openWindow(targetUrl);
+    if (target && targetName !== '_self' && targetName !== '_parent' && targetName !== '_top') {
+      if (method !== 'POST') {
+        _openWindow(targetUrl);
+      } else if (multipart) {
+        const post = _formDataToMultipart(new _nativeFormData(this, submitter ?? undefined));
+        _openWindow(targetUrl, false, { body: post.body, type: 'multipart/form-data; boundary=' + post.boundary });
+      } else {
+        _openWindow(targetUrl, false, { body: new TextEncoder().encode(encoded), type: '' });
+      }
       return;
     }
     if (multipart && _realmFrameId) {
@@ -13259,11 +13266,15 @@ globalThis.__obscura_markTrusted = function(ev) {
 // rbrowser: opens a new window for http(s) or about:blank and returns the window this page can
 // reach (null when refused or noopener). Like Chrome's popup blocker it needs transient user
 // activation, 5 s after a click or key press, and consumes it.
-function _openWindow(url, opener) {
+function _openWindow(url, opener, post) {
   if (!(_activationClock() - _lastActivationAt < 5000)) return null;
   const href = _resolveUrl(url === undefined || url === null || String(url) === '' ? 'about:blank' : url);
   if (!/^(https?:\/\/|about:blank$)/i.test(href)) return null;
   _lastActivationAt = -Infinity;
+  if (post) {
+    __obscuraCore.ops.op_open_window_post(href, post.body, post.type);
+    return null;
+  }
   const token = __obscuraCore.ops.op_open_window(href, !!opener);
   return token ? _openedWindow(token, href) : null;
 }
