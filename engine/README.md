@@ -681,6 +681,11 @@ Every change is marked with an `rbrowser:` comment.
   arriving) reused that style, so a select stayed at its fallback-font width (86 instead of 187 px in
   the unit test). Resource damage now restyles native controls; the full-layout oracle on theverge.com
   went from 38 differing boxes to none.
+- **Trailing table cell growth on retained styles** (`dom.rs` `grow_trailing_auto_cells`, `lib.rs`
+  `trailing_cell_grow`): the repair that lets the last auto-width cell of a row grow wrote `flex-grow:1`
+  into the style, so a retained style kept it after the row gained a cell and two cells grew. The
+  repair now marks its own value and takes it back before choosing again (seen on news.ycombinator.com
+  and Wikipedia infobox rows by the full-layout oracle).
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

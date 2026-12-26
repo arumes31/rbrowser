@@ -1068,6 +1068,9 @@ pub struct LayoutStyle {
     /// Unlike ordinary `text-align:center`, it also centers fixed-width block
     /// descendants while leaving auto-width blocks fill-available.
     pub legacy_center: bool,
+    /// rbrowser: `flex_grow` was set by the trailing-cell table repair, not by CSS, so a retained
+    /// style can take it back when the row changes.
+    pub trailing_cell_grow: bool,
     pub width: Dimension,
     /// The preferred inline size is the intrinsic `fit-content` keyword.
     ///

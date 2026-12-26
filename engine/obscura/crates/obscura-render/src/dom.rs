@@ -9020,6 +9020,13 @@ fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
         if !is_tag(tr, &["tr"]) {
             continue;
         }
+        // A retained style still carries the previous layout's choice: undo it before choosing again.
+        for cid in tree.children(tr) {
+            if let Some(style) = styles.get_mut(&cid).filter(|style| style.trailing_cell_grow) {
+                style.flex_grow = None;
+                style.trailing_cell_grow = false;
+            }
+        }
         let last_auto_cell = tree.children(tr).into_iter().rev().find(|&cid| {
             is_tag(cid, &["td", "th"])
                 && styles
@@ -9030,6 +9037,7 @@ fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
         if let Some(cid) = last_auto_cell {
             if let Some(style) = styles.get_mut(&cid) {
                 style.flex_grow = Some(1.0);
+                style.trailing_cell_grow = true;
             }
         }
     }
@@ -18157,6 +18165,32 @@ mod tests {
         let full = layout_dom(&tree, (360.0, 260.0));
         assert_eq!(incremental.styles[&late].direction, Some(taffy::Direction::Rtl));
         assert_computed_styles_match("late element", &incremental, &full);
+        assert_eq!(incremental.rects, full.rects);
+    }
+
+    #[test]
+    fn retained_rows_move_the_trailing_cell_growth_to_an_appended_cell() {
+        let tree = parse_html(r#"<table style="width:300px"><tr id=row><td id=first>a</td><td id=late>b</td></tr></table><p>x</p>"#);
+        let row = tree.get_element_by_id("row").unwrap();
+        let first = tree.get_element_by_id("first").unwrap();
+        let late = tree.get_element_by_id("late").unwrap();
+        tree.remove_child(late);
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (500.0, 300.0), &HashMap::new(), &[], &mut cache);
+        assert_eq!(previous.styles[&first].flex_grow, Some(1.0));
+        tree.append_child(row, late);
+        let retained = RetainedStyleMaps {
+            styles: std::mem::take(&mut previous.styles),
+            custom_properties: std::mem::take(&mut previous.custom_properties),
+        };
+        let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
+            &tree, (500.0, 300.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+            // The insertion went unreported (see retained_layout_normalizes_elements_missing_from_the_retained_styles).
+            &[RetainedStyleMutation::Resource],
+        );
+        let full = layout_dom(&tree, (500.0, 300.0));
+        assert_eq!(incremental.styles[&first].flex_grow, full.styles[&first].flex_grow);
+        assert_computed_styles_match("appended cell", &incremental, &full);
         assert_eq!(incremental.rects, full.rects);
     }
 
