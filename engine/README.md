@@ -950,4 +950,9 @@ Every change is marked with an `rbrowser:` comment.
   `#onetrust-policy-text` `float: left; clear: both` beside `.ot-dpd-container`
   `display: inline-block`) now stack in a column flex wrapper beside the following flow
   siblings instead of wrapping into a separate row above them. Matches Docker Chromium
-  (`t: [0, 0]`, `txt: [0, 29.8]`, `dpd: [469, 0]`).
+  (`t: [0, 0]`, `txt: [0, 29.8]`, `dpd: [469, 0]`). Only triggers when all floats have definite
+  `px` widths or all have `0 < p < 1` percentage widths (without `calc`/percentage padding);
+  in the percentage case `stacked_pct` lifts `max_p` and the horizontal `extra_px` edge margin
+  onto the `can_escape` wrapper (with `flex_shrink: 0.0`), normalizes each float to `p / max_p`,
+  and rescales percentage-width `flow_dom` siblings by `1 / (1 - max_p)`. shortcut: `flow_dom`
+  rescaling does not subtract `extra_px` from the remaining row width.

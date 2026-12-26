@@ -16923,8 +16923,53 @@ fn build_children_with_float_zone(
     // rbrowser: consecutive same-side floats where each subsequent float clears the
     // previous one (e.g. OneTrust title + clear:both text beside inline-block) stack
     // vertically as one float column beside the following flow siblings.
-    let stacked_clearing =
-        float_count >= 2 && float_doms[1..].iter().all(|&cid| clears_this_float(cid));
+    // Percentage-width floats must resolve against the parent, not the column's auto width.
+    let mut stacked_pct: Option<(f32, f32)> = None;
+    let stacked_clearing = if float_count >= 2
+        && float_doms[1..].iter().all(|&cid| clears_this_float(cid))
+    {
+        let all_px = float_doms.iter().all(|&cid| {
+            styles.get(&cid).is_some_and(|s| {
+                matches!(s.width, crate::Dimension::Px(_)) && s.size_expressions[0].is_none()
+            })
+        });
+        if all_px {
+            true
+        } else {
+            let max_p = float_doms.iter().try_fold(0.0f32, |acc, &cid| {
+                let s = styles.get(&cid)?;
+                if s.size_expressions[0].is_some()
+                    || s.padding_percent[1].is_some()
+                    || s.padding_percent[3].is_some()
+                {
+                    return None;
+                }
+                match s.width {
+                    crate::Dimension::Percent(p) if p > 0.0 && p < 1.0 => Some(acc.max(p)),
+                    _ => None,
+                }
+            });
+            if let Some(max_p) = max_p {
+                let extra_px = float_doms.iter().fold(0.0f32, |acc, &cid| {
+                    let Some(s) = styles.get(&cid) else {
+                        return acc;
+                    };
+                    let edges = if s.box_sizing == crate::BoxSizing::ContentBox {
+                        s.padding.left + s.padding.right + s.border.left + s.border.right
+                    } else {
+                        0.0
+                    };
+                    acc.max(edges + s.margin.left.max(0.0) + s.margin.right.max(0.0))
+                });
+                stacked_pct = Some((max_p, extra_px));
+                true
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
     if float_count >= 2 && !stacked_clearing {
         let mut run_children: Vec<taffy::NodeId> = dom_children[float_idx..run_end]
             .iter()
@@ -17070,21 +17115,39 @@ fn build_children_with_float_zone(
         let built: Vec<taffy::NodeId> = float_doms
             .iter()
             .filter_map(|&cid| {
-                build(
+                let node = build(
                     tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )
+                )?;
+                if let (Some((max_p, _)), Some(s)) = (stacked_pct, styles.get(&cid)) {
+                    if let crate::Dimension::Percent(p) = s.width {
+                        if let Ok(cur) = taffy_tree.style(node) {
+                            let mut st = cur.clone();
+                            st.size.width = taffy::Dimension::percent((p / max_p).min(1.0));
+                            let _ = taffy_tree.set_style(node, st);
+                        }
+                    }
+                }
+                Some(node)
             })
             .collect();
         if built.is_empty() {
             None
         } else {
-            let col_style = taffy::Style {
+            let mut col_style = taffy::Style {
                 display: taffy::style::Display::Flex,
                 flex_direction: taffy::FlexDirection::Column,
                 align_items: Some(taffy::AlignItems::FLEX_START),
                 flex_shrink: 0.0,
                 ..Default::default()
             };
+            if let Some((max_p, extra_px)) = stacked_pct {
+                col_style.size.width = taffy::Dimension::percent(max_p);
+                if float_side == Some(crate::Float::Left) {
+                    col_style.margin.right = taffy::style::LengthPercentageAuto::length(extra_px);
+                } else {
+                    col_style.margin.left = taffy::style::LengthPercentageAuto::length(extra_px);
+                }
+            }
             taffy_tree.new_with_children(col_style, &built).ok()
         }
     } else {
@@ -17171,6 +17234,25 @@ fn build_children_with_float_zone(
                 if let Some(column_id) = column {
                     id_map.remove(&column_id);
                 }
+                if let Some((max_p, _)) = stacked_pct {
+                    let rem = 1.0 - max_p;
+                    for &cid in flow_dom {
+                        let Some(crate::Dimension::Percent(fp)) =
+                            styles.get(&cid).filter(|s| s.size_expressions[0].is_none()).map(|s| s.width)
+                        else {
+                            continue;
+                        };
+                        if fp > 0.0 && rem > 0.0 && fp / rem <= 1.0 {
+                            if let Some((&taffy_id, _)) = id_map.iter().find(|(_, &dom)| dom == cid) {
+                                if let Ok(cur) = taffy_tree.style(taffy_id) {
+                                    let mut st = cur.clone();
+                                    st.size.width = taffy::Dimension::percent((fp / rem).min(1.0));
+                                    let _ = taffy_tree.set_style(taffy_id, st);
+                                }
+                            }
+                        }
+                    }
+                }
                 column
             };
 
@@ -17199,7 +17281,9 @@ fn build_children_with_float_zone(
             let row_float = if can_escape {
                 // rbrowser: the wrapper shrinks (never below the float's min-content), so an
                 // auto-width float is shrink-to-fit instead of always max-content wide.
-                let wrapper_style = taffy::Style {
+                // For percentage-width stacked clearing floats, lift percent width and extra edge
+                // margin onto this wrapper so they resolve against the row, not auto wrapper width.
+                let mut wrapper_style = taffy::Style {
                     display: taffy::style::Display::Block,
                     flex_grow: 0.0,
                     flex_shrink: 1.0,
@@ -17209,6 +17293,24 @@ fn build_children_with_float_zone(
                     },
                     ..Default::default()
                 };
+                if let Some((max_p, extra_px)) = stacked_pct {
+                    wrapper_style.size.width = taffy::Dimension::percent(max_p);
+                    wrapper_style.flex_shrink = 0.0;
+                    if float_side == Some(crate::Float::Left) {
+                        wrapper_style.margin.right =
+                            taffy::style::LengthPercentageAuto::length(extra_px);
+                    } else {
+                        wrapper_style.margin.left =
+                            taffy::style::LengthPercentageAuto::length(extra_px);
+                    }
+                    if let Ok(cur) = taffy_tree.style(float_id) {
+                        let mut st = cur.clone();
+                        st.size.width = taffy::Dimension::percent(1.0);
+                        st.margin.left = taffy::style::LengthPercentageAuto::length(0.0);
+                        st.margin.right = taffy::style::LengthPercentageAuto::length(0.0);
+                        let _ = taffy_tree.set_style(float_id, st);
+                    }
+                }
                 taffy_tree
                     .new_with_children(wrapper_style, &[float_id])
                     .ok()
@@ -26227,6 +26329,11 @@ mod tests {
             <div id="pair" style="width:907px;margin-top:260px">
               <div id="f1" style="float:left;width:200px;height:40px">A</div>
               <div id="f2" style="float:left;width:200px;height:40px">B</div>
+            </div>
+            <div id="pct_pol" style="width:907px;margin-top:320px">
+              <h2 id="pt" style="float:left;width:50%;height:25px;margin:0 0 4.8px 0">Privacy Notice</h2>
+              <div id="ptxt" style="float:left;clear:both;width:50%;padding:0 16px 13px 0;height:196px">Policy text long enough to wrap and verify percentage floats do not expand to max-content width</div>
+              <div id="pdpd" style="display:inline-block;width:45%;padding-left:16px;height:210px">Ways we may use your data</div>
             </div>"#,
         );
         let laid = layout_dom(&tree, (1280.0, 800.0));
@@ -26243,5 +26350,11 @@ mod tests {
         assert_eq!(rect("f1").x, 0.0, "f1={:?}", rect("f1"));
         assert_eq!(rect("f2").x, 200.0, "f2={:?}", rect("f2"));
         assert_eq!(rect("f2").y, rect("f1").y, "f1={:?} f2={:?}", rect("f1"), rect("f2"));
+        // Percentage-width clearing floats resolve against parent, not auto column max-content.
+        assert!((rect("pt").width - 453.5).abs() < 1.0, "pt={:?}", rect("pt"));
+        assert!((rect("ptxt").width - 469.5).abs() < 1.0, "ptxt={:?}", rect("ptxt"));
+        assert!((rect("pdpd").x - 469.5).abs() < 1.0, "pdpd={:?}", rect("pdpd"));
+        assert!(rect("pdpd").width > 380.0, "pdpd={:?}", rect("pdpd"));
+        assert_eq!(rect("pdpd").y, rect("pt").y, "pt={:?} pdpd={:?}", rect("pt"), rect("pdpd"));
     }
 }
