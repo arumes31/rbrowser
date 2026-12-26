@@ -175,7 +175,11 @@ Every change is marked with an `rbrowser:` comment.
   `form.elements` (several controls of one name give a collection with a radio `value`).
   shortcut: members win over control names (Chrome lets `<input name=submit>` shadow `submit`),
   `in` does not see names, and past names, `img` elements and names starting with `_` are not
-  looked up. `document.<form name>` is still missing.
+  looked up. `document.login` (named forms, embeds, objects, images and iframes) works the same
+  way with a proxy under `Document.prototype`; only names window named access already tracks reach
+  the tree walk, so a missing member such as `document.webkitFullscreenElement` costs a set lookup.
+  Measured: a member read through either proxy costs ~150 ns more, and live YouTube, Twitch and
+  The Verge made ~2,200 such reads in 40 s.
 - **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
   `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
   always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no

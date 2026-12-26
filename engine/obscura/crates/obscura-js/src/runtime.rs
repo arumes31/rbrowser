@@ -22993,6 +22993,19 @@ mod tests {
         assert_eq!(v, serde_json::json!("q|u|u|u|undefined|undefined|2|r1|true|xyz|string|true|5"));
     }
 
+    /// document.<name> gives named forms and images, as in Chrome (document.login.user.value).
+    #[test]
+    fn document_exposes_named_forms_and_images() {
+        let mut rt = setup_runtime(r#"<form name="login"><input name=user value=u1></form><img name=pic id=p>
+            <div id=d></div><form name=cookie></form><img name=two><img name=two>"#);
+        let v = rt.evaluate(r#"(function(){
+            const late = document.createElement("form"); late.name = "late"; document.body.appendChild(late);
+            return [document.login.localName, document.login.user.value, document.pic.localName, document.p.localName,
+                String(document.d), typeof document.cookie, document.two.length, document.late === late,
+                String(document.webkitMissing), document instanceof Node].join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("form|u1|img|img|undefined|string|2|true|undefined|true"));
+    }
+
     /// Regression for #105: `Element.prepend` must actually insert at the
     /// start, not silently no-op.
     #[test]

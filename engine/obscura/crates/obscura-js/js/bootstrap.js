@@ -17661,6 +17661,25 @@ function _reconcileWindowNamedProperties(names) {
   }
 }
 
+// rbrowser: document.<name> gives the forms, embeds, objects, images and iframes of that name (and
+// objects and named images of that id), as in Chrome (document.login.user.value). A proxy between
+// Document.prototype and Node.prototype sees only keys no member has, and only names window
+// named access already tracks reach the tree walk, so feature probes stay a set lookup.
+// shortcut: members win (Chrome lets <form name=cookie> shadow document.cookie), `in` does not
+// see names, and a name a Window property shadows is not tracked.
+Object.setPrototypeOf(Document.prototype, new Proxy(Object.create(Node.prototype), {
+  get(target, key, receiver) {
+    if (typeof key !== 'string' || !_windowNamedPropertyNames.has(key) || Reflect.has(target, key)
+        || receiver !== globalThis.document) return Reflect.get(target, key, receiver);
+    const matches = _windowNamedCandidates(key).map(([nid]) => _wrapEl(nid)).filter(el =>
+      el && el.namespaceURI === "http://www.w3.org/1999/xhtml" && ((_windowNamedNameTags.has(el.localName)
+        && el.getAttribute('name') === key) || (el.id === key && (el.localName === 'object'
+        || (el.localName === 'img' && el.hasAttribute('name'))))));
+    if (matches.length > 1) return HTMLCollection._from(matches);
+    return matches[0]?.localName === 'iframe' ? matches[0].contentWindow : matches[0];
+  },
+}));
+
 globalThis.DOMTokenList = DOMTokenList;
 // NodeList is its own type, not an Array subclass: in a real browser
 // Array.isArray(nodeList) is false and Object.prototype.toString reports
