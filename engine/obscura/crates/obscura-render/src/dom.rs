@@ -1067,8 +1067,9 @@ impl DomLayout {
         tree: &DomTree,
         viewport: (f32, f32),
     ) -> DerivedLayoutState {
-        let viewport_fixed = self.viewport_fixed_nodes(tree);
-        let geometry = self.derived_geometry_with_fixed(tree, viewport, &viewport_fixed);
+        let nodes = rendered_descendants(tree, tree.document());
+        let viewport_fixed = self.viewport_fixed_nodes_in(tree, &nodes);
+        let geometry = self.derived_geometry_with_fixed_in(tree, viewport, &viewport_fixed, &nodes);
         DerivedLayoutState {
             content_size: geometry.content_size,
             viewport_fixed,
@@ -1083,9 +1084,20 @@ impl DomLayout {
         viewport: (f32, f32),
         viewport_fixed: &HashSet<NodeId>,
     ) -> DerivedGeometryState {
+        let nodes = rendered_descendants(tree, tree.document());
+        self.derived_geometry_with_fixed_in(tree, viewport, viewport_fixed, &nodes)
+    }
+
+    fn derived_geometry_with_fixed_in(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        viewport_fixed: &HashSet<NodeId>,
+        nodes: &[NodeId],
+    ) -> DerivedGeometryState {
         let content_size = self.scrolling_content_size_with_fixed(tree, viewport, viewport_fixed);
-        let scroll_tree = self.scroll_tree(tree, viewport, content_size, viewport_fixed);
-        let sticky = self.sticky_layout_with_geometry(tree, viewport, content_size, &scroll_tree);
+        let scroll_tree = self.scroll_tree_in(tree, viewport, content_size, viewport_fixed, nodes);
+        let sticky = self.sticky_layout_with_geometry_in(tree, viewport, content_size, &scroll_tree, nodes);
         DerivedGeometryState {
             content_size,
             sticky,
@@ -1130,15 +1142,14 @@ impl DomLayout {
         self.translates.clear();
         self.transforms.clear();
 
-        let root = rendered_descendants(tree, tree.document())
-            .into_iter()
-            .find(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()));
+        let root = first_document_element(tree);
         if let Some(root_id) = root {
             let root_font_size = self
                 .styles
                 .get(&root_id)
                 .and_then(|style| style.font_size)
                 .unwrap_or(16.0);
+            let use_shadow = tree.has_connected_shadow_roots();
             resolve_clip_rects(
                 tree,
                 root_id,
@@ -1153,6 +1164,7 @@ impl DomLayout {
                 &mut self.transforms,
                 root_font_size,
                 viewport,
+                use_shadow,
             );
         }
 
@@ -1206,14 +1218,30 @@ impl DomLayout {
     /// transformed/filter/contain ancestor remains in the document scrolling
     /// coordinate space instead.
     pub fn viewport_fixed_nodes(&self, tree: &DomTree) -> HashSet<NodeId> {
-        let mut fixed = HashSet::new();
-        let mut has_fixed_cb: HashMap<NodeId, bool> = HashMap::new();
+        if !self.styles.values().any(|style| style.position_fixed) {
+            return HashSet::new();
+        }
+        let nodes = rendered_descendants(tree, tree.document());
+        self.viewport_fixed_nodes_in(tree, &nodes)
+    }
 
-        for id in rendered_descendants(tree, tree.document()) {
+    fn viewport_fixed_nodes_in(&self, tree: &DomTree, nodes: &[NodeId]) -> HashSet<NodeId> {
+        if !self.styles.values().any(|style| style.position_fixed) {
+            return HashSet::new();
+        }
+        let mut fixed = HashSet::new();
+        let node_capacity = nodes
+            .iter()
+            .map(|id| id.index())
+            .max()
+            .map_or(0, |max| max + 1);
+        let mut has_fixed_cb = vec![false; node_capacity];
+
+        for &id in nodes {
             let parent = rendered_parent(tree, id);
             let parent_is_fixed = parent.is_some_and(|parent| fixed.contains(&parent));
             let ancestor_has_fixed_cb = parent
-                .and_then(|parent| has_fixed_cb.get(&parent).copied())
+                .and_then(|parent| has_fixed_cb.get(parent.index()).copied())
                 .unwrap_or(false);
             let style = self.styles.get(&id);
             let starts_viewport_fixed =
@@ -1225,7 +1253,9 @@ impl DomLayout {
 
             let establishes_fixed_cb =
                 style.is_some_and(|style| style.containing_block_triggers != 0);
-            has_fixed_cb.insert(id, ancestor_has_fixed_cb || establishes_fixed_cb);
+            if let Some(slot) = has_fixed_cb.get_mut(id.index()) {
+                *slot = ancestor_has_fixed_cb || establishes_fixed_cb;
+            }
         }
 
         fixed
@@ -1246,6 +1276,17 @@ impl DomLayout {
         viewport_fixed: &HashSet<NodeId>,
     ) -> ScrollTree {
         let nodes = rendered_descendants(tree, tree.document());
+        self.scroll_tree_in(tree, viewport, root_content_size, viewport_fixed, &nodes)
+    }
+
+    fn scroll_tree_in(
+        &self,
+        tree: &DomTree,
+        viewport: (f32, f32),
+        root_content_size: (f32, f32),
+        viewport_fixed: &HashSet<NodeId>,
+        nodes: &[NodeId],
+    ) -> ScrollTree {
         let node_capacity = nodes
             .iter()
             .map(|id| id.index())
@@ -1272,7 +1313,7 @@ impl DomLayout {
         // *descendant* is safe: its visual overflow is measured below and the
         // scrolling translation applies to the already transformed subtree.
         let mut affine_coordinate_space = vec![false; node_capacity];
-        for &id in &nodes {
+        for &id in nodes {
             if let Some(slot) = affine_coordinate_space.get_mut(id.index()) {
                 *slot = self
                     .transforms
@@ -1290,6 +1331,8 @@ impl DomLayout {
             tree: &DomTree,
             id: NodeId,
             inherited_owner: Option<ScrollId>,
+            parent_fixed: bool,
+            use_shadow: bool,
             viewport_fixed: &HashSet<NodeId>,
             affine_coordinate_space: &[bool],
             containers: &mut Vec<ScrollContainer>,
@@ -1297,8 +1340,6 @@ impl DomLayout {
             movement_owner: &mut [Option<ScrollId>],
         ) {
             let fixed = viewport_fixed.contains(&id);
-            let parent_fixed =
-                rendered_parent(tree, id).is_some_and(|parent| viewport_fixed.contains(&parent));
             // Only the boundary that enters the viewport-fixed coordinate
             // space drops root movement. Descendants inherit that zero-based
             // space and may establish ordinary nested scrolling areas.
@@ -1346,26 +1387,31 @@ impl DomLayout {
                 owner
             };
 
-            for child in rendered_children(tree, id) {
+            for_each_rendered_child(tree, id, use_shadow, |child| {
                 assign(
                     laid,
                     tree,
                     child,
                     child_owner,
+                    fixed,
+                    use_shadow,
                     viewport_fixed,
                     affine_coordinate_space,
                     containers,
                     node_container,
                     movement_owner,
                 );
-            }
+            });
         }
         if let Some(root) = root {
+            let use_shadow = tree.has_connected_shadow_roots();
             assign(
                 self,
                 tree,
                 root,
                 Some(ScrollId::ROOT),
+                false,
+                use_shadow,
                 viewport_fixed,
                 &affine_coordinate_space,
                 &mut containers,
@@ -1540,11 +1586,7 @@ impl DomLayout {
         let mut right = viewport.0.max(0.0);
         let mut bottom = viewport.1.max(0.0);
 
-        if let Some(root) = tree
-            .descendants(tree.document())
-            .into_iter()
-            .find(|id| tree.borrow_node(*id).is_some_and(|node| node.is_element()))
-        {
+        if let Some(root) = first_document_element(tree) {
             accumulate_scrolling_overflow(
                 tree,
                 root,
@@ -1566,21 +1608,26 @@ impl DomLayout {
     /// method name remains for API compatibility; returned frames include both
     /// the root viewport and element scrolling containers.
     pub fn root_sticky_layout(&self, tree: &DomTree, viewport: (f32, f32)) -> StickyLayout {
-        let viewport_fixed = self.viewport_fixed_nodes(tree);
+        let nodes = rendered_descendants(tree, tree.document());
+        let viewport_fixed = self.viewport_fixed_nodes_in(tree, &nodes);
         let content = self.scrolling_content_size_with_fixed(tree, viewport, &viewport_fixed);
-        let scroll_tree = self.scroll_tree(tree, viewport, content, &viewport_fixed);
-        let mut sticky = self.sticky_layout_with_geometry(tree, viewport, content, &scroll_tree);
+        let scroll_tree = self.scroll_tree_in(tree, viewport, content, &viewport_fixed, &nodes);
+        let mut sticky = self.sticky_layout_with_geometry_in(tree, viewport, content, &scroll_tree, &nodes);
         sticky.compatibility_scroll_tree = Some(scroll_tree);
         sticky
     }
 
-    fn sticky_layout_with_geometry(
+    fn sticky_layout_with_geometry_in(
         &self,
         tree: &DomTree,
         viewport: (f32, f32),
         content: (f32, f32),
         scroll_tree: &ScrollTree,
+        nodes: &[NodeId],
     ) -> StickyLayout {
+        if !self.styles.values().any(|style| style.position_sticky) {
+            return StickyLayout::default();
+        }
         let root_containing = Rect {
             x: 0.0,
             y: 0.0,
@@ -1588,21 +1635,28 @@ impl DomLayout {
             height: content.1,
         };
         let mut layout = StickyLayout::default();
-        let mut nearest_sticky: HashMap<NodeId, Option<NodeId>> = HashMap::new();
-        let mut inherited_clip_sticky: HashMap<NodeId, Option<NodeId>> = HashMap::new();
+        let node_capacity = scroll_tree.movement_owner.len().max(
+            nodes.iter().map(|id| id.index()).max().map_or(0, |max| max + 1),
+        );
+        let mut nearest_sticky: Vec<Option<NodeId>> = vec![None; node_capacity];
+        let mut inherited_clip_sticky: Vec<Option<NodeId>> = vec![None; node_capacity];
         // Propagate the nearest authored scroll container once in rendered
         // preorder. The boolean distinguishes a supported ScrollTree owner
         // from a real but affine/otherwise unsupported scrolling coordinate
         // space, which must not accidentally promote sticky to the viewport.
         let mut nearest_scrollport = vec![None; scroll_tree.movement_owner.len()];
-        let root_font_size = tree
-            .query_selector("html")
-            .ok()
-            .flatten()
+        let root_font_size = first_document_element(tree)
+            .filter(|root| {
+                tree.with_node(*root, |node| {
+                    node.as_element()
+                        .is_some_and(|name| name.local.as_ref().eq_ignore_ascii_case("html"))
+                })
+                .unwrap_or(false)
+            })
             .and_then(|root| self.styles.get(&root).and_then(|style| style.font_size))
             .unwrap_or(16.0);
 
-        for id in rendered_descendants(tree, tree.document()) {
+        for &id in nodes {
             let parent = rendered_parent(tree, id);
             let inherited_scrollport = parent
                 .and_then(|parent| nearest_scrollport.get(parent.index()).copied())
@@ -1630,20 +1684,22 @@ impl DomLayout {
                 *slot = descendants_scrollport;
             }
             let parent_sticky = parent
-                .and_then(|parent| nearest_sticky.get(&parent).copied())
+                .and_then(|parent| nearest_sticky.get(parent.index()).copied())
                 .flatten();
             let inherited_clip = parent.and_then(|parent| {
                 let parent_style = self.styles.get(&parent);
                 if parent_style.is_some_and(|style| style.overflow_hidden) {
-                    nearest_sticky.get(&parent).copied().flatten()
+                    nearest_sticky.get(parent.index()).copied().flatten()
                 } else {
-                    inherited_clip_sticky.get(&parent).copied().flatten()
+                    inherited_clip_sticky.get(parent.index()).copied().flatten()
                 }
             });
             if let Some(owner) = inherited_clip {
                 layout.clip_owners.insert(id, owner);
             }
-            inherited_clip_sticky.insert(id, inherited_clip);
+            if let Some(slot) = inherited_clip_sticky.get_mut(id.index()) {
+                *slot = inherited_clip;
+            }
 
             let scroll_owner = scroll_tree
                 .movement_owner
@@ -1651,7 +1707,9 @@ impl DomLayout {
                 .copied()
                 .flatten();
             let Some(scroll_owner) = scroll_owner else {
-                nearest_sticky.insert(id, None);
+                if let Some(slot) = nearest_sticky.get_mut(id.index()) {
+                    *slot = None;
+                }
                 continue;
             };
             let container = scroll_tree.containers[scroll_owner.index()];
@@ -1679,14 +1737,18 @@ impl DomLayout {
                     && supported_coordinate_space
             });
             if !is_sticky {
-                nearest_sticky.insert(id, parent_sticky);
+                if let Some(slot) = nearest_sticky.get_mut(id.index()) {
+                    *slot = parent_sticky;
+                }
                 if let Some(owner) = parent_sticky {
                     layout.owners.insert(id, owner);
                 }
                 continue;
             }
             let (Some(style), Some(rect)) = (style, self.rects.get(&id).copied()) else {
-                nearest_sticky.insert(id, parent_sticky);
+                if let Some(slot) = nearest_sticky.get_mut(id.index()) {
+                    *slot = parent_sticky;
+                }
                 continue;
             };
             let (tx, ty) = self.translates.get(&id).copied().unwrap_or((0.0, 0.0));
@@ -1791,7 +1853,9 @@ impl DomLayout {
                 rtl_inline: style.direction == Some(taffy::Direction::Rtl),
             });
             layout.owners.insert(id, id);
-            nearest_sticky.insert(id, Some(id));
+            if let Some(slot) = nearest_sticky.get_mut(id.index()) {
+                *slot = Some(id);
+            }
         }
 
         layout
@@ -2295,30 +2359,37 @@ fn resolve_clip_rects(
     transforms: &mut HashMap<NodeId, crate::Affine2>,
     root_font_size: f32,
     viewport: (f32, f32),
+    use_shadow: bool,
 ) {
-    clip_rects.insert(id, inherited.clone());
-    // This node's own translate joins the accumulation for its box and its
-    // whole subtree (percentages resolve against its own border box).
-    let (own_tx, own_ty) = styles.get(&id).map_or((0.0, 0.0), |style| {
-        if style.ignores_used_box_sizes() {
-            (0.0, 0.0)
-        } else {
-            let rect = rects.get(&id).copied().unwrap_or_default();
-            resolved_own_translate(style, &rect, root_font_size, viewport)
+    // rbrowser: omit None entries (every reader flattens missing keys to None).
+    if inherited.is_some() {
+        clip_rects.insert(id, inherited.clone());
+    }
+    // rbrowser: single style/rect lookup and single transform computation per node.
+    let style = styles.get(&id);
+    let rect = rects.get(&id);
+    let own_transform = match style {
+        Some(style)
+            if !style.ignores_used_box_sizes()
+                && (style.individual_translate.is_some()
+                    || style.individual_rotate.is_some()
+                    || style.individual_scale.is_some()
+                    || !style.transform_ops.is_empty()) =>
+        {
+            let rect = rect.copied().unwrap_or_default();
+            resolved_transform_matrix(style, &rect, root_font_size, viewport)
         }
-    });
+        _ => crate::Affine2::IDENTITY,
+    };
+    let (own_tx, own_ty) = if own_transform.is_translation() {
+        (own_transform.e, own_transform.f)
+    } else {
+        (0.0, 0.0)
+    };
     let (tx, ty) = (tx + own_tx, ty + own_ty);
     if tx != 0.0 || ty != 0.0 {
         translates.insert(id, (tx, ty));
     }
-    let own_transform = styles.get(&id).map_or(crate::Affine2::IDENTITY, |style| {
-        if style.ignores_used_box_sizes() {
-            crate::Affine2::IDENTITY
-        } else {
-            let rect = rects.get(&id).copied().unwrap_or_default();
-            resolved_transform_matrix(style, &rect, root_font_size, viewport)
-        }
-    });
     let transform = parent_transform.then(own_transform);
     if !transform.is_identity() {
         transforms.insert(id, transform);
@@ -2328,7 +2399,7 @@ fn resolve_clip_rects(
     // coordinates, and the pixmap already supplies that viewport clip.
     // Materializing it here as an ordinary descendant clip would make root
     // scrolling translate the viewport itself offscreen.
-    let next = match (styles.get(&id), rects.get(&id)) {
+    let next = match (style, rect) {
         (Some(style), Some(rect))
             if style.overflow_hidden && !is_viewport_overflow_source(id, styles) =>
         {
@@ -2340,7 +2411,7 @@ fn resolve_clip_rects(
         }
         _ => inherited,
     };
-    for cid in rendered_children(tree, id) {
+    for_each_rendered_child(tree, id, use_shadow, |cid| {
         resolve_clip_rects(
             tree,
             cid,
@@ -2355,8 +2426,9 @@ fn resolve_clip_rects(
             transforms,
             root_font_size,
             viewport,
+            use_shadow,
         );
-    }
+    });
 }
 
 fn resolved_own_translate(
@@ -6014,24 +6086,7 @@ fn layout_dom_once(
     );
     grow_trailing_auto_cells(tree, &mut styles);
 
-    let descendants = tree.descendants(tree.document());
-    let needs_emoji_font = descendants.iter().any(|id| {
-        tree.with_node(*id, |node| match &node.data {
-            obscura_dom::tree::NodeData::Text { contents } => {
-                crate::inline::text_may_need_emoji_font(contents)
-            }
-            _ => false,
-        }).unwrap_or(false)
-    }) || styles.values().any(|style| {
-        style
-            .before_content
-            .as_deref()
-            .is_some_and(crate::inline::text_may_need_emoji_font)
-            || style
-                .after_content
-                .as_deref()
-                .is_some_and(crate::inline::text_may_need_emoji_font)
-    });
+    let needs_emoji_font = document_needs_emoji_font(tree, &styles);
 
     // The leaf context is the index of a cosmic-text inline formatting
     // context in `engine`; leaves without text carry no context.
@@ -6043,9 +6098,7 @@ fn layout_dom_once(
 
     // The document node itself is not an element; lay out from the first
     // element descendant (the <html> root).
-    let root = descendants
-        .into_iter()
-        .find(|id| tree.with_node(*id, |node| node.is_element()).unwrap_or(false));
+    let root = first_document_element(tree);
 
     let mut rects = HashMap::new();
     let mut grid_overflow = HashMap::new();
@@ -8522,6 +8575,7 @@ fn layout_dom_once(
     let mut clip_rects = HashMap::new();
     let mut translates = HashMap::new();
     let mut transforms = HashMap::new();
+    let use_shadow = tree.has_connected_shadow_roots();
     if let Some(root_id) = root {
         let root_font_size = styles
             .get(&root_id)
@@ -8541,6 +8595,7 @@ fn layout_dom_once(
             &mut transforms,
             root_font_size,
             viewport,
+            use_shadow,
         );
     }
 
@@ -8675,6 +8730,7 @@ fn layout_dom_once(
                     &mut transforms,
                     root_font_size,
                     viewport,
+                    use_shadow,
                 );
             }
             for (nid, &idx) in &ifc_items.whole {
@@ -10862,10 +10918,119 @@ pub fn rendered_parent(tree: &DomTree, id: NodeId) -> Option<NodeId> {
 /// descendants omit native shadow trees, while walking both light and shadow
 /// subtrees would paint slotted nodes twice and expose unslotted light DOM.
 /// The live-node bound is defense in depth against a corrupt tree graph.
+// rbrowser: find <html> directly under document without allocating all descendants.
+fn first_document_element(tree: &DomTree) -> Option<NodeId> {
+    let mut child = tree.with_node(tree.document(), |node| node.first_child).flatten();
+    while let Some(id) = child {
+        let (is_el, next) = tree
+            .with_node(id, |node| (node.is_element(), node.next_sibling))
+            .unwrap_or((false, None));
+        if is_el {
+            return Some(id);
+        }
+        child = next;
+    }
+    tree.descendants(tree.document())
+        .into_iter()
+        .find(|id| tree.with_node(*id, |node| node.is_element()).unwrap_or(false))
+}
+
+// rbrowser: avoid allocating a Vec per node when no connected shadow roots exist.
+fn for_each_rendered_child(
+    tree: &DomTree,
+    id: NodeId,
+    use_shadow: bool,
+    mut f: impl FnMut(NodeId),
+) {
+    if use_shadow {
+        for cid in rendered_children(tree, id) {
+            f(cid);
+        }
+        return;
+    }
+    let Some((closed_details, first_child)) =
+        tree.with_node(id, |node| (is_closed_html_details(node), node.first_child))
+    else {
+        return;
+    };
+    if closed_details {
+        if let Some(summary) = first_html_summary_child(tree, id) {
+            f(summary);
+        }
+        return;
+    }
+    let mut child = first_child;
+    while let Some(cid) = child {
+        f(cid);
+        child = tree.with_node(cid, |node| node.next_sibling).flatten();
+    }
+}
+
+// rbrowser: skip script/style/title/template and display:none subtrees when scanning
+// for emoji characters so megabytes of inline scripts are not rescanned every layout.
+fn document_needs_emoji_font(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, crate::LayoutStyle>,
+) -> bool {
+    let use_shadow = tree.has_connected_shadow_roots();
+    let mut stack = vec![tree.document()];
+    let mut visited = use_shadow.then(HashSet::new);
+    let mut children = Vec::new();
+    while let Some(id) = stack.pop() {
+        if let Some(ref mut seen) = visited {
+            if !seen.insert(id) {
+                continue;
+            }
+        }
+        let action = tree.with_node(id, |node| match &node.data {
+            obscura_dom::tree::NodeData::Text { contents } => {
+                if crate::inline::text_may_need_emoji_font(contents) {
+                    2u8
+                } else {
+                    0u8
+                }
+            }
+            obscura_dom::tree::NodeData::Element { name, .. } => {
+                let local = name.local.as_ref();
+                if matches!(local, "script" | "style" | "title" | "template")
+                    || styles
+                        .get(&id)
+                        .is_some_and(|style| style.display == crate::Display::None)
+                {
+                    0u8
+                } else {
+                    1u8
+                }
+            }
+            obscura_dom::tree::NodeData::Document => 1u8,
+            _ => 0u8,
+        });
+        match action {
+            Some(2) => return true,
+            Some(1) => {
+                children.clear();
+                for_each_rendered_child(tree, id, use_shadow, |cid| children.push(cid));
+                stack.extend(children.iter().rev().copied());
+            }
+            _ => {}
+        }
+    }
+    styles.values().any(|style| {
+        style
+            .before_content
+            .as_deref()
+            .is_some_and(crate::inline::text_may_need_emoji_font)
+            || style
+                .after_content
+                .as_deref()
+                .is_some_and(crate::inline::text_may_need_emoji_font)
+    })
+}
+
 /// Slot assignment can revisit nodes, so shadow documents also track visits.
 pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> {
     let limit = tree.len();
-    if !tree.has_shadow_roots() {
+    if !tree.has_shadow_roots() || (tree.is_connected(root) && !tree.has_connected_shadow_roots()) {
         return rendered_descendants_without_shadow(tree, root, limit);
     }
     let mut result = Vec::new();
@@ -17177,6 +17342,50 @@ mod tests {
         let rect = |id| laid.rects[&tree.get_element_by_id(id).unwrap()];
         assert_eq!(rect("p").height, 124.0);
         assert_eq!(rect("i").height, 124.0);
+    }
+
+    #[test]
+    fn emoji_font_scan_skips_script_style_and_display_none_text() {
+        let tree = parse_html(
+            r#"<html><head><title>🚀</title><style>/* 😀 */</style><script>const s = "🔥";</script></head><body><template><p>🎉</p></template><div style="display:none"><span>😎</span></div><p>Plain text</p></body></html>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        assert!(!document_needs_emoji_font(&tree, &laid.styles));
+
+        let visible = parse_html(r#"<html><body><p>Launch 🚀</p></body></html>"#);
+        let laid_vis = layout_dom(&visible, (800.0, 600.0));
+        assert!(document_needs_emoji_font(&visible, &laid_vis.styles));
+    }
+
+    #[test]
+    fn clip_transform_and_derived_layout_fast_paths_preserve_geometry() {
+        let tree = parse_html(
+            r#"<html><body style="margin:0">
+                <div id="unclipped"><span id="plain">ok</span></div>
+                <div id="clip" style="overflow:hidden;width:100px;height:50px">
+                    <div id="inner" style="transform:translate(10px,20px);width:80px;height:40px"></div>
+                </div>
+                <div id="cb" style="transform:translate(5px,5px);width:200px;height:200px">
+                    <div id="captured" style="position:fixed;top:0;left:0;width:20px;height:20px"></div>
+                </div>
+                <div id="vpfix" style="position:fixed;top:0;left:0;width:30px;height:30px"></div>
+                <div id="scroller" style="height:200px">
+                    <div id="sticky" style="position:sticky;top:10px;height:20px"></div>
+                </div>
+                <details id="det"><summary id="sum">S</summary><div id="hid">H</div></details>
+            </body></html>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let id = |s| tree.get_element_by_id(s).unwrap();
+        assert!(!laid.clip_rects.contains_key(&id("unclipped")));
+        assert!(laid.clip_rects.get(&id("inner")).and_then(Option::as_ref).is_some());
+        assert_eq!(laid.translates.get(&id("inner")), Some(&(10.0, 20.0)));
+        let fixed = laid.viewport_fixed_nodes(&tree);
+        assert!(fixed.contains(&id("vpfix")));
+        assert!(!fixed.contains(&id("captured")));
+        let sticky = laid.root_sticky_layout(&tree, (800.0, 600.0));
+        assert!(sticky.owners.contains_key(&id("sticky")));
+        assert!(!laid.clip_rects.contains_key(&id("hid")));
     }
 
     #[test]

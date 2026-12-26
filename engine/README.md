@@ -223,6 +223,19 @@ Every change is marked with an `rbrowser:` comment.
   advertises `image/avif` in `source_type_supported` and image `Accept` headers (JPEG-XL remains
   excluded). shortcut: AVIF dimensions come from the `ispe` box without a full AV1 decode, and
   each uncached decode creates a `rav1d` decoder with `available_parallelism()` threads.
+- **Shadow-scope lookup and derived-layout fast paths** (`obscura-dom` `tree.rs`,
+  `obscura-render` `dom.rs`): YouTube's watch-page icons appear only once `yt.scheduler` drains
+  its ~20 cards, which stalled while retained layouts took 140-400 ms each. `Node` now caches its
+  containing `shadow_root` (making `containing_shadow_root` O(1)) and `DomTree` exposes
+  `has_connected_shadow_roots()`. `obscura-render` adds `first_document_element`,
+  `for_each_rendered_child` (no per-node `Vec` when no connected shadow roots exist), skips
+  `script`/`style`/`title`/`template` and `display: none` subtrees in `document_needs_emoji_font`,
+  computes each node's transform once and omits `None` entries in `resolve_clip_rects`, shares a
+  single `rendered_descendants` list across `derived_layout_state`/`scroll_tree_in`/`sticky_layout_with_geometry_in`,
+  and replaces per-node `HashMap`s there with dense `Vec`s plus empty-style early exits. In a
+  30 s live YouTube `V8 --prof` + `/MAP` profile, `containing_shadow_root` (2.5%) and
+  `text_may_need_emoji_font` (0.5%) dropped out of the top 30 symbols; 2-round wall-clock A/B was
+  noisy (~140-340 ms/layout, still dominated by `SipHash` on `NodeId` maps and `str::split`).
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`

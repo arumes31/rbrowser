@@ -126,6 +126,9 @@ pub struct Node {
     /// Shadow-including document connectivity, maintained incrementally on
     /// insertion/removal so hot DOM mutation paths do not walk every ancestor.
     pub connected: bool,
+    /// rbrowser: local containing ShadowRoot (None for light DOM/detached trees),
+    /// maintained incrementally so containing_shadow_root is O(1).
+    pub shadow_root: Option<NodeId>,
     pub parent: Option<NodeId>,
     pub first_child: Option<NodeId>,
     pub last_child: Option<NodeId>,
@@ -357,6 +360,7 @@ impl DomTree {
         let doc_node = Node {
             id: NodeId(0),
             connected: true,
+            shadow_root: None,
             parent: None,
             first_child: None,
             last_child: None,
@@ -801,6 +805,8 @@ impl DomTree {
         };
         inner.shadow_roots.insert(root, info);
         inner.shadow_roots_by_host.insert(host, root);
+        // rbrowser: shadow root and its descendants belong to this scope.
+        Self::set_subtree_shadow_root(&mut inner, root, Some(root));
         let connected = inner
             .nodes
             .get(host.index())
@@ -819,6 +825,18 @@ impl DomTree {
     /// Whether any native shadow roots exist, including detached roots.
     pub fn has_shadow_roots(&self) -> bool {
         !self.inner.borrow().shadow_roots.is_empty()
+    }
+
+    /// rbrowser: whether any shadow root is currently connected to the document.
+    pub fn has_connected_shadow_roots(&self) -> bool {
+        let inner = self.inner.borrow();
+        inner.shadow_roots.keys().any(|root| {
+            inner
+                .nodes
+                .get(root.index())
+                .and_then(Option::as_ref)
+                .is_some_and(|node| node.connected)
+        })
     }
 
     pub fn shadow_root_info(&self, root: NodeId) -> Option<ShadowRoot> {
@@ -846,8 +864,57 @@ impl DomTree {
     }
 
     pub fn containing_shadow_root(&self, node: NodeId) -> Option<NodeId> {
-        let root = self.tree_scope_root(node)?;
-        self.is_shadow_root(root).then_some(root)
+        self.inner
+            .borrow()
+            .nodes
+            .get(node.index())
+            .and_then(Option::as_ref)
+            .and_then(|node| node.shadow_root)
+    }
+
+    // rbrowser: update shadow_root along ordinary light-tree links only; nested
+    // shadow roots establish their own scope and must keep their own id.
+    fn set_subtree_shadow_root(
+        inner: &mut DomTreeInner,
+        root: NodeId,
+        shadow_root: Option<NodeId>,
+    ) {
+        let is_leaf = inner
+            .nodes
+            .get(root.index())
+            .and_then(Option::as_ref)
+            .is_some_and(|node| node.first_child.is_none());
+        if is_leaf {
+            if let Some(Some(node)) = inner.nodes.get_mut(root.index()) {
+                node.shadow_root = shadow_root;
+            }
+            return;
+        }
+        let mut stack = vec![root];
+        let mut seen = HashSet::new();
+        while let Some(node_id) = stack.pop() {
+            if !seen.insert(node_id) {
+                continue;
+            }
+            let first_child = match inner.nodes.get_mut(node_id.index()).and_then(Option::as_mut) {
+                Some(node) => {
+                    node.shadow_root = shadow_root;
+                    node.first_child
+                }
+                None => continue,
+            };
+            let mut child = first_child;
+            let limit = inner.nodes.len();
+            for _ in 0..=limit {
+                let Some(child_id) = child else { break };
+                stack.push(child_id);
+                child = inner
+                    .nodes
+                    .get(child_id.index())
+                    .and_then(Option::as_ref)
+                    .and_then(|node| node.next_sibling);
+            }
+        }
     }
 
     /// Return the topmost root after crossing ShadowRoot-to-host edges. This is
@@ -1049,6 +1116,7 @@ impl DomTree {
         inner.nodes[id.index()] = Some(Node {
             id,
             connected: false,
+            shadow_root: None,
             parent: None,
             first_child: None,
             last_child: None,
@@ -1135,7 +1203,7 @@ impl DomTree {
         // A ShadowRoot is never itself an ordinary child, and moving a host
         // below its own root would create a cycle even though the root's parent
         // pointer is null. Follow both ordinary parents and root-to-host edges.
-        let (parent_connected, child_connected) = {
+        let (parent_connected, child_connected, parent_sr, child_sr) = {
             let inner = self.inner.borrow();
             let parent_exists = inner
                 .nodes
@@ -1165,17 +1233,17 @@ impl DomTree {
             {
                 return;
             }
-            let parent_connected = inner
+            let (parent_connected, parent_sr) = inner
                 .nodes
                 .get(parent_id.index())
                 .and_then(|entry| entry.as_ref())
-                .is_some_and(|parent| parent.connected);
-            let child_connected = inner
+                .map_or((false, None), |parent| (parent.connected, parent.shadow_root));
+            let (child_connected, child_sr) = inner
                 .nodes
                 .get(child_id.index())
                 .and_then(|entry| entry.as_ref())
-                .is_some_and(|child| child.connected);
-            (parent_connected, child_connected)
+                .map_or((false, None), |child| (child.connected, child.shadow_root));
+            (parent_connected, child_connected, parent_sr, child_sr)
         };
         self.detach_for_reparent(child_id, child_connected && !parent_connected);
 
@@ -1206,6 +1274,9 @@ impl DomTree {
         }
         if parent_connected && !child_connected {
             Self::set_subtree_connected(&mut inner, child_id, true);
+        }
+        if child_sr != parent_sr {
+            Self::set_subtree_shadow_root(&mut inner, child_id, parent_sr);
         }
     }
 
@@ -1252,7 +1323,20 @@ impl DomTree {
             }
         }
 
-        let child_connected = self.is_connected(new_sibling_id);
+        let (child_connected, parent_sr, child_sr) = {
+            let inner = self.inner.borrow();
+            let parent_sr = inner
+                .nodes
+                .get(parent_id.index())
+                .and_then(Option::as_ref)
+                .and_then(|node| node.shadow_root);
+            let (child_connected, child_sr) = inner
+                .nodes
+                .get(new_sibling_id.index())
+                .and_then(Option::as_ref)
+                .map_or((false, None), |node| (node.connected, node.shadow_root));
+            (child_connected, parent_sr, child_sr)
+        };
         self.detach_for_reparent(
             new_sibling_id,
             child_connected && !parent_connected,
@@ -1292,6 +1376,9 @@ impl DomTree {
         if parent_connected && !child_connected {
             Self::set_subtree_connected(&mut inner, new_sibling_id, true);
         }
+        if child_sr != parent_sr {
+            Self::set_subtree_shadow_root(&mut inner, new_sibling_id, parent_sr);
+        }
     }
 
     pub fn detach(&self, node_id: NodeId) {
@@ -1322,17 +1409,22 @@ impl DomTree {
                     && !Self::ordinary_ancestor(nodes, node_id, *form)
             });
         }
-        if disconnect && inner
-            .nodes
-            .get(node_id.index())
-            .and_then(|entry| entry.as_ref())
-            .is_some_and(|node| node.connected)
-        {
-            if inner.focused.is_some_and(|focused|
-                Self::ordinary_ancestor(&inner.nodes, node_id, focused)) {
-                inner.focused = None;
+        if disconnect {
+            let (was_connected, had_shadow) = inner
+                .nodes
+                .get(node_id.index())
+                .and_then(|entry| entry.as_ref())
+                .map_or((false, false), |node| (node.connected, node.shadow_root.is_some()));
+            if was_connected {
+                if inner.focused.is_some_and(|focused|
+                    Self::ordinary_ancestor(&inner.nodes, node_id, focused)) {
+                    inner.focused = None;
+                }
+                Self::set_subtree_connected(&mut inner, node_id, false);
             }
-            Self::set_subtree_connected(&mut inner, node_id, false);
+            if had_shadow {
+                Self::set_subtree_shadow_root(&mut inner, node_id, None);
+            }
         }
 
         if let Some(prev) = prev_id {
@@ -3249,6 +3341,53 @@ mod tests {
         for node in [host, light, root, shadow] {
             assert!(!tree.is_connected(node));
         }
+    }
+
+    #[test]
+    fn containing_shadow_root_and_connected_shadow_roots_track_moves() {
+        let tree = DomTree::new();
+        let doc = tree.document();
+        let host1 = element(&tree, "x-a");
+        let host2 = element(&tree, "x-b");
+        let light = element(&tree, "div");
+        assert_eq!(tree.containing_shadow_root(light), None);
+        assert!(!tree.has_connected_shadow_roots());
+
+        let sr1 = tree.attach_shadow_root(host1, ShadowRootMode::Open).unwrap();
+        let sr2 = tree.attach_shadow_root(host2, ShadowRootMode::Open).unwrap();
+        let inner_host = element(&tree, "x-inner");
+        let inner_child = element(&tree, "span");
+        let sr_inner = tree.attach_shadow_root(inner_host, ShadowRootMode::Open).unwrap();
+        tree.append_child(sr_inner, inner_child);
+        tree.append_child(sr1, inner_host);
+
+        assert_eq!(tree.containing_shadow_root(sr1), Some(sr1));
+        assert_eq!(tree.containing_shadow_root(inner_host), Some(sr1));
+        assert_eq!(tree.containing_shadow_root(sr_inner), Some(sr_inner));
+        assert_eq!(tree.containing_shadow_root(inner_child), Some(sr_inner));
+        assert!(!tree.has_connected_shadow_roots());
+
+        tree.append_child(doc, host1);
+        assert!(tree.has_connected_shadow_roots());
+
+        // Move subtree from shadow -> light -> another shadow; nested scope stays put.
+        tree.append_child(doc, light);
+        tree.append_child(light, inner_host);
+        assert_eq!(tree.containing_shadow_root(inner_host), None);
+        assert_eq!(tree.containing_shadow_root(inner_child), Some(sr_inner));
+
+        let marker = element(&tree, "p");
+        tree.append_child(sr2, marker);
+        tree.insert_before(marker, inner_host);
+        assert_eq!(tree.containing_shadow_root(inner_host), Some(sr2));
+        assert_eq!(tree.containing_shadow_root(inner_child), Some(sr_inner));
+
+        tree.detach(inner_host);
+        assert_eq!(tree.containing_shadow_root(inner_host), None);
+        assert_eq!(tree.containing_shadow_root(inner_child), Some(sr_inner));
+
+        tree.detach(host1);
+        assert!(!tree.has_connected_shadow_roots());
     }
 
     #[test]
