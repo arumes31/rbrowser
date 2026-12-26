@@ -70,7 +70,7 @@ the page can post messages to, close, navigate and watch for `closed`, and the n
 opened them work (`noopener` and `_blank` links still give no link back). WebSocket connects for real (Twitch chat arrives); EventSource is still
 a stand-in that opens no connection. A window the page can reach runs on its opener's engine thread,
 as linked windows share one event loop in Chrome, so a busy page in one of the two slows the
-other; `noopener` windows and `_blank` links open as ordinary tabs on their own thread. Cookies and localStorage (`storage\`, written when a tab closes and
+other; `noopener` windows, `_blank` links and forms with `target=_blank` (also POST, urlencoded or multipart) open as ordinary tabs on their own thread. Cookies and localStorage (`storage\`, written when a tab closes and
 on exit) and bookmarks (`bookmarks.json`) are kept in the profile folder,
 `%LOCALAPPDATA%\rBrowser`, or in `RBROWSER_PROFILE` if that is set.
 

@@ -2023,23 +2023,29 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
             }
         }
         for popup in popups {
-            // A window its opener cannot reach needs no link, so the embedder opens it as a tab of
-            // its own. shortcut: form POSTs and private contexts still open here.
-            if ctx.noopener_windows_as_events && popup.token == 0 && popup.post.is_none() && page.context.id == ctx.default_context.id {
-                window_opens.push(crate::types::CdpEvent::with_session("Page.windowOpen", json!({ "url": popup.url, "windowName": "",
-                    "windowFeatures": ["noopener"], "userGesture": true }), format!("{}-session", page.id)));
-                continue;
-            }
             let mut params = json!({ "url": popup.url, "__openerId": page.id, "__openerToken": popup.token });
             // A form POST: createTarget submits it, as Page.navigate does for a POST in place.
-            if let Some((body, content_type)) = popup.post {
+            if let Some((body, content_type)) = &popup.post {
                 params["__method"] = json!("POST");
                 if content_type.is_empty() {
-                    params["__body"] = json!(String::from_utf8_lossy(&body));
+                    params["__body"] = json!(String::from_utf8_lossy(body));
                 } else {
-                    params["__bodyBase64"] = json!(BASE64.encode(&body));
+                    params["__bodyBase64"] = json!(BASE64.encode(body));
                     params["__contentType"] = json!(content_type);
                 }
+            }
+            // A window its opener cannot reach needs no link, so the embedder opens it as a tab of
+            // its own and submits a form POST there with these Page.navigate parameters.
+            // shortcut: windows of private contexts still open here.
+            if ctx.noopener_windows_as_events && popup.token == 0 && page.context.id == ctx.default_context.id {
+                let mut event = json!({ "url": popup.url, "windowName": "", "windowFeatures": ["noopener"], "userGesture": true });
+                for key in ["__method", "__body", "__bodyBase64", "__contentType"] {
+                    if let Some(value) = params.get(key) {
+                        event[key] = value.clone();
+                    }
+                }
+                window_opens.push(crate::types::CdpEvent::with_session("Page.windowOpen", event, format!("{}-session", page.id)));
+                continue;
             }
             if page.context.id != ctx.default_context.id {
                 params["browserContextId"] = json!(page.context.id);
@@ -2349,21 +2355,19 @@ async fn process_with_interception(
     let wait_until = crate::domains::page::parse_wait_until(&req.params);
     let nav_method = req.params.get("__method").and_then(|v| v.as_str()).unwrap_or("GET").to_string();
     let nav_body = req.params.get("__body").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let nav_content_type = (!send_command_response).then(|| req.params.get("__contentType")
-        .and_then(|v| v.as_str()).map(str::to_string)).flatten();
-    let nav_body_bytes = if !send_command_response {
-        match req.params.get("__bodyBase64").and_then(|v| v.as_str()) {
-            Some(body) => match BASE64.decode(body) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    tracing::warn!("invalid pending navigation body: {error}");
-                    ctx.pages.push(page);
-                    return;
-                }
-            },
-            None => nav_body.as_bytes().to_vec(),
-        }
-    } else { nav_body.as_bytes().to_vec() };
+    // rbrowser: an embedder's Page.navigate carries a form body too (a POST opened as a new tab).
+    let nav_content_type = req.params.get("__contentType").and_then(|v| v.as_str()).map(str::to_string);
+    let nav_body_bytes = match req.params.get("__bodyBase64").and_then(|v| v.as_str()) {
+        Some(body) => match BASE64.decode(body) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!("invalid pending navigation body: {error}");
+                ctx.pages.push(page);
+                return;
+            }
+        },
+        None => nav_body.as_bytes().to_vec(),
+    };
 
     let preload_scripts = ctx.preload_sources_for_page(&page_id);
 
@@ -2428,7 +2432,7 @@ async fn process_with_interception(
         page.set_preload_scripts(preload_scripts);
         let (result, cancelled) = tokio::select! {
             result = async {
-                if !send_command_response {
+                if !send_command_response || nav_content_type.is_some() {
                     page.navigate_from_document_request(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref()).await
                 } else if nav_method == "POST" && !nav_body.is_empty() {
                     page.navigate_with_wait_post(&url_owned, wait_until, &nav_method, &nav_body).await
@@ -5466,20 +5470,25 @@ mod tests {
             let opener = ctx.create_page();
             let session = Some(format!("{opener}-session"));
             ctx.sessions.insert(session.clone().unwrap(), opener.clone());
-            crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title>"}), &mut ctx, &session).await.unwrap();
-            for open in ["window.open('https://example.org/a', '', 'noopener')", "window.open('about:blank')"] {
+            crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title><form method=post enctype=multipart/form-data action=https://example.org/p target=_blank><input name=q value=ab></form>"}), &mut ctx, &session).await.unwrap();
+            for open in ["window.open('https://example.org/a', '', 'noopener')", "window.open('about:blank')", "document.forms[0].submit()"] {
                 // One activation per window: opening a popup consumes it, as in Chrome.
                 ctx.get_page_mut(&opener).unwrap().evaluate(&format!("(() => {{ __obscura_markTrusted(new MouseEvent('mousedown')); return String({open}); }})()"));
             }
             let create = crate::server::take_live_pending_popups(&mut ctx);
             let opens: Vec<_> = ctx.pending_events.iter().filter(|event| event.method == "Page.windowOpen").collect();
             // A window the opener can reach is always created here, with its link.
-            assert_eq!(create.len(), if as_events { 1 } else { 2 }, "{create:?}");
-            assert!(create[create.len() - 1].contains("\"__openerToken\":1"), "{create:?}");
-            assert_eq!(opens.len(), usize::from(as_events));
+            assert_eq!(create.len(), if as_events { 1 } else { 3 }, "{create:?}");
+            assert!(create.iter().any(|create| create.contains("\"__openerToken\":1")), "{create:?}");
+            assert_eq!(opens.len(), if as_events { 2 } else { 0 });
             if as_events {
                 assert_eq!(opens[0].params["url"], json!("https://example.org/a"));
                 assert_eq!(opens[0].session_id, session);
+                // A form POST (noopener, as target=_blank forms are) carries its body to the new tab.
+                assert_eq!(opens[1].params["url"], json!("https://example.org/p"));
+                assert_eq!(opens[1].params["__method"], json!("POST"));
+                assert!(opens[1].params["__contentType"].as_str().is_some_and(|t| t.starts_with("multipart/form-data; boundary=")), "{:?}", opens[1].params);
+                assert!(opens[1].params["__bodyBase64"].is_string());
             }
         }
     }

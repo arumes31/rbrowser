@@ -1,6 +1,7 @@
 //! A sign-in style popup against the real engine: `window.open` returns a window, the popup is
 //! redirected, posts its result to `window.opener` and closes itself; the opener sees the message
-//! and `closed`, and the tab goes away. A POST form with `target=_blank` submits in a new tab.
+//! and `closed`, and the tab goes away. POST forms with `target=_blank` (urlencoded and multipart)
+//! submit in a new tab.
 //! (Its own test binary: one embedded engine per process.)
 
 use eframe::egui::{self, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
@@ -29,7 +30,11 @@ fn serve() -> String {
             }
             let req = String::from_utf8_lossy(&data).to_string();
             if req.starts_with("POST /echo") {
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or_default();
+                let body = req.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                // A multipart body is reported by its part, so the title stays one line.
+                let body = if req.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=") {
+                    if body.contains("name=\"q\"\r\n\r\na b\r\n") { "multipart q=a b" } else { "multipart without q" }
+                } else { body };
                 let page = format!("<!doctype html><title>echo {body}</title>");
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
                 continue;
@@ -38,7 +43,10 @@ fn serve() -> String {
                 let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: /callback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            let page = if req.starts_with("GET /form") {
+            let page = if req.starts_with("GET /formmp") {
+                "<!doctype html><title>formmp</title><body style='margin:0'><form method=post enctype=multipart/form-data action=/echo target=_blank>\
+                 <input type=hidden name=q value='a b'><button style='display:block;width:100vw;height:100vh'>send</button></form>"
+            } else if req.starts_with("GET /form") {
                 "<!doctype html><title>form</title><body style='margin:0'><form method=post action=/echo target=_blank>\
                  <input type=hidden name=q value='a b'><button style='display:block;width:100vw;height:100vh'>send</button></form>"
             } else if req.starts_with("GET /callback") {
@@ -95,4 +103,11 @@ fn a_popup_posts_to_its_opener_and_closes_itself() {
     frame(&mut app, vec![button(false)]);
     wait("POST submitted in a new tab", &mut app, &mut frame,
         &|a| a.tab_summary().len() == 2 && a.active_title() == "echo q=a+b");
+
+    app.open_url_in_active(&format!("{base}formmp"));
+    wait("multipart form page shown", &mut app, &mut frame, &|a| a.active_title() == "formmp" && a.active_has_picture());
+    frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
+    frame(&mut app, vec![button(false)]);
+    wait("multipart POST submitted in a new tab", &mut app, &mut frame,
+        &|a| a.tab_summary().len() == 3 && a.active_title() == "echo multipart q=a b");
 }

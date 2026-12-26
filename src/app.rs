@@ -39,6 +39,8 @@ struct Tab {
     url: String,
     /// URL to open once the tab is attached.
     initial_url: String,
+    /// A form POST to submit to `initial_url` (its Page.navigate parameters), sent once.
+    initial_post: Option<serde_json::Map<String, Value>>,
     texture: Option<TextureHandle>,
     /// Page size in CSS px of the last frame.
     frame_css: Vec2,
@@ -364,7 +366,9 @@ impl BrowserApp {
                 }
                 let url = self.tabs[index].initial_url.clone();
                 if url != "about:blank" && !url.is_empty() {
-                    self.cdp.send("Page.navigate", json!({ "url": url }), Some(&session));
+                    let mut navigate = json!({ "url": url });
+                    navigate.as_object_mut().unwrap().extend(self.tabs[index].initial_post.take().unwrap_or_default());
+                    self.cdp.send("Page.navigate", navigate, Some(&session));
                 }
                 if index == self.active {
                     self.start_screencast(&session);
@@ -424,6 +428,12 @@ impl BrowserApp {
                 // A noopener window (target=_blank link, window.open with noopener): a new tab of its own.
                 if let Some(url) = params["url"].as_str() {
                     self.new_tab(url.to_string());
+                    // A form POST (target=_blank) is submitted in the new tab.
+                    let post: serde_json::Map<String, Value> = ["__method", "__body", "__bodyBase64", "__contentType"].into_iter()
+                        .filter_map(|key| params.get(key).map(|value| (key.to_string(), value.clone()))).collect();
+                    if let Some(tab) = self.tabs.last_mut().filter(|_| !post.is_empty()) {
+                        tab.initial_post = Some(post);
+                    }
                 }
             }
             "Target.targetCreated" => {
@@ -1462,6 +1472,7 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         title: String::new(),
         url: String::new(),
         initial_url,
+        initial_post: None,
         texture: None,
         frame_css: Vec2::ZERO,
         layers: Vec::new(),

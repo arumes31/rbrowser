@@ -160,7 +160,8 @@ Every change is marked with an `rbrowser:` comment.
   submission in a new window the same way. The window is a target of the opener's connection, so
   it shares the opener's thread. POST forms with such a target open the window at about:blank
   and submit there (`op_open_window_post`, `target.rs` createTarget with `__method`), urlencoded
-  and multipart; they used to submit in place.
+  and multipart; they used to submit in place. A multipart body (`__bodyBase64`, `__contentType`)
+  was dropped by `page.rs` navigate, so it arrived as a GET; it is now sent as the document request.
 - **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
   `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
   always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no
@@ -175,8 +176,11 @@ Every change is marked with an `rbrowser:` comment.
   window, and a popup opened after the opener navigated takes over an older popup's token.
   An embedder that sets `NOOPENER_WINDOWS_AS_EVENTS` gets windows the opener cannot reach
   (noopener, `_blank` links) as `Page.windowOpen` events instead, as Chrome reports them, and
-  opens them as tabs on their own connection; CDP clients keep `Target.targetCreated`.
-  shortcut: form POSTs and private browser contexts still open on the opener's connection.
+  opens them as tabs on their own connection; CDP clients keep `Target.targetCreated`. A form
+  POST into such a window carries its `Page.navigate` parameters (`__method`, `__body` or
+  `__bodyBase64` and `__contentType`) in the event, and `server.rs` now takes a form body from an
+  embedder's `Page.navigate` too. shortcut: private browser contexts still open on the opener's
+  connection.
 - **API surface checked against Chromium** (`bootstrap.js`): a member-by-member diff on a neutral
   page (Docker Chromium, fresh profile). Fixed so far: interface operations, attributes and
   constants are enumerable as in WebIDL (`for (k in document)` saw nothing). `Location`, `MediaCapabilities`,

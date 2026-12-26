@@ -1511,7 +1511,17 @@ async fn do_navigate(
             .and_then(|v| v.as_str())
             .unwrap_or("GET");
         let nav_body = params.get("__body").and_then(|v| v.as_str()).unwrap_or("");
-        let result = if nav_method == "POST" && !nav_body.is_empty() {
+        // rbrowser: a form POST into a new window sends any other encoding (multipart) as bytes.
+        let encoded_body = params.get("__bodyBase64").and_then(Value::as_str).and_then(|body| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.decode(body).ok()
+        });
+        let result = if let (Some(body), "POST") = (encoded_body.as_deref(), nav_method) {
+            let content_type = params.get("__contentType").and_then(Value::as_str);
+            page.navigate_from_document_request(url, nav_method, body, content_type)
+                .await
+                .map_err(|e| navigation_error_message(e.to_string(), page.navigation_was_blocked()))
+        } else if nav_method == "POST" && !nav_body.is_empty() {
             page.navigate_with_wait_post(url, wait_until, nav_method, nav_body)
                 .await
                 .map_err(|e| navigation_error_message(e.to_string(), page.navigation_was_blocked()))
