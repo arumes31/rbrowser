@@ -23006,6 +23006,36 @@ mod tests {
         assert_eq!(v, serde_json::json!("form|u1|img|img|undefined|string|2|true|undefined|true"));
     }
 
+    /// Tag-specific getters on the shared Element prototype: assigning one on another element makes an
+    /// own property, as in Chrome where that element lacks the member; the owning tags keep theirs.
+    #[test]
+    fn tag_specific_getters_become_expandos_on_other_elements() {
+        let mut rt = setup_runtime("<x-card id=c></x-card><input id=i><form id=f></form>");
+        let v = rt.evaluate(r#"(function(){ "use strict"; const c = document.getElementById("c"), i = document.getElementById("i");
+            c.labels = ["a"]; c.options = 5; c.elements = "e"; document.createElement("div").control = 1;
+            let threw = false; try { i.labels = 1; } catch (e) { threw = e instanceof TypeError; }
+            return [c.labels[0], c.options, c.elements, Object.keys(c).includes("labels"), i.labels.length, threw,
+                document.getElementById("f").elements.length].join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("a|5|e|true|0|true|0"));
+    }
+
+    /// ShadyDOM replaces window.ShadowRoot with a DocumentFragment subclass; its roots are plain
+    /// fragments and must still insert like one (YouTube's ytd-app stamped nothing).
+    #[test]
+    fn a_page_replacing_shadow_root_keeps_fragments_insertable() {
+        let mut rt = setup_runtime("<div id=host></div>");
+        let v = rt.evaluate(r#"(function(){ const real = ShadowRoot;
+            window.ShadowRoot = function ShadyRoot() {}; window.ShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+            const frag = document.createDocumentFragment(); frag.appendChild(document.createElement("span"));
+            Object.setPrototypeOf(frag, window.ShadowRoot.prototype);
+            const host = document.getElementById("host"); host.appendChild(frag);
+            const shadow = document.createElement("p").attachShadow({ mode: "open" }); shadow.innerHTML = "<b></b>";
+            let threw = false; try { host.appendChild(shadow); } catch (e) { threw = e.name; }
+            return [host.children.length, host.firstChild.localName, shadow instanceof real, threw,
+                shadow.firstChild.getRootNode() === shadow].join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("1|span|true|HierarchyRequestError|true"));
+    }
+
     /// Legacy members Chrome has and pages use: form attributes, fieldset.elements, the options
     /// collection, select.remove(index), dir and the other document collections.
     #[test]

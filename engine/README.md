@@ -182,6 +182,17 @@ Every change is marked with an `rbrowser:` comment.
   the tree walk, so a missing member such as `document.webkitFullscreenElement` costs a set lookup.
   Measured: a member read through either proxy costs ~150 ns more, and live YouTube, Twitch and
   The Verge made ~2,200 such reads in 40 s.
+- **YouTube's app shell rendered** (`bootstrap.js`): the watch page stayed a grey skeleton under a
+  playing video (no title, channel, comments or related videos) because `ytd-app` kept
+  `disable-upgrade`. Two engine faults stopped YouTube's `appLoad`. ShadyDOM sets
+  `window.ShadowRoot` to its `ShadyRoot`, whose roots are plain fragments, and the engine's
+  `instanceof ShadowRoot` checks read that global, so inserting one threw `HierarchyRequestError`;
+  `ShadowRoot` is now a binding of the bootstrap like `Map` and `Set`. And tag-specific getters
+  without a setter on the shared Element prototype (`labels`, `options`, `elements`, `control`,
+  `files`, `sandbox`, `contentDocument`, `contentWindow`, `sheet`, `validity`, `willValidate`,
+  `validationMessage`) threw on assignment in strict code where Chrome makes an own property
+  (Polymer binds `labels` on a custom element); other elements now get the own property.
+  shortcut: `classList` and `outerHTML` still have no setter.
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`

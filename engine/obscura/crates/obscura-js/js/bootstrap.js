@@ -12653,7 +12653,10 @@ globalThis.__notifyMutation = function(type, target_nid, addedNodes, removedNode
   });
 };
 
-globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
+// rbrowser: a binding of our own, like Map and Set above. ShadyDOM (YouTube) sets window.ShadowRoot
+// to its ShadyRoot, whose roots are plain fragments; every instanceof ShadowRoot check then took them
+// for shadow roots, and appending one threw HierarchyRequestError, so ytd-app never rendered.
+var ShadowRoot = globalThis.ShadowRoot = class ShadowRoot extends DocumentFragment {
   constructor(nid, host, options) {
     super(nid);
     this._host = host;
@@ -23906,6 +23909,30 @@ for (const target of [Document.prototype, globalThis]) {
         if (d) { Object.defineProperty(C.prototype, p, d); break; }
       }
     }
+  }
+})();
+
+// rbrowser: tag-specific getters live on the shared Element prototype here, so assigning one on any
+// other element threw in strict code ("Cannot set property labels of #<Element> which has only a
+// getter": Polymer binds labels on a YouTube custom element, and ytd-app never rendered). In Chrome
+// those elements lack the member and the assignment makes an own property; it still does nothing on
+// the tags that have it (the mirrored getter-only copies above keep Chrome's strict-mode TypeError).
+(function _tagMembersAreExpandosElsewhere() {
+  const listed = 'button fieldset input object output select textarea';
+  const owners = {
+    sandbox: 'iframe', files: 'input', contentDocument: 'iframe frame object', contentWindow: 'iframe frame object',
+    elements: 'form fieldset', labels: 'button input meter output progress select textarea', control: 'label',
+    options: 'select datalist', sheet: 'style link', validity: listed, willValidate: listed, validationMessage: listed,
+  };
+  for (const [name, tags] of Object.entries(owners)) {
+    const d = Object.getOwnPropertyDescriptor(Element.prototype, name);
+    if (!d || !d.get || d.set) continue;
+    const has = new Set(tags.split(' '));
+    const set = Object.getOwnPropertyDescriptor({ set [name](v) {
+      if (!has.has(this.localName)) Object.defineProperty(this, name, { value: v, writable: true, enumerable: true, configurable: true });
+    } }, name).set;
+    _markNative(set);
+    Object.defineProperty(Element.prototype, name, { ...d, set });
   }
 })();
 
