@@ -215,6 +215,14 @@ Every change is marked with an `rbrowser:` comment.
   `0` (YouTube related-video thumbnails were 1 px tall). Both branches of `layout_dom_once` now
   re-run it (and recompute layout only when a height actually changes) after deferred cyclic
   widths resolve.
+- **AVIF decoding** (`obscura-render` `Cargo.toml`, `lib.rs`, `paint.rs`, `obscura-net`
+  `client.rs`): YouTube serves `Content-Type: image/avif` for related-video thumbnails regardless
+  of the `Accept` header, so images stayed undecoded and `visibility: hidden`. `obscura-render`
+  now decodes AVIF stills with pure-Rust `avif-decode` (`rav1d`) and reads header dimensions via
+  `imagesize` (`heif`), caches AVIF without the `avis` sequence brand as static rasters, and
+  advertises `image/avif` in `source_type_supported` and image `Accept` headers (JPEG-XL remains
+  excluded). shortcut: AVIF dimensions come from the `ispe` box without a full AV1 decode, and
+  each uncached decode creates a `rav1d` decoder with `available_parallelism()` threads.
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`

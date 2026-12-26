@@ -34,9 +34,9 @@ const DEFAULT_CONTENT_IMAGE_INTRINSIC_ENTRIES: usize = 256;
 const MISSING_RESOURCE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_HTML_IMAGE_REQUESTS: usize = 16 * 1024;
 /// Exact formats the renderer can decode. Do not use `image/*` or `*/*` here:
-/// either wildcard permits a content-negotiating server to choose AVIF,
-/// JPEG-XL, or another format that this build cannot rasterize.
-const IMAGE_ACCEPT: &str = "image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon";
+/// either wildcard permits a content-negotiating server to choose JPEG-XL or
+/// another format that this build cannot rasterize.
+const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon";
 
 /// Synchronous byte loader used by [`RenderResourceCache`]. The default
 /// implementation uses Obscura's pooled image agent; tests and embedding
@@ -9430,20 +9430,24 @@ fn bounded_raster_size(w: u32, h: u32) -> (u32, u32) {
 }
 
 // Formats that cannot animate, plus PNG only after its decoder explicitly
-// excludes APNG. Unknown formats, GIF and WebP retain the existing path.
+// excludes APNG and AVIF without the `avis` sequence brand. Unknown formats,
+// GIF and WebP retain the existing path.
 fn static_raster_cacheable(bytes: &[u8]) -> bool {
     match image::guess_format(bytes) {
         Ok(image::ImageFormat::Jpeg | image::ImageFormat::Bmp | image::ImageFormat::Ico) => true,
         Ok(image::ImageFormat::Png) => image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
             .ok().and_then(|decoder| decoder.is_apng().ok()) == Some(false),
-        _ => false,
+        _ => is_static_avif(bytes),
     }
 }
 
-/// Decode raster image bytes (GIF/JPEG/PNG/WebP) to a premultiplied-alpha pixmap
-/// resized to `w`x`h`.
+/// Decode raster image bytes (AVIF/GIF/JPEG/PNG/WebP) to a premultiplied-alpha
+/// pixmap resized to `w`x`h`.
 fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let img = image::load_from_memory(bytes)
+        .ok()
+        .map(|decoded| decoded.to_rgba8())
+        .or_else(|| decode_avif_rgba8(bytes, 16384, None))?;
     let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     let mut raw = resized.into_raw();
     for pixel in raw.chunks_exact_mut(4) {
@@ -10377,6 +10381,11 @@ pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)
     if width == 0 || height == 0 || width > 4096 || height > 4096 || len > max_bytes {
         return None;
     }
+    if is_avif_bytes(bytes) {
+        let decoded = decode_avif_rgba8(bytes, 4096, Some(max_bytes))?;
+        if decoded.dimensions() != (width, height) { return None; }
+        return Some((width, height, decoded.into_raw()));
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
@@ -10388,12 +10397,120 @@ pub fn image_rgba8(bytes: &[u8], max_bytes: usize) -> Option<(u32, u32, Vec<u8>)
     Some((width, height, decoded.into_raw()))
 }
 
+// rbrowser: AVIF support via pure-Rust avif-decode (rav1d) and imagesize header parsing.
+fn is_avif_bytes(bytes: &[u8]) -> bool {
+    matches!(
+        imagesize::image_type(bytes),
+        Ok(imagesize::ImageType::Heif(imagesize::Compression::Av1))
+    )
+}
+
+// rbrowser: treat AVIF without the `avis` sequence brand as static so thumbnails cache.
+fn is_static_avif(bytes: &[u8]) -> bool {
+    if !is_avif_bytes(bytes) || bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    if &bytes[8..12] == b"avis" {
+        return false;
+    }
+    let ftyp_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let ftyp_end = if ftyp_size == 0 {
+        bytes.len()
+    } else {
+        ftyp_size.min(bytes.len())
+    };
+    if ftyp_end >= 16 {
+        for brand in bytes[16..ftyp_end].chunks_exact(4) {
+            if brand == b"avis" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// rbrowser: shortcut: avif dimensions come from the ispe box without full AV1 decode.
+fn avif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_avif_bytes(bytes) {
+        return None;
+    }
+    let size = imagesize::blob_size(bytes).ok()?;
+    let w = u32::try_from(size.width).ok()?;
+    let h = u32::try_from(size.height).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+// rbrowser: decode AVIF stills to RGBA8 within dimension and byte limits.
+fn decode_avif_rgba8(bytes: &[u8], max_dim: u32, max_bytes: Option<usize>) -> Option<image::RgbaImage> {
+    let (w, h) = avif_dimensions(bytes)?;
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return None;
+    }
+    if (w as u64).saturating_mul(h as u64) > MAX_IMAGE_RASTER_PIXELS {
+        return None;
+    }
+    if let Some(limit) = max_bytes {
+        let len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4))?;
+        if len > limit {
+            return None;
+        }
+    }
+    let decoded = avif_decode::Decoder::from_avif(bytes).ok()?.to_image().ok()?;
+    let (dw, dh, raw): (u32, u32, Vec<u8>) = match decoded {
+        avif_decode::Image::Rgba8(img) => (
+            u32::try_from(img.width()).ok()?,
+            u32::try_from(img.height()).ok()?,
+            img.buf().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect(),
+        ),
+        avif_decode::Image::Rgb8(img) => (
+            u32::try_from(img.width()).ok()?,
+            u32::try_from(img.height()).ok()?,
+            img.buf().iter().flat_map(|p| [p.r, p.g, p.b, 255]).collect(),
+        ),
+        avif_decode::Image::Rgba16(img) => (
+            u32::try_from(img.width()).ok()?,
+            u32::try_from(img.height()).ok()?,
+            img.buf().iter().flat_map(|p| [(p.r >> 8) as u8, (p.g >> 8) as u8, (p.b >> 8) as u8, (p.a >> 8) as u8]).collect(),
+        ),
+        avif_decode::Image::Rgb16(img) => (
+            u32::try_from(img.width()).ok()?,
+            u32::try_from(img.height()).ok()?,
+            img.buf().iter().flat_map(|p| [(p.r >> 8) as u8, (p.g >> 8) as u8, (p.b >> 8) as u8, 255]).collect(),
+        ),
+        avif_decode::Image::Gray8(img) => (
+            u32::try_from(img.width()).ok()?,
+            u32::try_from(img.height()).ok()?,
+            img.buf().iter().flat_map(|p| {
+                let g = p.value();
+                [g, g, g, 255]
+            }).collect(),
+        ),
+        avif_decode::Image::Gray16(img) => (
+            u32::try_from(img.width()).ok()?,
+            u32::try_from(img.height()).ok()?,
+            img.buf().iter().flat_map(|p| {
+                let g = (p.value() >> 8) as u8;
+                [g, g, g, 255]
+            }).collect(),
+        ),
+    };
+    if dw == 0 || dh == 0 || dw > max_dim || dh > max_dim || (dw as u64).saturating_mul(dh as u64) > MAX_IMAGE_RASTER_PIXELS {
+        return None;
+    }
+    if let Some(limit) = max_bytes {
+        if raw.len() > limit {
+            return None;
+        }
+    }
+    image::RgbaImage::from_raw(dw, dh, raw)
+}
+
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .ok()?
-        .into_dimensions()
         .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .or_else(|| avif_dimensions(bytes))
 }
 
 fn image_metadata_from_bytes(bytes: &[u8]) -> Option<(f32, f32)> {
@@ -15862,7 +15979,7 @@ mod tests {
     #[test]
     fn image_accept_advertises_exactly_decodable_mime_types() {
         assert!(!IMAGE_ACCEPT.contains('*'));
-        assert!(!IMAGE_ACCEPT.to_ascii_lowercase().contains("avif"));
+        assert!(!IMAGE_ACCEPT.to_ascii_lowercase().contains("jxl"));
         for mime in IMAGE_ACCEPT.split(',') {
             assert!(
                 crate::source_type_supported(mime),
@@ -15870,6 +15987,7 @@ mod tests {
             );
         }
         for required in [
+            "image/avif",
             "image/webp",
             "image/apng",
             "image/svg+xml",
@@ -15888,10 +16006,11 @@ mod tests {
     }
 
     #[test]
-    fn picture_type_filter_skips_avif_and_accepts_parameterized_mime_essence() {
+    fn picture_type_filter_skips_jxl_and_accepts_parameterized_avif_and_webp() {
         let tree = parse_html(
             r#"<picture>
-                 <source type="IMAGE/AVIF; codecs=av01" srcset="unsupported.avif">
+                 <source type="IMAGE/JXL" srcset="unsupported.jxl">
+                 <source type="IMAGE/AVIF; codecs=av01" srcset="supported.avif">
                  <source type=" Image/WebP ; codecs=lossless " srcset="supported.webp">
                  <img id="hero" src="fallback.png">
                </picture>"#,
@@ -15899,7 +16018,7 @@ mod tests {
         let hero = tree.get_element_by_id("hero").expect("hero");
         assert_eq!(
             picture_source_url(&tree, hero, (800.0, 600.0)),
-            Some(("supported.webp".to_string(), 1.0))
+            Some(("supported.avif".to_string(), 1.0))
         );
     }
 
@@ -16233,6 +16352,45 @@ mod tests {
         assert_eq!(decoded.width(), 1);
         assert_eq!(decoded.height(), 1);
         assert_eq!(decoded.pixel(0, 0).expect("pixel").alpha(), 255);
+    }
+
+    #[test]
+    fn avif_image_dimensions_decode_and_static_cache() {
+        // Synthetic 2x2 solid RGBA(220, 40, 20, 255) AVIF generated with Pillow.
+        const SOLID_AVIF: &[u8] = &[
+            0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00,
+            0x61, 0x76, 0x69, 0x66, 0x6d, 0x69, 0x66, 0x31, 0x6d, 0x69, 0x61, 0x66, 0x4d, 0x41, 0x31, 0x42,
+            0x00, 0x00, 0x00, 0xeb, 0x6d, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21,
+            0x68, 0x64, 0x6c, 0x72, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0e, 0x70, 0x69, 0x74, 0x6d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1e, 0x69,
+            0x6c, 0x6f, 0x63, 0x00, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x01, 0x13, 0x00, 0x00, 0x00, 0x29, 0x00, 0x00, 0x00, 0x28, 0x69, 0x69, 0x6e,
+            0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1a, 0x69, 0x6e, 0x66, 0x65, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x61, 0x76, 0x30, 0x31, 0x43, 0x6f, 0x6c, 0x6f, 0x72,
+            0x00, 0x00, 0x00, 0x00, 0x6a, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0x4b, 0x69, 0x70, 0x63,
+            0x6f, 0x00, 0x00, 0x00, 0x14, 0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10, 0x70, 0x69, 0x78, 0x69, 0x00, 0x00, 0x00,
+            0x00, 0x03, 0x08, 0x08, 0x08, 0x00, 0x00, 0x00, 0x0c, 0x61, 0x76, 0x31, 0x43, 0x81, 0x00, 0x0c,
+            0x00, 0x00, 0x00, 0x00, 0x13, 0x63, 0x6f, 0x6c, 0x72, 0x6e, 0x63, 0x6c, 0x78, 0x00, 0x01, 0x00,
+            0x0d, 0x00, 0x06, 0x80, 0x00, 0x00, 0x00, 0x17, 0x69, 0x70, 0x6d, 0x61, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x04, 0x01, 0x02, 0x83, 0x04, 0x00, 0x00, 0x00, 0x31, 0x6d,
+            0x64, 0x61, 0x74, 0x12, 0x00, 0x0a, 0x08, 0x18, 0x00, 0x36, 0x88, 0x08, 0x68, 0x34, 0x20, 0x32,
+            0x1b, 0x14, 0xc7, 0x87, 0x86, 0x65, 0x02, 0x08, 0x20, 0x9e, 0x50, 0x00, 0x00, 0x00, 0x48, 0x5a,
+            0xd9, 0x5c, 0xd6, 0x31, 0x40, 0x06, 0x0b, 0x25, 0x67, 0x22, 0x44, 0x26,
+        ];
+        assert_eq!(image_dimensions(SOLID_AVIF), Some((2, 2)));
+        assert!(static_raster_cacheable(SOLID_AVIF));
+        let (w, h, rgba) = image_rgba8(SOLID_AVIF, 64).expect("decode AVIF rgba8");
+        assert_eq!((w, h), (2, 2));
+        assert!(rgba[0] > 180 && rgba[1] < 80 && rgba[2] < 60 && rgba[3] == 255, "rgba={rgba:?}");
+        let pixmap = raster_to_pixmap(SOLID_AVIF, 2, 2).expect("decode AVIF pixmap");
+        assert_eq!((pixmap.width(), pixmap.height()), (2, 2));
+        let px = pixmap.pixel(0, 0).expect("pixel");
+        assert!(px.red() > 180 && px.green() < 80 && px.blue() < 60 && px.alpha() == 255, "px={px:?}");
+        let mut animated = SOLID_AVIF.to_vec();
+        animated[8..12].copy_from_slice(b"avis");
+        assert!(!static_raster_cacheable(&animated));
     }
 
     #[test]

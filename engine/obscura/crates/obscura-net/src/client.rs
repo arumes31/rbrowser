@@ -367,8 +367,8 @@ impl ResourceRequest {
         match self.resource_type {
             ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             ResourceType::Stylesheet => "text/css,*/*;q=0.1",
-            // Wildcards also permit AVIF/JXL, which the renderer cannot decode.
-            ResourceType::Image => "image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon",
+            // Wildcards also permit JXL, which the renderer cannot decode.
+            ResourceType::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon",
             ResourceType::Script
             | ResourceType::Font
             | ResourceType::Xhr
@@ -2883,7 +2883,7 @@ mod ssrf_tests {
         assert_eq!(image.mode, RequestMode::NoCors);
         assert_eq!(image.credentials, RequestCredentials::Include);
         assert_eq!(image.destination(), "image");
-        assert!(image.accept().starts_with("image/webp"));
+        assert!(image.accept().starts_with("image/avif"));
 
         let stylesheet = ResourceRequest::subresource(ResourceType::Stylesheet, &document);
         assert_eq!(stylesheet.destination(), "style");
@@ -3009,9 +3009,9 @@ mod ssrf_tests {
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
             let accept = request.lines().find_map(|line| line.strip_prefix("accept:")).unwrap();
             let ranges: Vec<_> = accept.split(',').map(|part| part.split(';').next().unwrap().trim()).collect();
-            // This server prefers AVIF when allowed, with PNG as its supported fallback.
-            let mime = if ranges.iter().any(|range| ["image/avif", "image/*", "*/*"].contains(range)) {
-                "image/avif"
+            // This server prefers JXL when allowed, with PNG as its supported fallback.
+            let mime = if ranges.iter().any(|range| ["image/jxl", "image/*", "*/*"].contains(range)) {
+                "image/jxl"
             } else if ranges.contains(&"image/png") {
                 "image/png"
             } else {
