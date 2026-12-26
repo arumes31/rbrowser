@@ -2283,6 +2283,18 @@ impl TextEngine {
         (width, height.max(item.forced_min_height))
     }
 
+    /// rbrowser: measure the shaped advance of a single space under `style`
+    /// without retaining a temporary inline item.
+    pub(crate) fn measure_space_width(&mut self, style: &LayoutStyle) -> Option<f32> {
+        let mut space_style = style.clone();
+        space_style.white_space = Some(crate::WhiteSpace::Pre);
+        space_style.text_overflow = crate::TextOverflow::Clip;
+        let idx = self.push_generated_text(" ", &space_style)?;
+        let (width, _) = self.measure_word(idx);
+        self.items.pop();
+        Some(width.max(0.0))
+    }
+
     /// Register a replaced element's intrinsic size as a taffy measure
     /// context. Percentage-sized image leaves still need their intrinsic
     /// max-content contribution while an auto-sized ancestor is measured.

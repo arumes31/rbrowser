@@ -11770,7 +11770,7 @@ fn build_text_words(
     let mut display_text = String::new();
     let mut in_space = false;
     for c in contents.chars() {
-        if c.is_whitespace() {
+        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0c}') {
             if !in_space {
                 display_text.push(' ');
                 in_space = true;
@@ -11847,7 +11847,27 @@ fn build_shaped_word_leaves(
 ) -> Vec<taffy::NodeId> {
     let mut leaves = Vec::new();
     for token in tokenize_with_spaces(text) {
-        if token.trim().is_empty() {
+        if token
+            .bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+        {
+            // rbrowser: keep pure-whitespace tokens (height 0) so text nodes
+            // like " and" after <strong> keep their inter-element space.
+            let Some(width) = engine.measure_space_width(style) else {
+                return Vec::new();
+            };
+            let taffy_style = taffy::Style {
+                size: taffy::Size {
+                    width: taffy::Dimension::length(width),
+                    height: taffy::Dimension::length(0.0),
+                },
+                ..Default::default()
+            };
+            let Ok(leaf) = taffy_tree.new_leaf(taffy_style) else {
+                return Vec::new();
+            };
+            words.insert(leaf, (source_id, token));
+            leaves.push(leaf);
             continue;
         }
         // A token normally retains one trailing collapsed space. Shape it as
@@ -15515,12 +15535,31 @@ fn build_mixed_block(
                     }
                 }
                 let mut atoms: Vec<taffy::NodeId> = Vec::new();
-                let collapse_after_break = matches!(
+                let collapse_spaces = matches!(
                     style.white_space.unwrap_or_default(),
-                    crate::WhiteSpace::Normal | crate::WhiteSpace::NoWrap,
+                    crate::WhiteSpace::Normal
+                        | crate::WhiteSpace::NoWrap
+                        | crate::WhiteSpace::PreLine,
                 );
-                let mut after_break = false;
+                let is_collapsible_ws = |s: &str| {
+                    s.bytes()
+                        .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+                };
+                let ends_collapsible_ws = |s: &str| {
+                    s.bytes()
+                        .last()
+                        .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+                };
+                let mut prev_ends_space = collapse_spaces;
                 if join_before {
+                    if !before_leaves.is_empty() {
+                        prev_ends_space = collapse_spaces
+                            && before_leaves.last().is_some_and(|l| {
+                                words
+                                    .get(l)
+                                    .is_some_and(|(_, t)| ends_collapsible_ws(t))
+                            });
+                    }
                     atoms.extend(before_leaves.iter().copied());
                     before_pending = false;
                 }
@@ -15569,19 +15608,31 @@ fn build_mixed_block(
                             ..Default::default()
                         };
                         atoms.push(taffy_tree.new_leaf(breaker_style).ok()?);
-                        after_break = collapse_after_break;
+                        prev_ends_space = collapse_spaces;
                     } else {
-                        if after_break && tree.borrow_node(rc).is_some_and(|node| {
+                        if prev_ends_space && collapse_spaces && tree.borrow_node(rc).is_some_and(|node| {
                             matches!(&node.data, obscura_dom::tree::NodeData::Text { contents }
                                 if contents.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)))
                         }) {
                             continue;
                         }
-                        let built = build_any(
+                        let mut built = build_any(
                             tree, rc, taffy_tree, id_map, words, engine, ifc_items, styles,
                         );
+                        if prev_ends_space && collapse_spaces {
+                            while built.first().is_some_and(|leaf| {
+                                words.get(leaf).is_some_and(|(_, t)| is_collapsible_ws(t))
+                            }) {
+                                built.remove(0);
+                            }
+                        }
                         if !built.is_empty() {
-                            after_break = false;
+                            prev_ends_space = collapse_spaces
+                                && built.last().is_some_and(|l| {
+                                    words
+                                        .get(l)
+                                        .is_some_and(|(_, t)| ends_collapsible_ws(t))
+                                });
                         }
                         atoms.extend(built);
                     }
@@ -15589,6 +15640,13 @@ fn build_mixed_block(
                 if join_after {
                     atoms.extend(after_leaves.iter().copied());
                     after_pending = false;
+                }
+                if collapse_spaces {
+                    while atoms.last().is_some_and(|leaf| {
+                        words.get(leaf).is_some_and(|(_, t)| is_collapsible_ws(t))
+                    }) {
+                        atoms.pop();
+                    }
                 }
                 if atoms.is_empty() {
                     // Whitespace-only run between blocks: no anonymous box.
@@ -26388,5 +26446,51 @@ mod tests {
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
         assert!(rect("t").height >= 39.0, "border-box t={:?}", rect("t"));
         assert!(rect("c").height >= 39.0, "content-box c={:?}", rect("c"));
+    }
+
+    #[test]
+    fn mixed_inline_run_preserves_inter_element_space_and_collapses_boundaries() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            body { margin: 0; font-family: Arial, sans-serif; font-size: 16px; }
+            .ib { display: inline-block; width: 10px; height: 10px; }
+            </style>
+            <div id="p" style="width:400px"><strong>open web</strong> and <span class="ib"></span></div>
+            <div id="lead" style="width:400px">
+              Hello <span class="ib"></span>
+            </div>
+            <div id="dbl" style="width:400px"><span>foo </span> bar <span class="ib"></span></div>"#,
+        );
+        let laid = layout_dom(&tree, (420.0, 200.0));
+        let find_word = |container_id: &str, needle: &str| {
+            let cid = tree.get_element_by_id(container_id).unwrap();
+            for desc in tree.descendants(cid) {
+                if let Some(runs) = laid.text_runs.get(&desc) {
+                    for (r, text) in runs {
+                        if text == needle {
+                            return *r;
+                        }
+                    }
+                }
+            }
+            panic!("word {needle:?} not found in #{container_id}: {:?}", laid.text_runs);
+        };
+        let web = find_word("p", "web");
+        let and = find_word("p", "and ");
+        assert!(
+            and.x >= web.x + web.width + 3.0,
+            "space lost between </strong> and ' and': web={web:?} and={and:?}"
+        );
+        let hello = find_word("lead", "Hello ");
+        assert!(
+            hello.x.abs() < 0.5,
+            "leading whitespace was not collapsed: hello={hello:?}"
+        );
+        let foo = find_word("dbl", "foo ");
+        let bar = find_word("dbl", "bar ");
+        assert!(
+            (bar.x - (foo.x + foo.width)).abs() < 1.0,
+            "duplicate inter-element space was not collapsed: foo={foo:?} bar={bar:?}"
+        );
     }
 }

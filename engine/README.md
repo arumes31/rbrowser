@@ -981,3 +981,12 @@ Every change is marked with an `rbrowser:` comment.
   `available.width` prevents padded/bordered flex and grid text leaves from under-measuring
   their height against `finalize()` (fixes The Verge's `#onetrust-policy-text` bottom-line
   clip under `#onetrust-policy { overflow-y: hidden }`).
+- **Inter-element space tokens in mixed inline word fallbacks**
+  (`obscura-render/src/inline.rs:2286`, `dom.rs:11772`/`11850`/`15525`):
+  `build_shaped_word_leaves` previously dropped pure-whitespace tokens (such as the leading
+  `" "` of `" and"` after `<strong>open web</strong>`), gluing words across inline elements
+  on MDN (`"open weband"`) and GitHub (`"122.2kstars"`, `"1.6kwatching"`, `"16.2kforks"`).
+  Pure ASCII collapsible whitespace tokens now stay as zero-height leaves sized via
+  `TextEngine::measure_space_width` (without leaking a retained item), while `Seg::Run`
+  collapses leading/duplicate/trailing ASCII whitespace and preserves non-breaking spaces
+  (`\u{00a0}`).
