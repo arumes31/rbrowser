@@ -22766,6 +22766,21 @@ mod tests {
     }
 
     #[test]
+    fn inline_flex_and_grid_baselines_come_from_their_first_item() {
+        // A zero-height inline-block marker sits on the line's baseline; Chromium offsets below.
+        let tree = parse_html(r#"<!doctype html><style>body{margin:0}.m{display:inline-block;width:1px;height:0}.f{display:inline-flex;align-items:center;box-sizing:border-box;height:32px;border:1px solid}.ic{display:block;width:20px;height:20px}</style>
+            <div style='font:16px sans-serif'>Ab<span class=m id=m1></span><label id=i1 class=f><span class=ic></span></label></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m2></span><span id=i2 style='display:inline-flex;align-items:flex-end;height:40px;font:12px/14px sans-serif'><i>x</i></span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m3></span><span id=i3 style='display:inline-grid;font:12px/14px sans-serif'><i>x</i><i>y</i></span></div>"#);
+        let laid = layout_dom(&tree, (400.0, 400.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        for (i, chrome) in [(1, 26.0), (2, 37.0), (3, 11.0)] {
+            let baseline = rect(&format!("m{i}")).y - rect(&format!("i{i}")).y;
+            assert!((baseline - chrome).abs() <= 1.0, "case {i}: {baseline} vs {chrome}");
+        }
+    }
+
+    #[test]
     fn picture_default_and_author_override_participate_in_inline_flow() {
         for block in [false, true] {
             let display = if block { "display:block" } else { "" };

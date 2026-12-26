@@ -721,6 +721,7 @@ Every change is marked with an `rbrowser:` comment.
   overflow other than visible keeps the content baseline, inline elements with their own row and
   float bands keep their content at the top.
 - **Node serialization**: a node's references to other engine objects (tree parent cache, classList, attributes, dataset, handler cache, iframe window) are a symbol key or non-enumerable, so `JSON.stringify(element)` no longer throws a circular-structure error (seen on YouTube's body). Shortcut: primitive fields such as `_nid` stay enumerable, because defining them per node doubled wrapper creation.
+- **Flex and grid container baselines** (taffy): a flex container no longer adds its first item's offset twice to the baseline (an inline-flex icon button sat 5px low, an `align-items:flex-end` box far below itself), and a grid container takes its first item's own baseline instead of that item's bottom edge when no item is baseline aligned.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

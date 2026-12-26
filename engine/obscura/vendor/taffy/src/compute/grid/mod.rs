@@ -663,7 +663,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             right: columns[item.column_indexes.end as usize].offset,
         };
         #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
-        let (content_size_contribution, y_position, height) = align_and_position_item(
+        let (content_size_contribution, y_position, height, baseline) = align_and_position_item(
             tree,
             item.node,
             index as u32,
@@ -674,6 +674,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         );
         item.y_position = y_position;
         item.height = height;
+        // rbrowser: the container baseline falls back to the first item's own baseline
+        // (css-grid 5.4), not its bottom edge, when no item is baseline aligned.
+        if item.baseline.is_none() {
+            item.baseline = baseline;
+        }
 
         #[cfg(feature = "content_size")]
         {
@@ -762,7 +767,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
             // TODO: Baseline alignment support for absolutely positioned items (should check if is actually specified)
             #[cfg_attr(not(feature = "content_size"), allow(unused_variables))]
-            let (content_size_contribution, _, _) =
+            let (content_size_contribution, _, _, _) =
                 align_and_position_item(tree, child, order, grid_area, container_alignment_styles, 0.0, direction);
             #[cfg(feature = "content_size")]
             {

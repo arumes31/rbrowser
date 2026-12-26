@@ -453,10 +453,9 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
             .iter()
             .find(|item| constants.is_column || item.align_self == AlignSelf::BASELINE)
             .or_else(|| flex_lines[0].items.iter().next())
-            .map(|child| {
-                let offset_vertical = if constants.is_row { child.offset_cross } else { child.offset_main };
-                offset_vertical + child.baseline
-            })
+            // rbrowser: calculate_flex_item already stores the baseline from the container's
+            // border-box top; adding the item offset again pushed it below the item.
+            .map(|child| child.baseline)
     };
 
     LayoutOutput::from_sizes_and_baselines(
