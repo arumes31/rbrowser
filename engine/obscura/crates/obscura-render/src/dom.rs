@@ -22803,7 +22803,9 @@ mod tests {
             <div style='font:13px/13px sans-serif'><span class=m id=m8></span><div id=i8 style='display:inline-block'><div style='display:flex;padding:16px 0'><h2 style='margin:0;font:18px/20px sans-serif'>Title</h2><p style='margin:0'>a</p></div></div></div>
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m9></span><span id=i9 style='display:inline-block'><div><div>one</div><div>two</div></div></span></div>
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m10></span><span id=i10 style='display:inline-block;width:40px'>one two three</span></div>
-            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m11></span><span id=i11 style='display:inline-block'><div><div>one</div><div style='overflow:hidden'>two</div></div></span></div>"#);
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m11></span><span id=i11 style='display:inline-block'><div><div>one</div><div style='overflow:hidden'>two</div></div></span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m12></span><span id=i12 style='display:inline-block;height:48px'>one</span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m13></span><span id=i13 style='display:inline-block;width:40px;padding:5px 0 9px'>one two three</span></div>"#);
         let laid = layout_dom(&tree, (400.0, 400.0));
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
         // 4: an inline-block scroll container sits on its bottom margin edge; 5: inline-flex does not.
@@ -22811,7 +22813,7 @@ mod tests {
         // skipping an empty block (7), in wrapped text (10), and a scroll container child's bottom
         // edge (11). A block's first baseline is its first child's (8).
         for (i, chrome) in [(1, 26.0), (2, 37.0), (3, 11.0), (4, 15.0), (5, 9.0), (6, 35.0), (7, 15.0), (8, 32.0),
-            (9, 35.0), (10, 55.0), (11, 40.0)] {
+            (9, 35.0), (10, 55.0), (11, 40.0), (12, 15.0), (13, 60.0)] {
             let baseline = rect(&format!("m{i}")).y - rect(&format!("i{i}")).y;
             assert!((baseline - chrome).abs() <= 1.0, "case {i}: {baseline} vs {chrome}");
         }

@@ -721,7 +721,8 @@ Every change is marked with an `rbrowser:` comment.
   (taffy `Style::baseline_at_bottom`); otherwise it takes the baseline of its last line
   (`Style::baseline_from_last`, `LayoutOutput::last_baseline`): through nested blocks, skipping blocks
   without lines, using a scroll container child's bottom edge, and in wrapped text the last line, placed
-  from the leaf's final height because its buffer may hold a measure at another width. A block
+  from the leaf's measured text height (not its box, which may be taller) because its buffer may
+  hold a measure at another width. A block
   container reports its first child's baseline (it had none, so it aligned on its bottom edge). Each such line starts with the parent's strut (`Style::line_strut`,
   placed like cosmic-text places shaped text), so an image alone on a line has the descent gap below it,
   except on text-free lines in quirks mode. Shortcuts: a float as an inline-block's last child counts as

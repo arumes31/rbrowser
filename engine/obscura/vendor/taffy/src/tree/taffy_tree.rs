@@ -291,7 +291,7 @@ pub trait LeafMeasure<NodeContext> {
     ) -> Size<f32>;
 
     /// rbrowser: a measured leaf's first baseline from its content-box top, and its last
-    /// baseline's distance from its content-box bottom.
+    /// baseline's distance from the bottom of its measured text.
     fn baselines(&mut self, _node_id: NodeId, _node_context: Option<&mut NodeContext>) -> Option<(f32, f32)> {
         None
     }
@@ -429,10 +429,13 @@ where
                             let width = inputs.parent_size.width;
                             let top = style.padding.top.resolve_or_zero(width, |_, _| 0.0)
                                 + style.border.top.resolve_or_zero(width, |_, _| 0.0);
-                            let bottom = style.padding.bottom.resolve_or_zero(width, |_, _| 0.0)
-                                + style.border.bottom.resolve_or_zero(width, |_, _| 0.0);
+                            // The measured text ends at content_size minus the padding, not at the box
+                            // bottom: a leaf with a fixed or minimum height keeps its last line at the top.
+                            let text_height = output.content_size.height
+                                - style.padding.top.resolve_or_zero(width, |_, _| 0.0)
+                                - style.padding.bottom.resolve_or_zero(width, |_, _| 0.0);
                             output.first_baselines.y = Some(top + baseline);
-                            output.last_baseline = Some((output.size.height - bottom - from_bottom).max(top + baseline));
+                            output.last_baseline = Some((top + text_height - from_bottom).max(top + baseline));
                         }
                     }
                     output
