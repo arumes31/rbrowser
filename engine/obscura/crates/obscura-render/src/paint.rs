@@ -1510,6 +1510,7 @@ pub struct PreparedRender {
     // Owned by the same document preparation as the final layout; replaced on
     // every rebuild and dropped with it on navigation or full invalidation.
     query_seed: Option<RetainedStyleMaps>,
+    container_seed: Option<crate::css::ContainerSnapshot>,
 }
 
 impl PreparedRender {
@@ -3550,6 +3551,7 @@ pub fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_for_media_with_animat
         stylesheet_cache,
         None,
         None,
+        None,
         media_type,
         animation_sample,
         animation_timeline,
@@ -3798,6 +3800,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
     // converged layout. Always resample its named CSS animations, including
     // provisionally hidden ones, against the current document timeline.
     let query_seed = previous.query_seed.take();
+    let container_seed = previous.container_seed.take();
     let seed_animation_mutations = query_seed.as_ref().map(|seed| {
         seed.styles.iter().filter_map(|(node, style)| {
             style.animation_name.is_some().then_some(crate::dom::RetainedStyleMutation::Animation { node: *node })
@@ -3846,6 +3849,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
         stylesheet_cache,
         Some((retained, mutations)),
         query_seed,
+        container_seed,
         crate::CssMediaType::Screen,
         animation_sample,
         animation_timeline,
@@ -3925,6 +3929,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     stylesheet_cache: &mut crate::css::StylesheetCache,
     retained: Option<(RetainedStyleMaps, &[crate::dom::RetainedStyleMutation])>,
     mut query_seed: Option<RetainedStyleMaps>,
+    mut container_seed: Option<crate::css::ContainerSnapshot>,
     media_type: crate::CssMediaType,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
@@ -3965,7 +3970,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     let svg_text = has_inline_svg_text(tree);
     let mut fonts = None;
     let mut layout = |resources: &mut RenderResourceCache, intrinsic: &HashMap<NodeId, crate::ReplacedIntrinsic>,
-        retained, mutations: &[crate::dom::RetainedStyleMutation], query_seed: &mut Option<RetainedStyleMaps>| {
+        retained, mutations: &[crate::dom::RetainedStyleMutation], query_seed: &mut Option<RetainedStyleMaps>, container_seed: &mut Option<crate::css::ContainerSnapshot>| {
         layout_dom_with_query_seed(
             tree, viewport, intrinsic,
             &mut |styles, emoji| {
@@ -3977,13 +3982,13 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
                 }
                 crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts.as_deref().unwrap_or(&[]), emoji)
             },
-            stylesheet_cache, retained, mutations, media_type, animation_sample, animation_timeline, query_seed,
+            stylesheet_cache, retained, mutations, media_type, animation_sample, animation_timeline, query_seed, container_seed,
         )
     };
     let (retained, mutations) = retained.map_or((None, &[][..]), |(styles, mutations)| {
         (Some(styles), mutations)
     });
-    let mut laid = layout(resources, &intrinsic, retained, mutations, &mut query_seed);
+    let mut laid = layout(resources, &intrinsic, retained, mutations, &mut query_seed, &mut container_seed);
     // `content:url(...)` is computed by the author cascade, whereas ordinary
     // HTML image sources are available before layout. Pay for a second layout
     // only on the uncommon pages that actually use a CSS image as replaced
@@ -4007,7 +4012,8 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         // cache together with the provisional layout; the next prepare may
         // populate it again from a complete cascade.
         query_seed = None;
-        laid = layout(resources, &intrinsic, None, &[], &mut query_seed);
+        container_seed = None;
+        laid = layout(resources, &intrinsic, None, &[], &mut query_seed, &mut container_seed);
         query_seed = None;
     }
     let svg_fonts = if svg_text {
@@ -4048,6 +4054,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
         svg_fonts,
         layout: laid,
         query_seed,
+        container_seed,
     })
 }
 
@@ -15343,6 +15350,28 @@ mod tests {
     }
 
     #[test]
+    fn seeded_query_pass_recascades_query_subjects_after_unrelated_damage() {
+        let tree = parse_html(&format!(r#"<style>
+            #container {{container-type:inline-size;width:200px}}
+            #target {{width:20px;height:10px}}
+            @container (min-width:100px) {{#target {{width:100px}}}}
+            </style><div id=container><div id=target></div></div><div id=damage></div>{}"#,
+            "<i></i>".repeat(20)));
+        let target = tree.get_element_by_id("target").unwrap();
+        let damage = tree.get_element_by_id("damage").unwrap();
+        let mut case = QuerySeedCase::new(Default::default(), Default::default());
+        case.flush(&tree, &[], 0.0);
+        // The query-disabled seed holds 20px for #target; the seeded pass must recascade it.
+        assert!(case.previous.as_ref().unwrap().query_seed.is_some());
+        for (index, height) in ["1px", "2px"].into_iter().enumerate() {
+            case.set_attribute(&tree, damage, "style", &format!("height:{height}"), index as f32 + 1.0);
+            let current = case.previous.as_ref().unwrap();
+            assert_eq!(current.layout.styles[&target].width, crate::Dimension::Px(100.0));
+            assert!(current.query_seed.is_none() && current.container_seed.is_some());
+        }
+    }
+
+    #[test]
     fn query_seed_bounds_large_documents_without_changing_layout() {
         for count in [32, 8200] {
             let tree = parse_html(&format!(r#"<style>
@@ -15525,7 +15554,10 @@ mod tests {
         case.set_attribute(&tree, damage, "style", "height:10px", 600.0);
         let current = case.previous.as_ref().unwrap();
         assert_eq!(current.layout.styles[&target].opacity, Some(1.0));
-        assert!(current.query_seed.as_ref().unwrap().styles[&target].waapi_sample_state.is_none());
+        // A seeded query pass keeps the final styles instead of a query-disabled seed.
+        let retained = current.query_seed.as_ref().map_or(&current.layout.styles, |seed| &seed.styles);
+        assert!(retained[&target].waapi_sample_state.is_none());
+        assert!(current.query_seed.is_some() || current.container_seed.is_some());
     }
 
     #[test]
@@ -15609,7 +15641,7 @@ mod tests {
                 &tree, viewport, None, &mut oracle_resources, &[], &mut oracle_cache,
                 crate::AnimationSample::document(index as f32 + 1.0), &mut oracle_timeline,
             ).unwrap();
-            assert!(current.query_seed.is_some());
+            assert!(current.query_seed.is_some() || current.container_seed.is_some());
             assert_query_seed_render_matches(&tree, &mut current, &mut oracle,
                 &mut resources, &mut oracle_resources, &format!("mutation {index}"));
         }

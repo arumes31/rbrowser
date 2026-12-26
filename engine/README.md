@@ -662,6 +662,15 @@ Every change is marked with an `rbrowser:` comment.
   "interactive"; it now goes loading, interactive, complete. `<script>` elements had no `async`, `defer`,
   `noModule` or `integrity` properties (scripts that set `async` only made an expando); they now
   reflect their attributes, and `createElement('script')` reports `async` true until it is assigned.
+- **Seeded container-query pass** (`dom.rs` container loop, `paint.rs` `container_seed`): every
+  layout of a page with size container queries ran a query-disabled pass and then a query-enabled
+  one, both over the whole document. A retained prepare now starts with the container geometry of
+  the previous layout and recascades every element a conditional rule can reach; when the decisions
+  of that pass hold for the geometry it produced, it is the fixed point and the second pass is
+  skipped, otherwise the query passes continue from it. Document sheets with size queries only.
+  theverge.com live: 6 of 9 layouts take one pass, 170-285 instead of 333-620 ms, layout time per
+  20 s 4.3-4.5 to 3.2-3.3 s (two interleaved rounds); a full-layout oracle on every retained prepare
+  of four sites shows the same differences as the old build.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

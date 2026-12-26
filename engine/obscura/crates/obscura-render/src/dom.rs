@@ -3424,6 +3424,9 @@ enum ContainerLayoutTermination {
     SignatureStable,
     // rbrowser: the decisions of the last pass hold for the geometry it produced.
     DecisionsStable,
+    // rbrowser: the first pass ran against the previous layout's container geometry and its
+    // decisions hold for the geometry it produced.
+    SeededDecisionsStable,
     OscillationFallback,
     PassCapFallback,
 }
@@ -5363,7 +5366,7 @@ fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
         tree, viewport, intrinsic,
         &mut |_, emoji| crate::inline::TextEngine::new_with_web_fonts_and_emoji(fonts, emoji),
         pass_limit, stylesheet_cache, retained,
-        mutations, media_type, animation_sample, animation_timeline, None,
+        mutations, media_type, animation_sample, animation_timeline, None, None,
     )
 }
 
@@ -5382,10 +5385,11 @@ pub(crate) fn layout_dom_with_query_seed(
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
     query_seed: &mut Option<RetainedStyleMaps>,
+    container_seed: &mut Option<crate::css::ContainerSnapshot>,
 ) -> DomLayout {
     layout_dom_with_web_fonts_pass_limit_and_query_seed(
         tree, viewport, intrinsic, make_text_engine, None, Some(stylesheet_cache), retained,
-        mutations, media_type, animation_sample, animation_timeline, Some(query_seed),
+        mutations, media_type, animation_sample, animation_timeline, Some(query_seed), Some(container_seed),
     ).0
 }
 
@@ -5402,6 +5406,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
     mut query_seed: Option<&mut Option<RetainedStyleMaps>>,
+    mut container_seed: Option<&mut Option<crate::css::ContainerSnapshot>>,
 ) -> (DomLayout, ContainerLayoutTelemetry) {
     let timing = std::env::var("OBSCURA_RENDER_TIMING").is_ok();
 
@@ -5555,18 +5560,47 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         .as_ref()
         .map_or(0, |(retained, _)| retained.styles.len() - retained_fresh);
     let retained_fallback = usize::from(retained_requested != 0 && retained.is_none());
+    // rbrowser: the first query pass runs against the previous layout's container geometry
+    // instead of none. When its decisions hold for the geometry it produced, that pass is the
+    // fixed point and the second whole-document pass is skipped. Every element a conditional
+    // rule can reach is recascaded, so the signature covers all decisions.
+    let mut retained = retained;
+    let seed_snapshot = container_seed.as_deref_mut().and_then(Option::take)
+        .filter(|_| shadow_sheets.is_empty() && sheet.has_geometry_container_queries()
+            && !sheet.has_style_container_queries())
+        .filter(|_| match retained.as_mut() {
+            None => true,
+            Some((maps, dirty)) => {
+                let mut fresh = HashSet::new();
+                let mut matcher = tree.matcher();
+                add_container_query_reset_scopes(
+                    tree, tree.document(), &sheet, &mut matcher, &HashSet::new(), true, false,
+                    &mut fresh,
+                );
+                for node in animation_timeline.animated_nodes().collect::<Vec<_>>() {
+                    if tree.get_node(node).is_some() {
+                        add_style_subtree(tree, node, &mut fresh);
+                    }
+                }
+                let small = fresh.len().saturating_mul(2) < maps.styles.len();
+                if small {
+                    dirty.extend(fresh);
+                }
+                small
+            }
+        });
     // Query passes are speculative. Only the chosen layout may commit CSS
     // animation start/stop history; provisional display:none must not restart
     // an animation that is visible in the final container-query cascade.
     let animation_before = sheet.has_container_queries().then(|| animation_timeline.clone());
-    let (mut laid, _, mut query, mut cascade_time) = layout_dom_once(
+    let (mut laid, seed_signature, mut query, mut cascade_time) = layout_dom_once(
             tree,
             viewport,
             intrinsic,
             make_text_engine,
             &sheet,
             &shadow_sheets,
-            None,
+            seed_snapshot.as_ref(),
             retained,
             animation_sample,
             animation_timeline,
@@ -5606,13 +5640,37 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     }
 
     let mut snapshot = container_snapshot(tree, &laid);
+    let seeded = seed_snapshot.is_some();
+    if seed_signature.as_ref().is_some_and(|signature| seeded && signature.holds_for(tree, &sheet, &snapshot)) {
+        if timing {
+            eprintln!("[timing] parse+index={:?} stylesheet_cache_hit={} cascade_total={:?} cq_passes=1 cq_termination=SeededDecisionsStable retained_reused={} retained_fresh={} retained_fallback={}",
+                t_parse, stylesheet_cache_hit, cascade_time, retained_reused, retained_fresh, retained_fallback);
+        }
+        if let Some(seed) = container_seed.as_deref_mut() {
+            *seed = Some(snapshot);
+        }
+        return (
+            laid,
+            ContainerLayoutTelemetry {
+                passes: 1,
+                termination: ContainerLayoutTermination::SeededDecisionsStable,
+                query,
+                retained_reused,
+                retained_fresh,
+                retained_fallback,
+            },
+        );
+    }
     // A container condition has no matching query container when the initial
     // cascade produced neither container-type nor container-name. Re-running
     // the entire cascade cannot create the first container because conditional
     // rules are inactive until a container already exists. Large framework
     // stylesheets commonly ship dormant @container blocks; keeping them on the
     // one-pass path avoids a redundant whole-document layout.
-    let inactive = if snapshot.boxes.is_empty() {
+    // A seeded pass applied decisions of other geometry: only the query passes can confirm them.
+    let inactive = if seeded {
+        None
+    } else if snapshot.boxes.is_empty() {
         Some(ContainerLayoutTermination::NoContainers)
     } else if shadow_sheets.is_empty() && !has_container_query_subject(tree, &sheet) {
         // Geometry cannot activate an unmatched selector. Recheck on every
@@ -5748,7 +5806,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         // values can change seed geometry and require another convergence pass.
         // This caps entries, not author-controlled heap payload bytes. Dormant
         // queries, shadow scopes and larger documents keep the existing path.
-        if pass == 2 && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
+        if pass == 2 && !seeded && shadow_sheets.is_empty() && laid.styles.len() <= 8192 {
             if let Some(query_seed) = query_seed.as_deref_mut() {
                 *query_seed = Some(RetainedStyleMaps {
                     styles: std::mem::take(&mut laid.styles),
@@ -5825,6 +5883,9 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         query.cache_hits += fallback_query.cache_hits;
         query.ancestor_steps += fallback_query.ancestor_steps;
         cascade_time += fallback_cascade;
+    }
+    if let Some(seed) = container_seed.as_deref_mut() {
+        *seed = (!needs_fallback).then(|| container_snapshot(tree, &laid));
     }
 
     if timing {
@@ -18001,6 +18062,57 @@ mod tests {
             assert!(telemetry.retained_reused >= 200, "{telemetry:?}");
             previous = incremental;
         }
+    }
+
+    #[test]
+    fn seeded_container_pass_skips_the_second_pass_and_matches_a_full_layout() {
+        let tree = parse_html(&format!(r#"<!doctype html><style>
+            #container {{container-type:inline-size;width:300px}}
+            #target {{width:10px;height:10px}}
+            @container (min-width:200px) {{#target {{width:40px}}}}
+        </style><div id="container"><div id="target"></div></div><div id="other"></div>{}"#,
+            "<i></i>".repeat(20)));
+        let container = tree.get_element_by_id("container").unwrap();
+        let target = tree.get_element_by_id("target").unwrap();
+        let other = tree.get_element_by_id("other").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut timeline = crate::AnimationTimelineState::default();
+        let mut seed = None;
+        let mut layout = |previous: Option<DomLayout>, mutation: Option<(NodeId, &str, &str, &str)>,
+            cache: &mut crate::css::StylesheetCache, seed: &mut Option<crate::css::ContainerSnapshot>| {
+            let mutations: Vec<RetainedStyleMutation> = mutation.map(|(node, name, old, new)| {
+                tree.with_node_mut(node, |n| n.set_attribute(name, new.into()));
+                RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                    node, name: name.into(), old_value: Some(old.into()), new_value: Some(new.into()),
+                })
+            }).into_iter().collect();
+            let retained = previous.map(|mut previous| RetainedStyleMaps {
+                styles: std::mem::take(&mut previous.styles),
+                custom_properties: std::mem::take(&mut previous.custom_properties),
+            });
+            layout_dom_with_web_fonts_pass_limit_and_query_seed(
+                &tree, (500.0, 300.0), &HashMap::new(),
+                &mut |_, emoji| crate::inline::TextEngine::new_with_web_fonts_and_emoji(&[], emoji),
+                None, Some(cache), retained, &mutations, crate::CssMediaType::Screen,
+                crate::AnimationSample::document(0.0), &mut timeline, None, Some(seed),
+            )
+        };
+        let (first, telemetry) = layout(None, None, &mut cache, &mut seed);
+        assert_eq!(telemetry.passes, 2);
+        assert!(seed.is_some());
+        let (second, telemetry) = layout(Some(first), Some((other, "class", "", "x")), &mut cache, &mut seed);
+        assert_eq!((telemetry.passes, telemetry.termination), (1, ContainerLayoutTermination::SeededDecisionsStable));
+        let full = layout_dom(&tree, (500.0, 300.0));
+        assert_computed_styles_match("seeded pass", &second, &full);
+        assert_eq!(second.rects, full.rects);
+        assert_eq!(second.styles[&target].width, crate::Dimension::Px(40.0));
+        // A container resize that flips the decision falls back to further query passes.
+        let (third, telemetry) = layout(Some(second), Some((container, "style", "", "width:100px")), &mut cache, &mut seed);
+        assert!(telemetry.passes >= 2, "{telemetry:?}");
+        let full = layout_dom(&tree, (500.0, 300.0));
+        assert_computed_styles_match("seeded pass after resize", &third, &full);
+        assert_eq!(third.rects, full.rects);
+        assert_eq!(third.styles[&target].width, crate::Dimension::Px(10.0));
     }
 
     #[test]
