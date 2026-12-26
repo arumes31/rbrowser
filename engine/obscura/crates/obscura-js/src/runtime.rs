@@ -2000,6 +2000,20 @@ impl ObscuraJsRuntime {
         }
     }
 
+    /// rbrowser: a background tab: document.hidden turns true and `visibilitychange` fires in
+    /// every realm; timers of a silent page wake on whole seconds and animation frames wait.
+    pub fn set_page_hidden(&mut self, hidden: bool) {
+        if std::mem::replace(&mut self.state.borrow_mut().page_hidden, hidden) == hidden {
+            return;
+        }
+        let realms = self.realm_states().borrow().media_realms();
+        let script = "globalThis.__obscura_visibilityChanged?.();";
+        let _ = self.execute_runtime_script("<visibility>", script.into());
+        for (context, _) in realms {
+            let _ = self.eval_in_realm(&context, script, true);
+        }
+    }
+
     #[cfg(feature = "render")]
     pub fn prefers_dark_color_scheme(&self) -> bool {
         self.state.borrow().media_preferences.get().1
@@ -5755,6 +5769,33 @@ mod tests {
             WindowRequest::Close { token: 0 },
         ]);
         assert_eq!(rt.evaluate("[opener === opener, (opener = null, String(opener))].join()").unwrap(), serde_json::json!("true,null"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn background_pages_are_hidden_and_their_timers_wake_on_whole_seconds() {
+        let mut rt = setup_runtime("<p>x</p>");
+        rt.evaluate("(() => { globalThis.events = [];\
+            document.addEventListener('visibilitychange', e => events.push(document.visibilityState + e.isTrusted)); })()").unwrap();
+        rt.set_page_hidden(true);
+        rt.set_page_hidden(true);
+        assert_eq!(rt.evaluate("[document.hidden, events.join()].join()").unwrap(), serde_json::json!("true,hiddentrue"));
+        // A short timer waits for the next whole second; an animation frame waits for the tab.
+        rt.evaluate("(() => { globalThis.fired = []; const start = performance.now();\
+            globalThis.wanted = Math.ceil((start + 10) / 1000) * 1000 - start;\
+            setTimeout(() => fired.push(performance.now() - start), 10); requestAnimationFrame(() => fired.push('raf')); })()").unwrap();
+        rt.run_event_loop_bounded(1500).await.unwrap();
+        assert_eq!(rt.evaluate("fired.length === 1 && fired[0] >= wanted - 5 ? 'ok' : JSON.stringify([fired, wanted])").unwrap(), serde_json::json!("ok"));
+        // A page that plays sound keeps its timers.
+        rt.evaluate("(() => { globalThis.sound = document.createElement('audio'); sound.play().catch(() => {});\
+            const start = performance.now(); globalThis.late = -1; setTimeout(() => { late = performance.now() - start; }, 10); })()").unwrap();
+        rt.run_event_loop_bounded(400).await.unwrap();
+        assert_eq!(rt.evaluate("!sound.paused && late >= 0 && late < 300 ? 'ok' : String([sound.paused, late])").unwrap(), serde_json::json!("ok"));
+        rt.evaluate("sound.pause()").unwrap();
+        // Shown again: the waiting animation frame runs.
+        rt.set_page_hidden(false);
+        rt.run_event_loop_bounded(300).await.unwrap();
+        assert_eq!(rt.evaluate("[document.visibilityState, events.join(), fired.includes('raf')].join()").unwrap(),
+            serde_json::json!("visible,hiddentrue,visibletrue,true"));
     }
 
     #[tokio::test(flavor = "current_thread")]

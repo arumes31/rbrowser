@@ -700,6 +700,15 @@ Every change is marked with an `rbrowser:` comment.
   into the style, so a retained style kept it after the row gained a cell and two cells grew. The
   repair now marks its own value and takes it back before choosing again (seen on news.ycombinator.com
   and Wikipedia infobox rows by the full-layout oracle).
+- **Background tabs** (`bootstrap.js` `_throttledTimerDelay`, `ops.rs` `op_page_hidden`,
+  `runtime.rs` `set_page_hidden`, CDP `Page.rbrowserSetHidden`, `src/app.rs`): every tab ran its
+  timers and animation frames at full rate and reported `document.hidden` false. The window now
+  marks inactive tabs hidden: `visibilitychange` fires in every realm, animation frames wait for
+  the tab to show, and timers of a page without unmuted playing media wake at most once a second,
+  on whole seconds (Chrome's basic throttling). Probe, same binary, 30 s without screencast, two
+  interleaved rounds: twitch.tv/directory 12.3-13.0 s CPU visible, 9.7-10.6 s hidden; theverge.com
+  unchanged (its load and layout, not timers, cost the time). shortcut: no intensive throttling,
+  no exemption for WebRTC or WebSocket pages, a minimized window does not hide its tab.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

@@ -313,6 +313,8 @@ pub struct Page {
     /// only when the override is cleared.
     device_metrics_baseline: Option<DeviceMetricsBaseline>,
     reduced_motion: bool,
+    /// rbrowser: the tab is in the background (`set_hidden`); every new document starts so.
+    hidden: bool,
     dark_color_scheme: bool,
     /// Output device pixels per CSS pixel for CDP surface capture. Layout and
     /// CSSOM stay in CSS pixels; Emulation.setDeviceMetricsOverride owns this
@@ -1532,6 +1534,7 @@ impl Page {
             locale_override: None,
             device_metrics_baseline: None,
             reduced_motion: false,
+            hidden: false,
             dark_color_scheme: false,
             device_scale_factor: 1.0,
             default_background_color_override: None,
@@ -2579,6 +2582,7 @@ impl Page {
         rt.set_frame_preload_scripts(&self.preload_scripts);
         if incomplete { rt.run_incomplete_page_init(); } else { rt.run_page_init(); }
         rt.set_media_preferences(self.reduced_motion, self.dark_color_scheme);
+        rt.set_page_hidden(self.hidden);
         let _ = rt.execute_script(
             "<device-metrics>",
             &format!("globalThis.devicePixelRatio={};", self.device_scale_factor),
@@ -6465,6 +6469,12 @@ impl Page {
         if let Some(js) = &self.js {
             js.set_console_messages_enabled(enabled);
         }
+    }
+
+    /// rbrowser: moves the tab to the background or back (ObscuraJsRuntime::set_page_hidden).
+    pub fn set_hidden(&mut self, hidden: bool) {
+        self.hidden = hidden;
+        if let Some(js) = self.js.as_mut() { js.set_page_hidden(hidden); }
     }
 
     pub fn set_preload_scripts(&mut self, scripts: Vec<String>) {

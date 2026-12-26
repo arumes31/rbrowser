@@ -1173,6 +1173,31 @@ const _coerceTimerFn = (fn) => {
   return typeof fn === "function" ? fn : null;
 };
 
+// rbrowser: a background tab (ObscuraJsRuntime::set_page_hidden). As in Chrome, document.hidden
+// is true, animation frames wait until the tab shows again, and the timers of a page that plays no
+// sound wake at most once a second, on whole seconds. shortcut: no intensive throttling (Chrome's
+// once a minute after five hidden minutes) and no exemption for WebRTC or WebSocket pages.
+function _pageHidden() { return __obscuraCore.ops.op_page_hidden?.() === true; }
+function _pageAudible() {
+  for (const s of _mediaStates.values()) {
+    if (!s.paused && !s.ended && !s.muted && s.volume > 0) return true;
+  }
+  return false;
+}
+function _throttledTimerDelay(delay) {
+  if (!_pageHidden() || _pageAudible()) return delay;
+  const now = _performanceNow();
+  return Math.max(delay, Math.ceil((now + delay) / 1000) * 1000 - now);
+}
+globalThis.__obscura_visibilityChanged = function() {
+  try {
+    _eventTargetDispatch(document, globalThis.__obscura_markTrusted(new Event('visibilitychange', { bubbles: true })));
+  } catch (error) {
+    console.error('visibilitychange listener failed:', error && error.message || error);
+  }
+  if (!_pageHidden()) _scheduleAnimationFrame();
+};
+
 let _timerTaskNestingLevel = 0;
 const _timerDelayForNesting = (delay, nestingLevel) =>
   nestingLevel > 5 ? Math.max(4, delay) : delay;
@@ -1190,7 +1215,7 @@ globalThis.setTimeout = (fn, delay = 0, ...args) => {
   const normalizedDelay = Math.max(0, Number(delay) || 0);
   const parentNestingLevel = _timerTaskNestingLevel;
   const taskNestingLevel = parentNestingLevel + 1;
-  const scheduledDelay = _timerDelayForNesting(normalizedDelay, parentNestingLevel);
+  const scheduledDelay = _throttledTimerDelay(_timerDelayForNesting(normalizedDelay, parentNestingLevel));
   const state = { cancelled: false };
   const nativeId = _scheduleAfter(
     scheduledDelay,
@@ -1238,13 +1263,13 @@ globalThis.setInterval = (fn, delay = 0, ...args) => {
       try { f(...args); } catch(e) { console.error("Interval error:", e); }
     });
     if (!_intervals.has(id)) return;
-    const nextDelay = _timerDelayForNesting(normalizedDelay, taskNestingLevel);
+    const nextDelay = _throttledTimerDelay(_timerDelayForNesting(normalizedDelay, taskNestingLevel));
     taskNestingLevel++;
     const nativeId = _scheduleAfter(nextDelay, tick);
     if (nativeId !== undefined) _nativeTimerIds.set(id, nativeId);
   };
   const nativeId = _scheduleAfter(
-    _timerDelayForNesting(normalizedDelay, parentNestingLevel),
+    _throttledTimerDelay(_timerDelayForNesting(normalizedDelay, parentNestingLevel)),
     tick,
   );
   if (nativeId !== undefined) _nativeTimerIds.set(id, nativeId);
@@ -1305,7 +1330,7 @@ function _runRenderingOpportunity() {
 }
 
 function _scheduleAnimationFrame() {
-  if (_rafFrameScheduled || _rafRunningFrame || _rafPending.size === 0) return;
+  if (_rafFrameScheduled || _rafRunningFrame || _rafPending.size === 0 || _pageHidden()) return;
   _rafFrameScheduled = true;
   _scheduleRenderingOpportunity();
 }
@@ -7099,8 +7124,8 @@ class Document extends Node {
     const nid = globalThis.__currentScriptNid || +_dom('document_current_script');
     return nid ? _wrapEl(+nid) : null;
   }
-  get hidden() { return false; }
-  get visibilityState() { return "visible"; }
+  get hidden() { return _pageHidden(); }
+  get visibilityState() { return _pageHidden() ? "hidden" : "visible"; }
   getElementById(id) {
     const method = _documentRealmMember(this, 'getElementById');
     if (method) return Reflect.apply(method, this, [id]);

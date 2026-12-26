@@ -176,7 +176,8 @@ against 31, is within the run-to-run noise.
   a tab a page opened shares its opener's),
   so a page that computes for long holds up only its own tab: with one tab running an endless
   loop, or a timer that computes 90% of the time, another tab answers in 4-9 ms. Background tabs
-  are not throttled (timers and animation frames run at full rate). With 25 tabs (one third plain
+  are hidden to their page and throttled as in Chrome: animation frames wait, and timers of a tab
+  without playing sound wake at most once a second. With 25 tabs (one third plain
   pages, one third test pages with timers and a playing video, one third local pages) a command
   to an idle tab took at most 9 ms, against up to 3.6 s when all tabs shared one thread; earlier
   runs with real sites in a third of the tabs used about 150 MB per tab. Closing tabs releases

@@ -218,6 +218,8 @@ impl BrowserApp {
         }
         if let Some(s) = self.tabs.get(self.active).and_then(|t| t.session.clone()) {
             self.cdp.send("Page.stopScreencast", json!({}), Some(&s));
+            // A background tab is hidden to its page and throttled, as in Chrome.
+            self.cdp.send("Page.rbrowserSetHidden", json!({ "hidden": true }), Some(&s));
         }
         self.active = index;
         (self.tabs[index].last_active, self.tabs[index].idle_bonus) = (Instant::now(), Duration::ZERO);
@@ -229,6 +231,7 @@ impl BrowserApp {
         let tab = &self.tabs[index];
         self.url_text = display_url(&tab.url);
         if let Some(s) = tab.session.clone() {
+            self.cdp.send("Page.rbrowserSetHidden", json!({ "hidden": false }), Some(&s));
             self.start_screencast(&s);
         }
     }
@@ -365,6 +368,8 @@ impl BrowserApp {
                 }
                 if index == self.active {
                     self.start_screencast(&session);
+                } else {
+                    self.cdp.send("Page.rbrowserSetHidden", json!({ "hidden": true }), Some(&session));
                 }
             }
             Pending::Loader(key) => {

@@ -555,6 +555,8 @@ pub struct ObscuraState {
     pub title: String,
     /// (reduced motion, dark scheme), shared by every document in this page.
     pub(crate) media_preferences: Rc<Cell<(bool, bool)>>,
+    /// rbrowser: the tab is in the background (see `op_page_hidden`).
+    pub page_hidden: bool,
     /// URL of the document that initiated this document's navigation. Direct
     /// browser/API navigations leave this empty; document-initiated
     /// navigations set it to the source document URL.
@@ -951,6 +953,7 @@ impl ObscuraState {
             content_type: String::new(),
             title: String::new(),
             media_preferences: Rc::new(Cell::new((false, false))),
+            page_hidden: false,
             referrer: String::new(),
             ancestor_origins: Vec::new(),
             navigation_timing: NavigationTiming::default(),
@@ -8259,6 +8262,12 @@ fn op_post_window_message(
     });
 }
 
+/// rbrowser: whether the page's tab is in the background, for every realm of the page.
+#[op2(fast)]
+fn op_page_hidden(state: &OpState) -> bool {
+    state.borrow::<SharedState>().borrow().page_hidden
+}
+
 #[op2(fast)]
 fn op_close_window(state: &OpState, token: u32) {
     push_window_request(state, WindowRequest::Close { token });
@@ -10317,6 +10326,7 @@ pub fn build_extension() -> Extension {
         op_open_window_post(),
         op_post_window_message(),
         op_close_window(),
+        op_page_hidden(),
         op_navigate_window(),
         op_navigate_post(),
         op_session_history(),

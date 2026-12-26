@@ -135,6 +135,10 @@ fn probe() {
         cdp.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": std::fs::read_to_string(path).unwrap() }), s);
     }
     let nav = cdp.send("Page.navigate", json!({ "url": url }), s);
+    // PROBE_HIDDEN=1: the tab is in the background, as the window sends it for an inactive tab.
+    if std::env::var("PROBE_HIDDEN").is_ok() {
+        cdp.send("Page.rbrowserSetHidden", json!({ "hidden": true }), s);
+    }
     let until = Instant::now() + Duration::from_secs(secs);
     let reply = wait(nav, &mut last, &mut frames, until);
     println!("navigate reply after {:?}: {}", started.elapsed(), reply.to_string().chars().take(400).collect::<String>());

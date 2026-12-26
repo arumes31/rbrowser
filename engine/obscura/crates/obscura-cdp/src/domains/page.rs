@@ -2051,6 +2051,13 @@ pub async fn handle(
             #[cfg(not(feature = "render"))]
             Err("Page.startScreencast requires a build with the render feature".into())
         }
+        // rbrowser: the browser moved the tab to the background (hidden) or back.
+        "rbrowserSetHidden" => {
+            let hidden = params.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+            let page = ctx.get_session_page_mut(session_id).ok_or("No page for session")?;
+            page.set_hidden(hidden);
+            Ok(json!({}))
+        }
         "stopScreencast" => {
             #[cfg(feature = "render")]
             {
