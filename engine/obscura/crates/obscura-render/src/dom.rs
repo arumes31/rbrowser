@@ -5955,19 +5955,16 @@ fn layout_dom_once(
     let t1 = std::time::Instant::now();
     crate::css::clear_custom_property_sources(true);
     let mut matcher = tree.matcher();
-    let (mut styles, mut custom_properties, mut fresh_styles) = match retained {
+    let (mut styles, mut custom_properties, fresh_styles) = match retained {
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
         None => (HashMap::new(), HashMap::new(), None),
     };
-    // rbrowser: an element without a retained style (connected since the last layout without a
-    // reported insertion) is cascaded fresh, so the post-cascade pass must normalize it as fresh too.
-    if let Some(fresh) = fresh_styles.as_mut() {
-        for id in rendered_descendants(tree, tree.document()) {
-            if !styles.contains_key(&id) || !custom_properties.contains_key(&id) {
-                fresh.insert(id);
-            }
-        }
-    }
+    // rbrowser: the post-cascade pass may keep only the styles the cascade walk reused: an element
+    // without a retained style (connected since the last layout without a reported insertion, or
+    // outside the flat tree the retained map was trimmed to) is cascaded fresh and normalized as such.
+    let reusable_styles = fresh_styles.as_ref().map(|fresh| styles.keys()
+        .filter(|id| !fresh.contains(id) && custom_properties.contains_key(id))
+        .copied().collect::<HashSet<_>>());
     let root_props = std::rc::Rc::new(HashMap::new());
     let empty_snapshot = crate::css::ContainerSnapshot::default();
     let style_queries = sheet.has_style_container_queries();
@@ -6284,9 +6281,9 @@ fn layout_dom_once(
                                     }
                             })
                 });
-            let reused_computed_style = fresh_styles
+            let reused_computed_style = reusable_styles
                 .as_ref()
-                .is_some_and(|fresh| !fresh.contains(&id));
+                .is_some_and(|reusable| reusable.contains(&id));
             if reused_computed_style {
                 // Retained styles have already passed through this destructive
                 // normalization once. Do not resolve their em/rem/percent or
@@ -18191,6 +18188,28 @@ mod tests {
         let full = layout_dom(&tree, (500.0, 300.0));
         assert_eq!(incremental.styles[&first].flex_grow, full.styles[&first].flex_grow);
         assert_computed_styles_match("appended cell", &incremental, &full);
+        assert_eq!(incremental.rects, full.rects);
+    }
+
+    #[test]
+    fn retained_layout_normalizes_the_content_of_closed_details() {
+        // Closed details content is outside the flat tree the retained map is trimmed to, but the
+        // cascade still computes it, so it must be normalized as fresh.
+        let tree = parse_html(r#"<html dir=rtl><body><details id=box><summary>s</summary><div id=hidden style="font-size:2em">x</div></details><p>y</p></body></html>"#);
+        let hidden = tree.get_element_by_id("hidden").unwrap();
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let retained = RetainedStyleMaps {
+            styles: std::mem::take(&mut previous.styles),
+            custom_properties: std::mem::take(&mut previous.custom_properties),
+        };
+        let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
+            &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+            &[RetainedStyleMutation::Resource],
+        );
+        let full = layout_dom(&tree, (360.0, 260.0));
+        assert_eq!(incremental.styles.get(&hidden).map(|style| style.direction), full.styles.get(&hidden).map(|style| style.direction));
+        assert_computed_styles_match("closed details", &incremental, &full);
         assert_eq!(incremental.rects, full.rects);
     }
 

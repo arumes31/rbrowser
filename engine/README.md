@@ -671,11 +671,12 @@ Every change is marked with an `rbrowser:` comment.
   theverge.com live: 6 of 9 layouts take one pass, 170-285 instead of 333-620 ms, layout time per
   20 s 4.3-4.5 to 3.2-3.3 s (two interleaved rounds); a full-layout oracle on every retained prepare
   of four sites shows the same differences as the old build.
-- **Retained layout of unlisted elements** (`dom.rs` `layout_dom_once`): an element connected since the
-  last layout without a reported insertion has no retained style and is cascaded fresh, but the
-  post-cascade pass treated it as reused and skipped its inherited direction, font size and other
-  normalizations. Such elements now count as fresh. A full-layout oracle on developer.mozilla.org
-  went from 36 differing boxes to none.
+- **Retained layout of unlisted elements** (`dom.rs` `layout_dom_once`): an element without a retained
+  style (connected since the last layout without a reported insertion, or inside a closed `<details>`,
+  which the retained map is trimmed away from) is cascaded fresh, but the post-cascade pass treated it
+  as reused and skipped its inherited direction, font size and other normalizations. The pass now
+  keeps only the styles the cascade walk actually reused. A full-layout oracle on
+  developer.mozilla.org went from 4,138 differing styles and 36 boxes to one style (map order only).
 - **Controls after a font load** (`dom.rs` `retained_style_plan`): buttons, inputs, selects and textareas
   keep a size measured from their label text in the computed style. A resource-only flush (a web font
   arriving) reused that style, so a select stayed at its fallback-font width (86 instead of 187 px in
