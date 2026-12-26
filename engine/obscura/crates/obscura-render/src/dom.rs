@@ -16879,6 +16879,24 @@ fn build_children_with_float_zone(
         return result;
     }
 
+    // `clear` on a sibling ends the zone: the cleared element moves below the
+    // float (the clearfix idiom), so it must not join the flow column beside it.
+    let clears_this_float = |cid: NodeId| {
+        let Some(c) = styles.get(&cid).and_then(|style| {
+            (style.display != crate::Display::None)
+                .then_some(style.clear)
+                .flatten()
+        }) else {
+            return false;
+        };
+        match (float_side, c) {
+            (_, crate::Clear::Both) => true,
+            (Some(crate::Float::Left), crate::Clear::Left) => true,
+            (Some(crate::Float::Right), crate::Clear::Right) => true,
+            _ => false,
+        }
+    };
+
     // A run of two or more consecutively floated siblings (the classic
     // float-grid idiom: several `float:left; width:N%` boxes forming columns,
     // e.g. craigslist's `.sites .box{float:left;width:23%}` site directory) is
@@ -16887,11 +16905,11 @@ fn build_children_with_float_zone(
     // Model the run as a wrapping flex row. Whitespace-only text between the
     // floats does not break the run.
     let mut run_end = float_idx + 1;
-    let mut float_count = 1usize;
+    let mut float_doms = vec![dom_children[float_idx]];
     while run_end < dom_children.len() {
         let cid = dom_children[run_end];
         if is_float(cid) && styles.get(&cid).and_then(|style| style.float) == float_side {
-            float_count += 1;
+            float_doms.push(cid);
             run_end += 1;
         } else if tree.borrow_node(cid).map_or(false, |n| !n.is_element())
             && tree.text_content(cid).trim().is_empty()
@@ -16901,7 +16919,13 @@ fn build_children_with_float_zone(
             break;
         }
     }
-    if float_count >= 2 {
+    let float_count = float_doms.len();
+    // rbrowser: consecutive same-side floats where each subsequent float clears the
+    // previous one (e.g. OneTrust title + clear:both text beside inline-block) stack
+    // vertically as one float column beside the following flow siblings.
+    let stacked_clearing =
+        float_count >= 2 && float_doms[1..].iter().all(|&cid| clears_this_float(cid));
+    if float_count >= 2 && !stacked_clearing {
         let mut run_children: Vec<taffy::NodeId> = dom_children[float_idx..run_end]
             .iter()
             // Formatting whitespace between floats does not generate an
@@ -17012,26 +17036,21 @@ fn build_children_with_float_zone(
     // bound. The estimate is necessarily rough (actual available width is a
     // taffy layout result we don't have yet at tree-build time), but even an
     // approximate bound beats an unbounded one.
-    let float_height_budget = estimate_float_height(tree, dom_children[float_idx], styles);
-    const ASSUMED_FLOW_WIDTH: f32 = 500.0;
-    // `clear` on a sibling ends the zone: the cleared element moves below the
-    // float (the clearfix idiom), so it must not join the flow column beside it.
-    let clears_this_float = |cid: NodeId| {
-        let Some(c) = styles.get(&cid).and_then(|style| {
-            (style.display != crate::Display::None)
-                .then_some(style.clear)
-                .flatten()
-        }) else {
-            return false;
-        };
-        match (float_side, c) {
-            (_, crate::Clear::Both) => true,
-            (Some(crate::Float::Left), crate::Clear::Left) => true,
-            (Some(crate::Float::Right), crate::Clear::Right) => true,
-            _ => false,
-        }
+    let float_height_budget: f32 = if stacked_clearing {
+        float_doms
+            .iter()
+            .map(|&cid| estimate_float_height(tree, cid, styles))
+            .sum()
+    } else {
+        estimate_float_height(tree, dom_children[float_idx], styles)
     };
-    let mut zone_end = float_idx + 1;
+    const ASSUMED_FLOW_WIDTH: f32 = 500.0;
+    let flow_start = if stacked_clearing {
+        run_end
+    } else {
+        float_idx + 1
+    };
+    let mut zone_end = flow_start;
     let mut flow_height_estimate = 0.0f32;
     while zone_end < dom_children.len()
         && !is_float(dom_children[zone_end])
@@ -17047,39 +17066,64 @@ fn build_children_with_float_zone(
     // The float itself is always an element (only elements get style
     // entries, and `is_float` above required one), so a direct `build` call
     // is correct here; only its flow siblings need the word-splitting `build_any`.
-    let float_taffy = build(
-        tree,
-        dom_children[float_idx],
-        taffy_tree,
-        id_map,
-        words,
-        engine,
-        ifc_items,
-        styles,
-    );
+    let float_taffy = if stacked_clearing {
+        let built: Vec<taffy::NodeId> = float_doms
+            .iter()
+            .filter_map(|&cid| {
+                build(
+                    tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
+                )
+            })
+            .collect();
+        if built.is_empty() {
+            None
+        } else {
+            let col_style = taffy::Style {
+                display: taffy::style::Display::Flex,
+                flex_direction: taffy::FlexDirection::Column,
+                align_items: Some(taffy::AlignItems::FLEX_START),
+                flex_shrink: 0.0,
+                ..Default::default()
+            };
+            taffy_tree.new_with_children(col_style, &built).ok()
+        }
+    } else {
+        build(
+            tree,
+            dom_children[float_idx],
+            taffy_tree,
+            id_map,
+            words,
+            engine,
+            ifc_items,
+            styles,
+        )
+    };
     // Cap an auto-width float at its widest definite-width descendant so a long
     // wrappable caption cannot inflate it to the caption's one-line max-content
     // width and starve the flow column beside it (the Wikipedia-thumbnail /
     // article-body-collapses-to-one-word-per-line bug). Only when the float is
     // itself auto-width and actually contains such a box; text-only floats
     // (pull quotes, sized infoboxes) are left to normal shrink-to-fit.
-    if let Some(float_id) = float_taffy {
-        let float_dom = dom_children[float_idx];
-        let float_auto = styles
-            .get(&float_dom)
-            .map(|s| matches!(s.width, crate::Dimension::Auto))
-            .unwrap_or(true);
-        let float_is_table = styles
-            .get(&float_dom)
-            .is_some_and(|style| style.is_table_box);
-        if float_auto && float_is_table {
-            if let Some(w) = max_definite_descendant_width(tree, float_dom, styles) {
-                if let Ok(cur) = taffy_tree.style(float_id) {
-                    let mut st = cur.clone();
-                    // A little slack for the figure's own border/padding so the
-                    // image is not clipped; the caption still wraps to ~image width.
-                    st.max_size.width = taffy::Dimension::length(w + 12.0);
-                    let _ = taffy_tree.set_style(float_id, st);
+    if !stacked_clearing {
+        if let Some(float_id) = float_taffy {
+            let float_dom = dom_children[float_idx];
+            let float_auto = styles
+                .get(&float_dom)
+                .map(|s| matches!(s.width, crate::Dimension::Auto))
+                .unwrap_or(true);
+            let float_is_table = styles
+                .get(&float_dom)
+                .is_some_and(|style| style.is_table_box);
+            if float_auto && float_is_table {
+                if let Some(w) = max_definite_descendant_width(tree, float_dom, styles) {
+                    if let Ok(cur) = taffy_tree.style(float_id) {
+                        let mut st = cur.clone();
+                        // A little slack for the figure's own border/padding so the
+                        // image is not clipped; the caption still wraps to ~image width.
+                        st.max_size.width = taffy::Dimension::length(w + 12.0);
+                        let _ = taffy_tree.set_style(float_id, st);
+                    }
                 }
             }
         }
@@ -17097,7 +17141,7 @@ fn build_children_with_float_zone(
                 },
                 ..Default::default()
             };
-            let flow_dom = &dom_children[float_idx + 1..zone_end];
+            let flow_dom = &dom_children[flow_start..zone_end];
             let flow_column = if flow_dom.is_empty() {
                 taffy_tree.new_leaf(flow_column_style).ok()
             } else {
@@ -17200,7 +17244,7 @@ fn build_children_with_float_zone(
         // it specifically); still build its flow siblings so their content
         // is not silently lost.
         None => result.extend(
-            dom_children[float_idx + 1..zone_end]
+            dom_children[flow_start..zone_end]
                 .iter()
                 .flat_map(|&cid| {
                     build_any(
@@ -26169,5 +26213,35 @@ mod tests {
             rect("inner"),
             rect("host")
         );
+    }
+
+    #[test]
+    fn clearing_same_side_floats_stack_beside_inline_block_sibling() {
+        let tree = parse_html(
+            r#"<style>html, body { margin: 0 }</style>
+            <div id="pol" style="width:907px">
+              <h2 id="t" style="float:left;width:453px;height:25px;margin:0 0 4.8px 0">Privacy Notice</h2>
+              <div id="txt" style="float:left;clear:both;width:453px;padding:0 16px 13px 0;height:196px">Policy text</div>
+              <div id="dpd" style="display:inline-block;width:408px;padding-left:16px;height:210px">Ways we may use your data</div>
+            </div>
+            <div id="pair" style="width:907px;margin-top:260px">
+              <div id="f1" style="float:left;width:200px;height:40px">A</div>
+              <div id="f2" style="float:left;width:200px;height:40px">B</div>
+            </div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!(rect("t").x, 0.0, "t={:?}", rect("t"));
+        assert_eq!(rect("t").y, 0.0, "t={:?}", rect("t"));
+        assert_eq!(rect("txt").x, 0.0, "txt={:?}", rect("txt"));
+        assert!((rect("txt").y - 29.8).abs() < 0.5, "txt={:?}", rect("txt"));
+        assert_eq!(rect("dpd").x, 469.0, "dpd={:?}", rect("dpd"));
+        assert_eq!(rect("dpd").y, 0.0, "dpd={:?}", rect("dpd"));
+        assert_eq!(rect("pol").height, 210.0, "pol={:?}", rect("pol"));
+        // Non-clearing same-side floats still sit side by side.
+        assert_eq!(rect("f1").x, 0.0, "f1={:?}", rect("f1"));
+        assert_eq!(rect("f2").x, 200.0, "f2={:?}", rect("f2"));
+        assert_eq!(rect("f2").y, rect("f1").y, "f1={:?} f2={:?}", rect("f1"), rect("f2"));
     }
 }

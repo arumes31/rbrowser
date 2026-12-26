@@ -944,3 +944,10 @@ Every change is marked with an `rbrowser:` comment.
   under an outer auto-width flex row to `Px(0.0)`, clearing `zero_inline_min_content` and
   blocking `flex-shrink`. Fixes YouTube's `12×12` verified badge SVG overflowing to `24×24`
   onto `"Blender"`.
+- **Clearing same-side floats stack beside following flow** (`obscura-render/src/dom.rs`
+  `build_children_with_float_zone`): consecutive same-side floats where each subsequent float
+  clears the previous one (e.g. OneTrust `#onetrust-policy-title` `float: left` +
+  `#onetrust-policy-text` `float: left; clear: both` beside `.ot-dpd-container`
+  `display: inline-block`) now stack in a column flex wrapper beside the following flow
+  siblings instead of wrapping into a separate row above them. Matches Docker Chromium
+  (`t: [0, 0]`, `txt: [0, 29.8]`, `dpd: [469, 0]`).
