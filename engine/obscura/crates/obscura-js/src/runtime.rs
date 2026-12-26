@@ -10012,6 +10012,47 @@ mod tests {
     }
 
     #[test]
+    fn window_find_matches_chromium_behavior() {
+        let mut rt = setup_runtime(r#"<p id="p">Alpha <b>be</b>ta alpha</p><script>const hidden = "secret";</script>"#);
+        let result = rt
+            .evaluate(
+                r#"(function () {
+                    const o = [];
+                    o.push(["empty", window.find("")]);
+                    o.push(["miss", window.find("zzz")]);
+                    o.push(["skipScript", window.find("secret")]);
+                    o.push(["f1", window.find("alpha"), window.getSelection().toString()]);
+                    o.push(["f2", window.find("alpha"), window.getSelection().toString()]);
+                    o.push(["f3_nowrap", window.find("alpha")]);
+                    o.push(["f4_wrap", window.find("alpha", false, false, true), window.getSelection().toString()]);
+                    o.push(["f5_case_miss", window.find("ALPHA", true, false, true)]);
+                    o.push(["f6_back", window.find("beta", false, true, true), window.getSelection().toString()]);
+                    document.getSelection().removeAllRanges();
+                    o.push(["whole_miss", window.find("alp", false, false, true, true)]);
+                    o.push(["whole_hit", window.find("alpha", false, false, true, true), window.getSelection().toString()]);
+                    return o;
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!([
+                ["empty", false],
+                ["miss", false],
+                ["skipScript", false],
+                ["f1", true, "Alpha"],
+                ["f2", true, "alpha"],
+                ["f3_nowrap", false],
+                ["f4_wrap", true, "Alpha"],
+                ["f5_case_miss", false],
+                ["f6_back", true, "beta"],
+                ["whole_miss", false],
+                ["whole_hit", true, "Alpha"],
+            ])
+        );
+    }
+
+    #[test]
     fn performance_now_is_monotonic_under_bursty_calls() {
         let mut rt = setup_runtime("<html><body></body></html>");
         // Hammer performance.now() so many calls land in the same millisecond and

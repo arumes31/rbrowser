@@ -926,3 +926,8 @@ Every change is marked with an `rbrowser:` comment.
   `build_shaped_word_leaves` resets `token_style.text_overflow` to `Clip` so fallback word
   leaves never stamp `...` onto individual words. Fixes Twitch's bottom-banner heading
   (`"Joi...the Twitc...communit..."` -> `"Join the Twitch community!"`).
+- **`window.find`** (`obscura-js/js/bootstrap.js`): implemented `window.find(searchString,
+  caseSensitive, backwards, wrapAround, wholeWord)` over document text nodes (skipping
+  `script`/`style`/`noscript`/`template`), selecting cross-element matches via `Range`/
+  `Selection` (verified against Docker Chromium). shortcut: ignores CSS visibility,
+  `searchInFrames`, and `showDialog`; assumes `toLowerCase()` preserves UTF-16 length.

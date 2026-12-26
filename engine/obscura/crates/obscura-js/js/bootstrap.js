@@ -11775,6 +11775,125 @@ globalThis.getSelection = _markNative(function getSelection() {
   return _selectionFor(globalThis.document);
 });
 
+// rbrowser: window.find over document text nodes using Range/Selection.
+// shortcut: ignores CSS visibility, searchInFrames, and showDialog; assumes toLowerCase preserves length.
+globalThis.find = _markNative(function find(
+  searchString = '',
+  caseSensitive = false,
+  backwards = false,
+  wrapAround = false,
+  wholeWord = false,
+) {
+  const needle = String(searchString);
+  if (!needle) return false;
+  const doc = globalThis.document;
+  const root = doc && (doc.body || doc.documentElement);
+  if (!root || !doc.createTreeWalker) return false;
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const segs = [];
+  let haystack = '';
+  const walker = doc.createTreeWalker(root, 4 /* NodeFilter.SHOW_TEXT */);
+  let node;
+  while ((node = walker.nextNode())) {
+    let p = node.parentElement;
+    let skip = false;
+    while (p && p !== root) {
+      if (skipTags.has(p.tagName)) { skip = true; break; }
+      p = p.parentElement;
+    }
+    if (skip) continue;
+    const text = node.nodeValue || '';
+    if (!text) continue;
+    const start = haystack.length;
+    haystack += text;
+    segs.push({ node, start, end: haystack.length });
+  }
+  if (!haystack) return false;
+  const hay = caseSensitive ? haystack : haystack.toLowerCase();
+  const q = caseSensitive ? needle : needle.toLowerCase();
+  if (hay.length !== haystack.length || !q) return false;
+  const wordChar = /[\p{L}\p{N}_]/u;
+  const okWord = (s, e) => !wholeWord || (
+    (s === 0 || !wordChar.test(haystack[s - 1])) &&
+    (e === haystack.length || !wordChar.test(haystack[e]))
+  );
+  const pointToOffset = (container, offset) => {
+    for (const seg of segs) {
+      if (seg.node === container) return seg.start + Math.min(offset, seg.end - seg.start);
+    }
+    if (container && container.nodeType === 1) {
+      const child = container.childNodes && container.childNodes[offset];
+      if (child) {
+        for (const seg of segs) {
+          if (child === seg.node || (child.contains && child.contains(seg.node))) return seg.start;
+        }
+      }
+      return haystack.length;
+    }
+    return null;
+  };
+  const offsetToPoint = (pos, preferEnd) => {
+    for (const seg of segs) {
+      if (pos < seg.end || (preferEnd && pos === seg.end)) {
+        return [seg.node, Math.max(0, Math.min(pos - seg.start, seg.end - seg.start))];
+      }
+    }
+    const last = segs[segs.length - 1];
+    return [last.node, last.end - last.start];
+  };
+  const sel = _selectionFor(doc);
+  let selStart = null;
+  let selEnd = null;
+  if (sel && sel.rangeCount > 0) {
+    const r = sel.getRangeAt(0);
+    selStart = pointToOffset(r.startContainer, r.startOffset);
+    selEnd = pointToOffset(r.endContainer, r.endOffset);
+  }
+  const searchForward = (from, limit) => {
+    let idx = hay.indexOf(q, Math.max(0, from));
+    while (idx !== -1 && idx + q.length <= limit) {
+      if (okWord(idx, idx + q.length)) return idx;
+      idx = hay.indexOf(q, idx + 1);
+    }
+    return -1;
+  };
+  const searchBackward = (maxStart, minStart) => {
+    if (maxStart < minStart) return -1;
+    let idx = hay.lastIndexOf(q, maxStart);
+    while (idx !== -1 && idx >= minStart) {
+      if (okWord(idx, idx + q.length)) return idx;
+      if (idx === 0) break;
+      idx = hay.lastIndexOf(q, idx - 1);
+    }
+    return -1;
+  };
+  let found = -1;
+  if (backwards) {
+    const maxStart = selStart !== null ? selStart - 1 : haystack.length - q.length;
+    found = searchBackward(maxStart, 0);
+    if (found === -1 && wrapAround) {
+      found = searchBackward(haystack.length - q.length, 0);
+    }
+  } else {
+    const from = selEnd !== null ? selEnd : 0;
+    found = searchForward(from, haystack.length);
+    if (found === -1 && wrapAround) {
+      found = searchForward(0, haystack.length);
+    }
+  }
+  if (found === -1) return false;
+  const [sn, so] = offsetToPoint(found, false);
+  const [en, eo] = offsetToPoint(found + q.length, true);
+  const range = new Range();
+  range.setStart(sn, so);
+  range.setEnd(en, eo);
+  if (sel) {
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+  return true;
+});
+
 // Rules whose text is derived from their state serialize through this
 // symbol-keyed method, so cssText stays a single CSSRule.prototype accessor.
 const _cssRuleSerializer = Symbol("cssText");
