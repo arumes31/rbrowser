@@ -19,21 +19,26 @@ fn serve() -> String {
         for mut stream in listener.incoming().flatten() {
             // Read the headers and, for a POST, the whole body.
             let mut data = Vec::new();
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 65536];
+            let mut need = None;
             loop {
                 let n = stream.read(&mut buf).unwrap_or(0);
                 data.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&data).to_string();
-                let Some(end) = text.find("\r\n\r\n") else { if n == 0 { break } else { continue } };
-                let length = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
-                if n == 0 || data.len() >= end + 4 + length { break; }
+                if need.is_none() {
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end].lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        need = Some(end + 4 + length);
+                    }
+                }
+                if n == 0 || need.is_some_and(|need| data.len() >= need) { break; }
             }
             let req = String::from_utf8_lossy(&data).to_string();
             if req.starts_with("POST /echo") {
                 let body = req.split_once("\r\n\r\n").map_or("", |(_, body)| body);
                 // A multipart body is reported by its part, so the title stays one line.
                 let body = if req.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=") {
-                    if body.contains("name=\"q\"\r\n\r\na b\r\n") { "multipart q=a b" } else { "multipart without q" }
+                    if body.contains("name=\"q\"\r\n\r\na b\r\n") { "multipart q=a b" } else if body.contains(&"x".repeat(13 << 20)) { "multipart 13 MiB" } else { "multipart without q" }
                 } else { body };
                 // The request identity Chrome gives a form POST: the form's page, not the new tab's about:blank.
                 let header = |name: &str| req.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix(name).map(|v| v.trim().to_string())).unwrap_or_default();
@@ -46,7 +51,11 @@ fn serve() -> String {
                 let _ = write!(stream, "HTTP/1.1 302 Found\r\nLocation: /callback\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 continue;
             }
-            let page = if req.starts_with("GET /formmp") {
+            let page = if req.starts_with("GET /formbig") {
+                "<!doctype html><title>formbig</title><body style='margin:0'><form method=post enctype=multipart/form-data action=/echo target=_blank>\
+                 <input type=hidden name=q><button style='display:block;width:100vw;height:100vh'>send</button></form>\
+                 <script>document.forms[0].q.value = 'x'.repeat(13 << 20)</script>"
+            } else if req.starts_with("GET /formmp") {
                 "<!doctype html><title>formmp</title><body style='margin:0'><form method=post enctype=multipart/form-data action=/echo target=_blank>\
                  <input type=hidden name=q value='a b'><button style='display:block;width:100vw;height:100vh'>send</button></form>"
             } else if req.starts_with("GET /form") {
@@ -113,4 +122,12 @@ fn a_popup_posts_to_its_opener_and_closes_itself() {
     frame(&mut app, vec![button(false)]);
     wait("multipart POST submitted in a new tab", &mut app, &mut frame,
         &|a| a.tab_summary().len() == 3 && a.active_title() == format!("echo multipart q=a b [same-origin {} {base}formmp]", base.trim_end_matches('/')));
+
+    // A body too big for one CDP message opens on the opener's thread, and the opener stays.
+    app.open_url_in_active(&format!("{base}formbig"));
+    wait("big form page shown", &mut app, &mut frame, &|a| a.active_title() == "formbig" && a.active_has_picture());
+    frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
+    frame(&mut app, vec![button(false)]);
+    wait("13 MiB multipart POST submitted in a new tab", &mut app, &mut frame,
+        &|a| a.tab_summary().len() == 4 && a.active_title() == format!("echo multipart 13 MiB [same-origin {} {base}formbig]", base.trim_end_matches('/')));
 }

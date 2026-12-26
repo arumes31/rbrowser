@@ -167,6 +167,15 @@ Every change is marked with an `rbrowser:` comment.
   opener's URL (`__initiator`), and `Page::navigate_from_document_request_by` sends the request
   as the opener's. shortcut: a GET window still sends no Referer, until popups know about
   noreferrer.
+  A body over 8 MiB still opens on the opener's thread: as base64 in `Page.windowOpen` it would
+  pass the 16 MiB WebSocket frame limit and end the opener's connection.
+- **Form controls by name** (`bootstrap.js`, after `HTMLFormElement`): `form.email`, `form[0]` and
+  `this.form.q` were undefined, so scripts that fill or read a form that way threw. A proxy between
+  `HTMLFormElement.prototype` and `Element.prototype` now answers keys no member has from
+  `form.elements` (several controls of one name give a collection with a radio `value`).
+  shortcut: members win over control names (Chrome lets `<input name=submit>` shadow `submit`),
+  `in` does not see names, and past names, `img` elements and names starting with `_` are not
+  looked up. `document.<form name>` is still missing.
 - **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
   `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
   always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no

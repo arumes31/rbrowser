@@ -2039,8 +2039,11 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
             }
             // A window its opener cannot reach needs no link, so the embedder opens it as a tab of
             // its own and submits a form POST there with these Page.navigate parameters.
+            // A body past 8 MiB stays here too: as base64 in a WebSocket message it would pass the
+            // 16 MiB frame limit and end the opener's connection.
             // shortcut: windows of private contexts still open here.
-            if ctx.noopener_windows_as_events && popup.token == 0 && page.context.id == ctx.default_context.id {
+            let small = popup.post.as_ref().is_none_or(|(body, _)| body.len() <= 8 << 20);
+            if ctx.noopener_windows_as_events && popup.token == 0 && small && page.context.id == ctx.default_context.id {
                 let mut event = json!({ "url": popup.url, "windowName": "", "windowFeatures": ["noopener"], "userGesture": true });
                 for key in ["__method", "__body", "__bodyBase64", "__contentType", "__initiator"] {
                     if let Some(value) = params.get(key) {
