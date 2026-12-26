@@ -27660,8 +27660,10 @@ mod tests {
                     let scheme = "none";
                     try { navigator.sendBeacon("ftp://example.com/"); } catch (e) { scheme = e.name; }
                     const oversized = navigator.sendBeacon("/big", "x".repeat(70000));
+                    const form = new FormData(); form.append("f", "x".repeat(70000));
+                    const oversizedForm = navigator.sendBeacon("/big-form", form);
                     await new Promise(resolve => setTimeout(resolve, 300));
-                    return { sent, scheme, oversized, length: navigator.sendBeacon.length };
+                    return { sent, scheme, oversized, oversizedForm, length: navigator.sendBeacon.length };
                 }"#,
                 None, &[], true, true,
             )
@@ -27671,6 +27673,7 @@ mod tests {
         assert_eq!(value["sent"], true, "{value}");
         assert_eq!(value["scheme"], "TypeError", "{value}");
         assert_eq!(value["oversized"], false, "{value}");
+        assert_eq!(value["oversizedForm"], false, "{value}");
         assert_eq!(value["length"], 1, "{value}");
         let request = received.recv_timeout(std::time::Duration::from_secs(5)).expect("beacon arrived");
         assert!(request.starts_with("POST /beacon?x=1 "), "{request}");

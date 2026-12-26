@@ -270,7 +270,7 @@ Every change is marked with an `rbrowser:` comment.
 - **`navigator.sendBeacon` sends** (`bootstrap.js`, `ops.rs` destination `Ping`): it returned
   `true` and sent nothing. It now POSTs through the page fetch path (cookies included, interception
   and the ad blocker see it as `Ping`), refuses non-HTTP(S) URLs with a `TypeError` and returns
-  `false` above 64 KiB, as Chrome does.
+  `false` above 64 KiB, as Chrome does; a FormData body is measured as the multipart body it is sent as.
 - **Custom properties declared on every element** (`css.rs` `apply_internal`,
   `record_custom_property_source`, `DeclarationStreamFlags::only_custom_properties`): design systems
   declare hundreds of `--x: initial` / `--x: var(--y)` on `:root,:where(:root *)`, so each element

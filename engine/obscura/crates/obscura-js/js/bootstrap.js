@@ -9618,8 +9618,8 @@ globalThis.navigator = {
     if (data == null) size = 0;
     else if (typeof Blob === 'function' && data instanceof Blob) size = data.size;
     else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) size = data.byteLength;
-    // shortcut: FormData is not measured, so an oversized form beacon is sent; measure it if a page relies on false.
-    else if (typeof FormData === 'function' && data instanceof FormData) size = 0;
+    // A form is measured as the multipart body it is sent as.
+    else if (typeof FormData === 'function' && data instanceof FormData) size = _formDataToMultipart(data).body.length;
     else size = new TextEncoder().encode(String(data)).length;
     if (size > 65536) return false;
     const type = typeof Blob === 'function' && data instanceof Blob ? String(data.type || '').toLowerCase() : '';
