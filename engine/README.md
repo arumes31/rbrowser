@@ -904,3 +904,10 @@ Every change is marked with an `rbrowser:` comment.
   calc resolver against the final containing block instead of prematurely falling back to
   `viewport.1`. Fixes YouTube's comment `.threadline` (`height: calc(100% - 40px); bottom: 0`),
   which drew `760px` vertical lines up across the description card and video player.
+- **Button and growable flex intrinsic widths** (`obscura-render/src/dom.rs`):
+  `defer_cyclic_flex_inline_sizes` treated `<button style="width: 100%">` as a zero-width
+  replaced element (collapsing Twitch's cookie-banner `Accept`/`Customize`/`Reject` to `8px`);
+  `native_button_intrinsic_content` skipped horizontal padding/border/margin on auto-width
+  descendants (clipping `Log In`/`Sign Up` by `28px`); and `definite_row_flex_intrinsic_width`
+  summed `flex-basis` for `flex-grow > 0` children (collapsing `Recommended For You` to `20px`).
+  All three now match Chrome (`sw === cw` on every Twitch directory button).

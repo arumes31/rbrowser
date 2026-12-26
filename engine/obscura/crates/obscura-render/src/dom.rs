@@ -192,6 +192,17 @@ fn native_button_intrinsic_content(
             }
         }
 
+        // rbrowser: auto-width descendants inside a <button> contribute their own
+        // horizontal padding, border, and positive margins to the button's intrinsic width.
+        if let Some(style) = style {
+            content.atomic_width += style.padding.left
+                + style.padding.right
+                + style.border.left
+                + style.border.right
+                + style.margin.left.max(0.0)
+                + style.margin.right.max(0.0);
+        }
+
         for child in rendered_children(tree, id) {
             walk(tree, child, styles, font_size, content);
         }
@@ -13919,6 +13930,11 @@ fn definite_row_flex_intrinsic_width(
         {
             return None;
         }
+        // rbrowser: a growable flex item (e.g. `flex: 1`, basis 0px) contributes its content
+        // max-content size, not just its flex-basis; let Taffy's intrinsic pass measure it.
+        if child_style.flex_grow.unwrap_or(0.0) > 0.0 {
+            return None;
+        }
         let basis = if let Some(calc) = &child_style.flex_basis_calc {
             calc.fixed_flex_basis()?
         } else {
@@ -14074,6 +14090,14 @@ fn defer_cyclic_flex_inline_sizes(
             && matches!(source, DeferredCyclicInlineSource::Percent(_)))
         .then(|| definite_row_flex_intrinsic_width(tree, id, styles))
         .flatten();
+        // rbrowser: <button> is a container whose children determine its intrinsic width,
+        // not a zero-width replaced element; treat a deferred percentage width as auto.
+        let is_button = tree
+            .with_node(id, |node| {
+                node.as_element()
+                    .is_some_and(|element| element.local.as_ref() == "button")
+            })
+            .unwrap_or(false);
         if let Some(style) = styles.get_mut(&id) {
             // A cyclic percentage preferred size uses the container's
             // max-content contribution. Preserve that contribution for a
@@ -14085,7 +14109,7 @@ fn defer_cyclic_flex_inline_sizes(
                 0 => style.width = if definite_row_width.is_some()
                     || (style.is_table_box && style.table_layout_fixed)
                     || style.replaced_intrinsic.is_some() || style.has_replaced_sizing
-                    || (style.is_replaced_box && !(style.intrinsic_size.is_some()
+                    || (style.is_replaced_box && !is_button && !(style.intrinsic_size.is_some()
                         && tree.with_node(id, native_control_percentage_uses_intrinsic).unwrap_or(false)))
                 {
                     intrinsic
@@ -25995,5 +26019,55 @@ mod tests {
         assert_eq!(rect("short_tl").height, 0.0, "short_tl={:?}", rect("short_tl"));
         assert_eq!(rect("vp_abs").height, 760.0, "vp_abs={:?}", rect("vp_abs"));
         assert_eq!(rect("flex_abs").height, 100.0, "flex_abs={:?}", rect("flex_abs"));
+    }
+
+    #[test]
+    fn button_intrinsic_width_counts_descendant_edges_and_deferred_percent_width() {
+        let tree = parse_html(
+            r#"<style>
+                html, body { margin: 0; font: 600 14px Arial, sans-serif }
+            </style>
+            <div style="display:flex;width:1248px" id="banner">
+              <div style="flex:1">Twitch uses personal data collected on our services, such as page visits, through cookies and other device identifiers to generate personalized content, remember preferences, analyze usage to improve products, and measure the effectiveness of campaigns to acquire new users.</div>
+              <div style="display:flex;flex-direction:column;margin-top:8px" id="fOwcYy">
+                <div style="margin-left:8px;margin-bottom:8px;width:100%" id="dCxNBn">
+                  <div>
+                    <button id="bAcc" style="display:inline-flex;width:100%;overflow:hidden;padding:0;border:0;white-space:nowrap">
+                      <div style="display:flex;padding:0 8px"><div style="display:flex;padding:0 6px"><div style="padding:0 8px">Accept</div></div></div>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div>
+              <button id="bLog" style="display:inline-flex;overflow:hidden;padding:0;border:0;white-space:nowrap">
+                <div style="display:flex;padding:0 8px"><div style="display:flex;padding:0 6px">Log In</div></div>
+              </button>
+              <button id="bLogBare" style="display:inline-flex;padding:0;border:0;white-space:nowrap">Log In</button>
+            </div>
+            <div style="display:flex;width:992px;justify-content:flex-end">
+              <div style="display:flex;align-items:center" id="kBZhWz">
+                <span style="white-space:nowrap">Sort by</span>
+                <div><div>
+                  <button id="bSort" style="display:inline-flex;width:100%;padding:0 0 0 12px;overflow:hidden;border:0;white-space:nowrap;font-weight:400">
+                    <div style="display:flex;flex:1">Recommended For You</div>
+                    <div style="width:20px;height:20px"></div>
+                  </button>
+                </div></div>
+              </div>
+            </div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert!(rect("bAcc").width > 75.0, "bAcc={:?}", rect("bAcc"));
+        assert!(rect("fOwcYy").width > 75.0, "fOwcYy={:?}", rect("fOwcYy"));
+        assert!(
+            (rect("bLog").width - (rect("bLogBare").width + 28.0)).abs() <= 1.0,
+            "bLog={:?} bLogBare={:?}",
+            rect("bLog"),
+            rect("bLogBare")
+        );
+        assert!(rect("bSort").width > 120.0, "bSort={:?}", rect("bSort"));
     }
 }
