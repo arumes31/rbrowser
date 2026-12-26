@@ -5494,6 +5494,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_new_window_submits_a_multipart_form_post_as_a_post() {
+        use base64::Engine as _;
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/echo", http.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut stream, _) = http.accept().unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data).to_string();
+                let Some(end) = text.find("\r\n\r\n") else { if n == 0 { break } else { continue } };
+                let length = text.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                if n == 0 || data.len() >= end + 4 + length { break; }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&data).to_string());
+        });
+        let body = "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\na b\r\n--b--\r\n";
+        let mut ctx = crate::dispatch::CdpContext::new();
+        // What take_live_pending_popups sends for a multipart form with target=_blank.
+        crate::domains::target::handle("createTarget", &json!({ "url": url, "__method": "POST",
+            "__bodyBase64": super::BASE64.encode(body), "__contentType": "multipart/form-data; boundary=b" }), &mut ctx, &None).await.unwrap();
+        let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /echo "), "{request}");
+        assert!(request.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=b\r\n"), "{request}");
+        assert!(request.ends_with(body), "{request}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn autonomous_pages_do_not_wait_for_another_pages_distant_timer() {
         let mut ctx = crate::dispatch::CdpContext::new();
         let mut idle_pages = Default::default();
