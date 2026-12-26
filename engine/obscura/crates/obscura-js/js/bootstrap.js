@@ -2249,9 +2249,9 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
-  event.target = target;
-  event.currentTarget = target;
-  event.eventPhase = 2;
+  _setEventField(event, 'target', target);
+  _setEventField(event, 'currentTarget', target);
+  _setEventField(event, 'eventPhase', 2);
   try {
     // Other EventTargets register their IDL handlers in the listener list.
     const eventHandler = target === globalThis ? _nativeEventHandler(target, 'on' + event.type) : null;
@@ -2284,8 +2284,8 @@ function _eventTargetDispatch(target, event, authorDispatch = false) {
     }
     return !event.defaultPrevented;
   } finally {
-    event.currentTarget = null;
-    event.eventPhase = 0;
+    _setEventField(event, 'currentTarget', null);
+    _setEventField(event, 'eventPhase', 0);
     event._dispatching = false;
   }
 }
@@ -2319,8 +2319,8 @@ function _domEventInvoke(target, event, capture, phase, inShadowTree) {
 }
 
 function _domEventInvokeHandlers(target, event, capture, phase) {
-  event.currentTarget = target;
-  event.eventPhase = phase;
+  _setEventField(event, 'currentTarget', target);
+  _setEventField(event, 'eventPhase', phase);
 
   // Content attributes and IDL event handlers participate in the non-capture
   // listener group. Keep their existing position ahead of listeners installed
@@ -2359,6 +2359,15 @@ function _domEventInvokeHandlers(target, event, capture, phase) {
 // and left eventPhase at NONE. Delegated framework handlers depend on capture
 // running before target/bubble listeners, so build the path once and dispatch
 // each phase explicitly.
+// rbrowser: dispatch writes target, currentTarget and eventPhase through the engine's own setters.
+// ShadyDOM (YouTube) gives each event it sees a prototype with a getter-only target, so the plain
+// store between listeners threw "Cannot set property target ... which has only a getter".
+const _eventFieldSetters = new Map();
+let _eventPrototype = null;
+function _setEventField(event, key, value) {
+  const set = _eventPrototype && _eventPrototype.isPrototypeOf(event) ? _eventFieldSetters.get(key) : undefined;
+  if (set) set.call(event, value); else event[key] = value;
+}
 function _domEventDispatch(target, event, authorDispatch = false) {
   if (!event || typeof event.type === "undefined") {
     throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
@@ -2374,7 +2383,7 @@ function _domEventDispatch(target, event, authorDispatch = false) {
   event._dispatching = true;
   event._propagationStopped = false;
   event._immediatePropagationStopped = false;
-  event.target = target;
+  _setEventField(event, 'target', target);
   const path = [];
   let retargets = null;
   let retarget = target;
@@ -2406,13 +2415,13 @@ function _domEventDispatch(target, event, authorDispatch = false) {
 
   try {
     for (let index = path.length - 1; index >= 0; index--) {
-      if (retargets) event.target = retargets[index];
+      if (retargets) _setEventField(event, 'target', retargets[index]);
       _domEventInvoke(path[index], event, true, 1, index <= lastShadowIndex);
       if (event._propagationStopped) break;
     }
 
     if (!event._propagationStopped) {
-      event.target = target;
+      _setEventField(event, 'target', target);
       _domEventInvoke(target, event, true, 2, lastShadowIndex >= 0);
       if (!event._immediatePropagationStopped) {
         _domEventInvoke(target, event, false, 2, lastShadowIndex >= 0);
@@ -2421,16 +2430,16 @@ function _domEventDispatch(target, event, authorDispatch = false) {
 
     if (event.bubbles && !event._propagationStopped) {
       for (let index = 0; index < path.length; index++) {
-        if (retargets) event.target = retargets[index];
+        if (retargets) _setEventField(event, 'target', retargets[index]);
         _domEventInvoke(path[index], event, false, 3, index <= lastShadowIndex);
         if (event._propagationStopped) break;
       }
     }
     return !event.defaultPrevented;
   } finally {
-    event.target = retargets ? retarget : target;
-    event.currentTarget = null;
-    event.eventPhase = 0;
+    _setEventField(event, 'target', retargets ? retarget : target);
+    _setEventField(event, 'currentTarget', null);
+    _setEventField(event, 'eventPhase', 0);
     event._dispatching = false;
     _eventComposedPaths.delete(event);
   }
@@ -2658,6 +2667,26 @@ function _pushCustomElementTree(el, found) {
     const nested = _definedCustomElementsIn(shadow, false);
     if (nested) for (const inner of nested) found.push(inner);
   }
+}
+// rbrowser: cloneNode and importNode upgrade the copy's defined custom elements before returning, as
+// Chrome's CEReactions do. Polymer stamps templates with importNode and then sets bound properties;
+// on elements not yet upgraded they became own data properties that shadowed the component's
+// accessors (YouTube's titles and consent dialog stayed empty). Copies in template contents or in
+// another document stay un-upgraded, as in Chrome.
+function _upgradeDefinedIn(root) {
+  const elements = root && _definedCustomElementsIn(root, true);
+  if (!elements) return;
+  const registry = globalThis.customElements;
+  for (const el of elements) {
+    if (!el.__customUpgraded) registry._upgradeElement(el, registry._registry.get(el.localName));
+  }
+}
+function _upgradeClonedTree(source, clone) {
+  if (!clone || !globalThis.customElements?._registry?.size) return clone;
+  let root = source;
+  for (let parent = root.parentNode; parent; parent = parent.parentNode) root = parent;
+  if (!root._templateContents && _nodeDocumentOf(source) === globalThis.document) _upgradeDefinedIn(clone);
+  return clone;
 }
 // Upgrades or connects the defined elements of a subtree that just became
 // connected, in tree order.
@@ -3333,7 +3362,7 @@ class Node {
       return clone;
     }
     if (t === 1) {
-      return _wrap(+_dom("clone_node", this._nid, deep ? "true" : "false"));
+      return _upgradeClonedTree(this, _wrap(+_dom("clone_node", this._nid, deep ? "true" : "false")));
     }
     // Clone structurally via real DOM nodes rather than round-tripping through a
     // throwaway <div>.innerHTML: the fragment parser discards elements that are
@@ -4707,7 +4736,11 @@ class Element extends Node {
       if (nid >= 0) {
         // Cache by node id so `.content` keeps a stable identity across reads;
         // frameworks stash the fragment and compare it later.
-        if (!_cache.has(nid)) _cache.set(nid, new DocumentFragment(nid));
+        if (!_cache.has(nid)) {
+          const fragment = new DocumentFragment(nid);
+          fragment._templateContents = true;
+          _cache.set(nid, fragment);
+        }
         const content = _cache.get(nid);
         content._fragmentContext = 'template';
         return content;
@@ -7807,7 +7840,7 @@ class DocumentFragment extends Node {
     const nid = +_dom("clone_node", this._nid, deep ? "true" : "false");
     const frag = new DocumentFragment(nid);
     _cache.set(nid, frag);
-    return frag;
+    return _upgradeClonedTree(this, frag);
   }
 }
 
@@ -22656,6 +22689,7 @@ if (typeof Document !== 'undefined' && !Document.prototype.importNode) {
       throw new DOMException("Failed to execute 'importNode' on 'Document': The node provided is a document, which may not be imported.", "NotSupportedError");
     }
     const clone = node.cloneNode(!!deep);
+    if (this === globalThis.document) _upgradeDefinedIn(clone);
     return _stampNodeDocument(clone, this);
   };
 }
@@ -23833,6 +23867,8 @@ if (typeof globalThis.WebKitMutationObserver !== 'function') globalThis.WebKitMu
     expose(Request, { url: 0, method: 0, headers: 0, body: 0, mode: 0, credentials: 0, redirect: 0, referrer: 0, signal: 0, cache: 0 });
     expose(Response, { status: 0, statusText: 0, ok: 0, headers: 0, type: 0, url: 0, redirected: 0 });
     expose(Attr, { name: 0, localName: 0, namespaceURI: 0, prefix: 0, ownerElement: 0, specified: 0 });
+    _eventPrototype = Event.prototype;
+    for (const k of ['target', 'currentTarget', 'eventPhase']) _eventFieldSetters.set(k, Object.getOwnPropertyDescriptor(Event.prototype, k)?.set);
   } finally {
     if (perf) Object.defineProperty(globalThis, 'performance', perf); else delete globalThis.performance;
   }
@@ -23933,6 +23969,42 @@ for (const target of [Document.prototype, globalThis]) {
     } }, name).set;
     _markNative(set);
     Object.defineProperty(Element.prototype, name, { ...d, set });
+  }
+})();
+
+// rbrowser: those tag-specific members (text, value, src, href, disabled, type, name, ...) move off
+// Element.prototype onto a prototype that only the named HTML interfaces inherit. Custom, unknown,
+// plain HTMLElement and SVG elements (bare Element or SVGElement here) have none of them in Chrome:
+// polymer-resin decides whether a binding is a built-in property with `name in
+// document.createElement("polyresinuncustomized")`, found text there, had no contract for it and
+// replaced every yt-formatted-string text on YouTube with "zClosurez" (empty titles and dialogs).
+// Elements of the named interfaces see the same members as before. shortcut: that prototype sits
+// where Chrome has HTMLElement.prototype, which is Element.prototype here.
+(function _tagMembersOffBareElements() {
+  const names = ('accept acceptCharset action add async charset checkValidity checked close closedBy content '
+    + 'contentDocument contentWindow control crossOrigin defaultChecked defer disabled download elements encoding '
+    + 'enctype files href hreflang htmlFor indeterminate integrity label labels max method min name noModule '
+    + 'noValidate open options ping placeholder referrerPolicy rel relList reportValidity requestClose '
+    + 'requestSubmit reset returnValue sandbox select selected selectedIndex selectionDirection selectionEnd '
+    + 'selectionStart setCustomValidity setRangeText setSelectionRange show showModal sizes src step stepDown '
+    + 'stepUp submit target text type validationMessage validity value valueAsDate valueAsNumber willValidate').split(' ');
+  const EP = Element.prototype;
+  const tagMembers = Object.create(EP);
+  for (const name of names) {
+    const d = Object.getOwnPropertyDescriptor(EP, name);
+    if (!d) continue;
+    Object.defineProperty(tagMembers, name, d);
+    delete EP[name];
+  }
+  for (const key of Object.getOwnPropertyNames(globalThis)) {
+    if (!/^HTML\w*Element$/.test(key) || key === 'HTMLElement' || key === 'HTMLUnknownElement') continue;
+    const C = Object.getOwnPropertyDescriptor(globalThis, key)?.value;
+    if (typeof C !== 'function' || !C.prototype || C.prototype === EP) continue;
+    for (let p = C.prototype; p; p = Object.getPrototypeOf(p)) {
+      const next = Object.getPrototypeOf(p);
+      if (next === tagMembers) break;
+      if (next === EP) { Object.setPrototypeOf(p, tagMembers); break; }
+    }
   }
 })();
 

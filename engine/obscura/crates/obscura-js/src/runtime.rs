@@ -23019,6 +23019,58 @@ mod tests {
         assert_eq!(v, serde_json::json!("a|5|e|true|0|true|0"));
     }
 
+    /// Custom, unknown and plain HTMLElement elements lack the tag-specific members, as in Chrome
+    /// (polymer-resin tests `name in` an unknown element to classify a binding); named elements keep them.
+    #[test]
+    fn bare_elements_lack_tag_specific_members() {
+        let mut rt = setup_runtime("<x-card id=c></x-card><abbr id=a></abbr><input id=i value=v><a id=l href=/x>t</a>");
+        let v = rt.evaluate(r#"(function(){ const u = document.createElement("polyresinuncustomized"), c = document.getElementById("c");
+            const bare = ["text", "value", "src", "href", "disabled", "type", "name", "options", "labels"].filter((k) => k in u || k in c || k in document.getElementById("a"));
+            const generic = ["hidden", "title", "click", "focus", "dir", "tabIndex", "innerText", "id", "className", "slot"].filter((k) => !(k in u));
+            c.text = "hi"; const i = document.getElementById("i"), l = document.getElementById("l");
+            const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            return [bare.join(","), generic.join(","), c.text, i.value, "value" in i, l.text, l.pathname, "text" in document.createElement("div"),
+                typeof svg.getBBox, "value" in svg].join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("||hi|v|true|t|/x|true|function|false"));
+    }
+
+    /// cloneNode and importNode upgrade defined custom elements in the copy before returning, as in
+    /// Chrome, so properties set right after (Polymer bindings) reach the component's accessors.
+    #[test]
+    fn clones_upgrade_defined_custom_elements_before_returning() {
+        let mut rt = setup_runtime("<template id=t><div><x-a></x-a></div></template><div id=d><x-a></x-a></div>");
+        let v = rt.evaluate(r#"(function(){ class A extends HTMLElement { set text(v) { this._t = "set:" + v; } get text() { return this._t; } }
+            customElements.define("x-a", A); const t = document.getElementById("t"), r = [];
+            const imp = document.importNode(t.content, true).querySelector("x-a"); imp.text = "1";
+            r.push(imp instanceof A, imp.text, Object.keys(imp).includes("text"));
+            r.push(t.content.cloneNode(true).querySelector("x-a") instanceof A);
+            r.push(document.getElementById("d").cloneNode(true).firstChild instanceof A);
+            r.push(document.importNode(document.createElement("x-a"), false) instanceof A);
+            const d = document.createElement("div"); d.innerHTML = "<x-a></x-a>"; r.push(d.firstChild instanceof A);
+            r.push(new DOMParser().parseFromString("<x-a></x-a>", "text/html").body.firstChild.cloneNode() instanceof A);
+            return r.join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("true|set:1|false|false|true|true|false|false"));
+    }
+
+    /// ShadyDOM gives an event a prototype whose target getter has no setter; dispatch must still
+    /// move the event on (it threw on the next store of target).
+    #[test]
+    fn dispatch_survives_an_event_prototype_with_a_getter_only_target() {
+        let mut rt = setup_runtime("<div id=p><span id=c></span></div>");
+        let v = rt.evaluate(r#"(function(){ "use strict"; const real = Object.getOwnPropertyDescriptor(Event.prototype, "target").get;
+            const seen = []; const c = document.getElementById("c"), p = document.getElementById("p");
+            c.addEventListener("x", (e) => { const proto = Object.create(Object.getPrototypeOf(e));
+                Object.defineProperty(proto, "target", { get() { return real.call(this); }, configurable: true });
+                Object.setPrototypeOf(e, proto); seen.push(e.target.id); });
+            p.addEventListener("x", (e) => seen.push(e.target.id + ":" + e.currentTarget.id + ":" + e.eventPhase));
+            let err = "none"; try { c.dispatchEvent(new Event("x", { bubbles: true })); } catch (e) { err = String(e); }
+            const f = document.createElement("input"); document.body.appendChild(f);
+            f.addEventListener("focus", (e) => { Object.setPrototypeOf(e, Object.create(Object.getPrototypeOf(e), { target: { get() { return real.call(this); } } })); });
+            try { f.focus(); document.body.focus(); f.focus(); } catch (e) { err += String(e); }
+            return [seen.join(","), err].join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("c,c:p:3|none"));
+    }
+
     /// ShadyDOM replaces window.ShadowRoot with a DocumentFragment subclass; its roots are plain
     /// fragments and must still insert like one (YouTube's ytd-app stamped nothing).
     #[test]

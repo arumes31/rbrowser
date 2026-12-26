@@ -193,6 +193,22 @@ Every change is marked with an `rbrowser:` comment.
   `validationMessage`) threw on assignment in strict code where Chrome makes an own property
   (Polymer binds `labels` on a custom element); other elements now get the own property.
   shortcut: `classList` and `outerHTML` still have no setter.
+- **YouTube's text and consent dialog** (`bootstrap.js`): with the shell up, every Polymer-bound
+  text (video title, channel, the EU consent dialog) stayed empty. Three faults:
+  - polymer-resin classifies a binding on a custom element with `name in
+    document.createElement("polyresinuncustomized")`; the engine's shared Element prototype had
+    `text`, `value`, `src` and 80 more tag-specific members, so resin found no contract and wrote
+    `"zClosurez"`. Those members now sit on a prototype only the named HTML interfaces inherit;
+    custom, unknown, plain HTMLElement and SVG elements lack them, as in Chrome.
+  - `cloneNode` and `importNode` did not upgrade defined custom elements before returning, so
+    Polymer's bindings after stamping became own data properties that shadowed the components'
+    accessors. They now upgrade like Chrome's CEReactions (template contents and other documents
+    excepted).
+  - ShadyDOM gives events a prototype with a getter-only `target`; dispatch's store between
+    listeners threw. Dispatch writes `target`/`currentTarget`/`eventPhase` through the engine's
+    setters.
+  shortcut: the tag-member prototype sits where Chrome has HTMLElement.prototype (Element.prototype
+  here), so `Object.getPrototypeOf(HTMLDivElement.prototype) === HTMLElement.prototype` is false.
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`
