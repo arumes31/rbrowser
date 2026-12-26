@@ -23107,6 +23107,68 @@ mod tests {
         assert_eq!(v, serde_json::json!("multipart/form-data|multipart/form-data|true|utf-8|undefined|true|1|inner|c|2|true|2|true|1|z|1|0|0|rtl||rtl|off|true"));
     }
 
+    #[test]
+    fn element_class_list_and_outer_html_setters_match_spec() {
+        let mut rt = setup_runtime(r#"<div id="p"><span id="a">old</span></div>"#);
+        let v = rt
+            .evaluate(
+                r#"(function () {
+                    const d = document.createElement('div');
+                    d.classList = 'x y';
+                    const cl1 = d.getAttribute('class');
+                    d.classList = null;
+                    const clNull = d.getAttribute('class');
+                    d.classList = undefined;
+                    const clUndef = d.getAttribute('class');
+                    d.classList = '';
+                    const clEmpty = d.getAttribute('class') + ':' + d.hasAttribute('class');
+
+                    const p = document.getElementById('p');
+                    document.getElementById('a').outerHTML = '<b>1</b><i>2</i>';
+                    const p1 = p.innerHTML;
+                    p.firstChild.outerHTML = null;
+                    const pNull = p.innerHTML;
+                    p.firstChild.outerHTML = undefined;
+                    const pUndef = p.innerHTML;
+
+                    const tr = document.createElement('tr');
+                    const td = document.createElement('td');
+                    tr.appendChild(td);
+                    td.outerHTML = '<td>c1</td><td>c2</td>';
+                    const trHtml = tr.innerHTML;
+
+                    const frag = document.createDocumentFragment();
+                    const fc = document.createElement('span');
+                    frag.appendChild(fc);
+                    fc.outerHTML = '<em>ok</em>';
+                    const fragHtml = frag.firstChild ? frag.firstChild.outerHTML : 'none';
+
+                    const det = document.createElement('span');
+                    det.outerHTML = '<b>ignored</b>';
+                    const detHtml = det.outerHTML;
+
+                    let docErr = 'noerr';
+                    try { document.documentElement.outerHTML = '<div></div>'; }
+                    catch (e) { docErr = e.name; }
+
+                    return JSON.stringify({ cl1, clNull, clUndef, clEmpty, p1, pNull, pUndef, trHtml, fragHtml, detHtml, docErr });
+                })()"#,
+            )
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(v.as_str().unwrap()).unwrap();
+        assert_eq!(parsed["cl1"], "x y");
+        assert_eq!(parsed["clNull"], "null");
+        assert_eq!(parsed["clUndef"], "undefined");
+        assert_eq!(parsed["clEmpty"], ":true");
+        assert_eq!(parsed["p1"], "<b>1</b><i>2</i>");
+        assert_eq!(parsed["pNull"], "<i>2</i>");
+        assert_eq!(parsed["pUndef"], "undefined");
+        assert_eq!(parsed["trHtml"], "<td>c1</td><td>c2</td>");
+        assert_eq!(parsed["fragHtml"], "<em>ok</em>");
+        assert_eq!(parsed["detHtml"], "<span></span>");
+        assert_eq!(parsed["docErr"], "NoModificationAllowedError");
+    }
+
     /// Regression for #105: `Element.prepend` must actually insert at the
     /// start, not silently no-op.
     #[test]

@@ -890,3 +890,10 @@ Every change is marked with an `rbrowser:` comment.
   their computed position) and their shaped text in the `ifc_items.whole` finalize pass
   (overriding `vertical-align`), matching Chrome (YouTube's search magnifier moved from `y=9`
   to `y=16` inside the `40px` button at `y=8`).
+- **`classList` and `outerHTML` setters** (`obscura-js/js/bootstrap.js`): added
+  `[PutForwards=value]` `set classList(v)` and HTML-spec `set outerHTML(v)` (no-op when
+  detached, `NoModificationAllowedError` under a `Document`, `[LegacyNullToEmptyString]`
+  fragment replacement via `_parseHTMLFragment`).
+- **Windows HTTP test fixture fix** (`obscura-js/src/ops.rs`): `serve_body_once` now drains
+  incoming request headers before writing and shutting down, preventing Winsock TCP RST
+  (`WSAECONNABORTED` / OS error 10053) in `read_body_capped_reads_body_within_cap`.

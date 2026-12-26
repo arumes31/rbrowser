@@ -4708,6 +4708,20 @@ class Element extends Node {
     _connectCustomElements(this, false);
   }
   get outerHTML() { return _domParse("outer_html", this._nid) ?? ""; }
+  // rbrowser: Element.prototype.outerHTML setter per HTML spec ([LegacyNullToEmptyString]).
+  set outerHTML(v) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    if (parent.nodeType === 9) {
+      throw new DOMException(
+        "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document', which is not an element node.",
+        "NoModificationAllowedError"
+      );
+    }
+    const html = v === null ? '' : String(v);
+    for (const n of _parseHTMLFragment(html, parent)) parent.insertBefore(n, this);
+    parent.removeChild(this);
+  }
   get innerText() {
     if (!this.isConnected
         || typeof __obscuraCore.ops.op_computed_style !== 'function'
@@ -4768,6 +4782,8 @@ class Element extends Node {
     if (!this._classList) _slot(this, "_classList", new DOMTokenList(this, "class"));
     return this._classList;
   }
+  // rbrowser: [PutForwards=value] setter for Element.prototype.classList.
+  set classList(v) { this.classList.value = v; }
   get relList() {
     const ns = this.namespaceURI, ln = this.localName;
     const ok = (ns === "http://www.w3.org/2000/svg" && ln === "a") ||
