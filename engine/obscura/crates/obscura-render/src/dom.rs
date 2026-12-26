@@ -4187,6 +4187,17 @@ fn retained_style_plan(
         }
     }
     let mut has_animation_damage = false;
+    // rbrowser: native controls keep a size measured from their label text in the style; a loaded
+    // font (resource damage) changes it, so they are restyled.
+    if mutations.iter().any(|mutation| matches!(mutation, RetainedStyleMutation::Resource)) {
+        for node in tree.descendants(tree.document()) {
+            let control = tree.with_node(node, |node| node.as_element().is_some_and(|element|
+                matches!(element.local.as_ref(), "button" | "input" | "select" | "textarea"))).unwrap_or(false);
+            if control {
+                add_style_subtree(tree, node, &mut dirty);
+            }
+        }
+    }
     for mutation in mutations {
         if matches!(mutation, RetainedStyleMutation::Resource | RetainedStyleMutation::Stylesheet) {
             continue;
@@ -24120,6 +24131,37 @@ mod tests {
     /// widths equal. Gating only the field access would leave an assertion
     /// that compiles and then fails.
     #[cfg(feature = "paint")]
+    #[test]
+    fn a_loaded_webfont_resizes_retained_native_controls() {
+        let tree = parse_html(r#"<style>body { font: 30px Fixture, sans-serif } select, button { font: inherit }</style>
+            <select id=pick><option>iiii iiii</option></select><button id=press>iiii iiii</button><p>other</p>"#);
+        let font = crate::inline::WebFont {
+            data: std::sync::Arc::new(include_bytes!("../assets/liberation-mono.ttf").to_vec()),
+            family: Some("Fixture".to_string()), weight: Some((400, 400)), italic: Some(false),
+        };
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut timeline = crate::AnimationTimelineState::default();
+        let (mut previous, _) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
+            &tree, (800.0, 300.0), &HashMap::new(), &[], None, Some(&mut cache), None, &[],
+            crate::CssMediaType::Screen, crate::AnimationSample::document(0.0), &mut timeline,
+        );
+        let retained = RetainedStyleMaps {
+            styles: std::mem::take(&mut previous.styles),
+            custom_properties: std::mem::take(&mut previous.custom_properties),
+        };
+        let fonts = [font];
+        let (incremental, _) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
+            &tree, (800.0, 300.0), &HashMap::new(), &fonts, None, Some(&mut cache), Some(retained),
+            &[RetainedStyleMutation::Resource], crate::CssMediaType::Screen,
+            crate::AnimationSample::document(0.0), &mut timeline,
+        );
+        let full = layout_dom_with_web_fonts(&tree, (800.0, 300.0), &HashMap::new(), &fonts);
+        for id in ["pick", "press"] {
+            let node = tree.get_element_by_id(id).unwrap();
+            assert_eq!(incremental.rects[&node], full.rects[&node], "{id}");
+        }
+    }
+
     #[test]
     fn a_button_label_is_measured_in_its_loaded_webfont() {
         let tree = parse_html(

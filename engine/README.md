@@ -676,6 +676,11 @@ Every change is marked with an `rbrowser:` comment.
   post-cascade pass treated it as reused and skipped its inherited direction, font size and other
   normalizations. Such elements now count as fresh. A full-layout oracle on developer.mozilla.org
   went from 36 differing boxes to none.
+- **Controls after a font load** (`dom.rs` `retained_style_plan`): buttons, inputs, selects and textareas
+  keep a size measured from their label text in the computed style. A resource-only flush (a web font
+  arriving) reused that style, so a select stayed at its fallback-font width (86 instead of 187 px in
+  the unit test). Resource damage now restyles native controls; the full-layout oracle on theverge.com
+  went from 38 differing boxes to none.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a
