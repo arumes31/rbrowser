@@ -974,3 +974,10 @@ Every change is marked with an `rbrowser:` comment.
   corner. Fixes The Verge's top-nav `/` separators overlapping `T`ech, `R`eviews, `S`cience,
   `E`ntertainment, `A`I, and `P`olicy. shortcut: `::before` on block hosts and block-level
   `::after` keep their border-box corner.
+- **Content-box wrapping width in `TextEngine::measure_taffy`**
+  (`obscura-render/src/inline.rs:2353`): `taffy::compute_leaf_layout` passes border-box
+  `known.width` during `RunMode::ComputeSize` while `available.width` already has padding,
+  border, and scrollbar insets subtracted (and min/max clamped). Preferring definite
+  `available.width` prevents padded/bordered flex and grid text leaves from under-measuring
+  their height against `finalize()` (fixes The Verge's `#onetrust-policy-text` bottom-line
+  clip under `#onetrust-policy { overflow-y: hidden }`).

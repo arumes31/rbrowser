@@ -2350,11 +2350,16 @@ impl TextEngine {
         }
         let min_content_query =
             known.width.is_none() && matches!(available.width, taffy::AvailableSpace::MinContent);
-        let width = known.width.or(match available.width {
-            taffy::AvailableSpace::Definite(width) => Some(width),
-            taffy::AvailableSpace::MinContent => Some(0.0),
-            taffy::AvailableSpace::MaxContent => None,
-        });
+        // rbrowser: taffy's compute_leaf_layout passes border-box `known.width` in
+        // RunMode::ComputeSize while `available.width` already has padding, border,
+        // and scrollbar insets subtracted (and min/max clamped). Prefer definite
+        // content-box `available.width` so padded/bordered text leaves in flex/grid
+        // containers measure at the exact width finalize() wraps to.
+        let width = match available.width {
+            taffy::AvailableSpace::Definite(width) => Some(width.max(0.0)),
+            taffy::AvailableSpace::MinContent => known.width.or(Some(0.0)),
+            taffy::AvailableSpace::MaxContent => known.width,
+        };
         let wrap = if min_content_query {
             self.items[idx].min_content_wrap
         } else {

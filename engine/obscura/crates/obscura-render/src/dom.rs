@@ -26357,4 +26357,36 @@ mod tests {
         assert!(rect("pdpd").width > 380.0, "pdpd={:?}", rect("pdpd"));
         assert_eq!(rect("pdpd").y, rect("pt").y, "pt={:?} pdpd={:?}", rect("pt"), rect("pdpd"));
     }
+
+    #[test]
+    fn padded_flex_text_leaf_height_matches_content_box_wrap() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            body { margin: 0; }
+            .col { display: flex; flex-direction: column; width: 200px; }
+            #t {
+                width: 100%;
+                padding-right: 60px;
+                border-right: 4px solid #000;
+                box-sizing: border-box;
+                font-size: 16px;
+                line-height: 20px;
+            }
+            #c {
+                width: 136px;
+                padding-right: 60px;
+                border-right: 4px solid #000;
+                box-sizing: content-box;
+                font-size: 16px;
+                line-height: 20px;
+            }
+            </style>
+            <div class="col"><div id="t">Alpha Beta Gamma Delta</div></div>
+            <div class="col"><div id="c">Alpha Beta Gamma Delta</div></div>"#,
+        );
+        let laid = layout_dom(&tree, (300.0, 200.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        assert!(rect("t").height >= 39.0, "border-box t={:?}", rect("t"));
+        assert!(rect("c").height >= 39.0, "content-box c={:?}", rect("c"));
+    }
 }
