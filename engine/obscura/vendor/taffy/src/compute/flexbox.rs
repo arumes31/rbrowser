@@ -1140,7 +1140,10 @@ fn determine_container_main_size(
 
                             // Else compute the min- or -max content size and apply the full formula for computing the
                             // min- or max- content contribution
-                            _ if item.is_scroll_container() => {
+                            // rbrowser: row flex containers use the item's intrinsic content contribution even when
+                            // overflow clips or scrolls (matching Chrome); only column flex containers collapse
+                            // scroll-container items to their flex-basis.
+                            _ if !constants.is_row && item.is_scroll_container() => {
                                 item.flex_basis + item.margin.main_axis_sum(constants.dir)
                             }
                             _ => {

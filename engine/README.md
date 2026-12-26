@@ -879,3 +879,8 @@ Every change is marked with an `rbrowser:` comment.
   non-200 or non `text/event-stream` answer. shortcut: a streamed body reaches network events,
   CDP response bodies and response callbacks only as what arrived before it was streamed
   (usually nothing); keeping a copy would hold endless streams in memory.
+- **Row flex scroll-container intrinsic main size** (vendored taffy `src/compute/flexbox.rs`):
+  `determine_container_main_size` collapsed every scroll-container flex item to `flex_basis`,
+  hiding YouTube's `#upload-info` channel name (`flex: 1; flex-basis: 1e-9px; overflow: hidden`
+  inside `fit-content` `#owner`). Matching Chrome, row flex containers now measure the item's
+  intrinsic content contribution; only column flex containers keep the `flex_basis` shortcut.

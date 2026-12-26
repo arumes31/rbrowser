@@ -25697,4 +25697,62 @@ mod tests {
         assert_eq!(laid.styles[&neg_id].padding.top, 0.0);
         assert!((laid.rects[&mixed_id].height - 40.0).abs() < 0.5, "{:?}", laid.rects[&mixed_id]);
     }
+
+    #[test]
+    fn row_flex_scroll_container_contributes_intrinsic_width_while_column_collapses() {
+        let tree = parse_html(
+            r#"<style>
+                html, body { margin: 0; font: 14px Arial, sans-serif }
+                #owner { display: flex; width: fit-content; max-width: 100% }
+                #vor { min-width: 0; display: flex; flex-direction: row }
+                #avatar { width: 40px; height: 40px; flex: none }
+                #ui {
+                    flex: 1;
+                    flex-basis: 0.000000001px;
+                    overflow: hidden;
+                    display: flex;
+                    flex-direction: column;
+                }
+                .nowrap { white-space: nowrap }
+                #clampedp { display: flex; width: fit-content; max-width: 120px }
+                #clampedc { flex: 1 1 0; overflow: hidden; white-space: nowrap }
+                #colp { display: flex; flex-direction: column; width: 200px }
+                #colc { flex: 1 1 10px; overflow: hidden }
+                #colvp { display: flex; flex-direction: column; width: 200px }
+                #colvc { flex: 1 1 10px; overflow: visible }
+            </style>
+            <div id="owner">
+                <div id="vor">
+                    <div id="avatar"></div>
+                    <div id="ui">
+                        <div class="nowrap">Blender</div>
+                        <div class="nowrap">1.26M subscribers</div>
+                    </div>
+                </div>
+            </div>
+            <div id="clampedp"><div id="clampedc">Super very long channel name that exceeds max width</div></div>
+            <div id="colp"><div id="colc">Blender</div></div>
+            <div id="colvp"><div id="colvc">Blender</div></div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 720.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        let ui = rect("ui");
+        let vor = rect("vor");
+        assert!(ui.width > 80.0, "ui={ui:?}");
+        assert!(vor.width >= ui.width + 39.0, "vor={vor:?} ui={ui:?}");
+
+        let clampedp = rect("clampedp");
+        let clampedc = rect("clampedc");
+        assert!((clampedp.width - 120.0).abs() <= 1.0, "clampedp={clampedp:?}");
+        assert!((clampedc.width - 120.0).abs() <= 1.0, "clampedc={clampedc:?}");
+
+        let colp = rect("colp");
+        let colc = rect("colc");
+        assert_eq!(colp.height, 10.0, "colp={colp:?}");
+        assert_eq!(colc.height, 10.0, "colc={colc:?}");
+
+        let colvp = rect("colvp");
+        assert!(colvp.height > 10.0, "colvp={colvp:?}");
+    }
 }
