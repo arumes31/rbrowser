@@ -4178,7 +4178,7 @@ pub(crate) struct GridCalcExpression {
 }
 
 impl GridCalcExpression {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
         if !(value.starts_with("calc(")
             || value.starts_with("min(")
@@ -4246,7 +4246,7 @@ impl GridCalcExpression {
         })
     }
 
-    fn set_context(&self, em_px: f32, rem_px: f32, vw: f32, vh: f32) {
+    pub(crate) fn set_context(&self, em_px: f32, rem_px: f32, vw: f32, vh: f32) {
         use std::sync::atomic::Ordering;
         // Viewport units are used values and must follow every new layout
         // viewport, including repeated calls through the public LayoutNode API.
@@ -4299,7 +4299,13 @@ pub(crate) fn set_grid_calc_context(
     vw: f32,
     vh: f32,
 ) {
-    for expression in style.grid_calc_expressions.iter().flatten().chain(style.flex_basis_calc.iter()) {
+    for expression in style
+        .grid_calc_expressions
+        .iter()
+        .flatten()
+        .chain(style.flex_basis_calc.iter())
+        .chain(style.abs_height_calc.iter().flatten())
+    {
         expression.set_context(em_px, rem_px, vw, vh);
     }
 }

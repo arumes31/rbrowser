@@ -6763,6 +6763,7 @@ fn layout_dom_once(
                     style.line_height = Some(crate::LineHeight::Px(pixels));
                 }
                 let cb_w = inh.cb_width;
+                style.abs_height_calc = [None, None, None];
                 for index in 0..6 {
                     let Some(expression) = style.size_expressions[index].as_deref() else {
                         continue;
@@ -6770,6 +6771,25 @@ fn layout_dom_once(
                     if index == 1 && inh.cb_height_deferred {
                         if let Some(percent) = crate::style::functional_percentage_factor(expression) {
                             style.height = crate::Dimension::Percent(percent);
+                            continue;
+                        }
+                    }
+                    // rbrowser: defer calc() height/min-height/max-height on abspos boxes
+                    // whose parent has auto height so Taffy resolves against the final CB.
+                    if matches!(index, 1 | 3 | 5)
+                        && matches!(style.position, Some(taffy::Position::Absolute))
+                        && !inh.cb_height_definite
+                        && expression.contains('%')
+                    {
+                        if let Some(calc) = crate::style::GridCalcExpression::parse(expression) {
+                            let calc = std::sync::Arc::new(calc);
+                            calc.set_context(em_px, root_fs, vw, vh);
+                            style.abs_height_calc[(index - 1) / 2] = Some(calc);
+                            match index {
+                                1 => style.height = crate::Dimension::Auto,
+                                3 => style.min_height = crate::Dimension::Auto,
+                                _ => style.max_height = crate::Dimension::Auto,
+                            }
                             continue;
                         }
                     }
@@ -6831,10 +6851,11 @@ fn layout_dom_once(
                 }
                 child_cb_height_deferred |= inh.cb_height_deferred
                     && matches!(style.height, crate::Dimension::Percent(_));
-                child_cb_height_definite = !child_cb_height_deferred && matches!(
-                    style.height,
-                    crate::Dimension::Px(_) | crate::Dimension::Percent(_)
-                );
+                child_cb_height_definite = !child_cb_height_deferred
+                    && (matches!(
+                        style.height,
+                        crate::Dimension::Px(_) | crate::Dimension::Percent(_)
+                    ) || style.abs_height_calc[0].is_some());
                 if child_cb_height_definite {
                     definite_height_nodes.insert(id);
                 }
@@ -7213,8 +7234,27 @@ fn layout_dom_once(
                     if pseudo.letter_spacing_non_normal.is_none() {
                         pseudo.letter_spacing_non_normal = Some(host_letter_spacing_non_normal);
                     }
+                    pseudo.abs_height_calc = [None, None, None];
                     for index in 0..6 {
                         if let Some(expression) = pseudo.size_expressions[index].as_deref() {
+                            if matches!(index, 1 | 3 | 5)
+                                && matches!(pseudo.position, Some(taffy::Position::Absolute))
+                                && expression.contains('%')
+                            {
+                                if let Some(calc) =
+                                    crate::style::GridCalcExpression::parse(expression)
+                                {
+                                    let calc = std::sync::Arc::new(calc);
+                                    calc.set_context(pseudo_em, root_fs, vw, vh);
+                                    pseudo.abs_height_calc[(index - 1) / 2] = Some(calc);
+                                    match index {
+                                        1 => pseudo.height = crate::Dimension::Auto,
+                                        3 => pseudo.min_height = crate::Dimension::Auto,
+                                        _ => pseudo.max_height = crate::Dimension::Auto,
+                                    }
+                                    continue;
+                                }
+                            }
                             let percent_base = if matches!(index, 1 | 3 | 5) {
                                 viewport.1
                             } else {
@@ -25905,5 +25945,55 @@ mod tests {
                 "b_txt={b_txt:?} min_y={min_y} max_y={max_y} center_y={center_y} box_center_y={box_center_y}"
             );
         }
+    }
+
+    #[test]
+    fn abspos_calc_height_resolves_against_auto_height_containing_block() {
+        let tree = parse_html(
+            r#"<style>
+                html, body { margin: 0 }
+                #author { position: relative; width: 36px }
+                #spacer { width: 36px; height: 138px }
+                #threadline { position: absolute; bottom: 0; width: 100%; height: calc(100% - 40px) }
+                #continuation { position: absolute; right: 0; width: 50%; height: 100% }
+                #min_abs { position: absolute; top: 0; width: 10px; min-height: calc(100% - 20px) }
+                #max_abs { position: absolute; top: 0; width: 10px; height: 200px; max-height: calc(100% - 30px) }
+                #short { position: relative; width: 36px }
+                #short_spacer { width: 36px; height: 20px }
+                #short_tl { position: absolute; bottom: 0; width: 100%; height: calc(100% - 40px) }
+                #vp_abs { position: absolute; top: 0; left: 0; width: 10px; height: calc(100% - 40px) }
+                #flex_cb { position: relative; display: flex; width: 100px }
+                #flex_spacer { width: 100px; height: 120px }
+                #flex_abs { position: absolute; bottom: 0; width: 10px; height: calc(100% - 20px) }
+            </style>
+            <div id="author">
+                <div id="spacer"></div>
+                <div id="threadline"><div id="continuation"></div></div>
+                <div id="min_abs"></div>
+                <div id="max_abs"></div>
+            </div>
+            <div id="short"><div id="short_spacer"></div><div id="short_tl"></div></div>
+            <div id="vp_abs"></div>
+            <div id="flex_cb"><div id="flex_spacer"></div><div id="flex_abs"></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        let author = rect("author");
+        let threadline = rect("threadline");
+        let continuation = rect("continuation");
+        assert_eq!(author.height, 138.0, "author={author:?}");
+        assert_eq!(threadline.height, 98.0, "threadline={threadline:?}");
+        assert!(
+            (threadline.y - (author.y + 40.0)).abs() <= 0.5,
+            "author={author:?} threadline={threadline:?}"
+        );
+        assert_eq!(continuation.height, 98.0, "continuation={continuation:?}");
+
+        assert_eq!(rect("min_abs").height, 118.0, "min_abs={:?}", rect("min_abs"));
+        assert_eq!(rect("max_abs").height, 108.0, "max_abs={:?}", rect("max_abs"));
+        assert_eq!(rect("short_tl").height, 0.0, "short_tl={:?}", rect("short_tl"));
+        assert_eq!(rect("vp_abs").height, 760.0, "vp_abs={:?}", rect("vp_abs"));
+        assert_eq!(rect("flex_abs").height, 100.0, "flex_abs={:?}", rect("flex_abs"));
     }
 }

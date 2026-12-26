@@ -897,3 +897,10 @@ Every change is marked with an `rbrowser:` comment.
 - **Windows HTTP test fixture fix** (`obscura-js/src/ops.rs`): `serve_body_once` now drains
   incoming request headers before writing and shutting down, preventing Winsock TCP RST
   (`WSAECONNABORTED` / OS error 10053) in `read_body_capped_reads_body_within_cap`.
+- **Deferred abspos vertical `calc()` heights** (`obscura-render/src/lib.rs`, `style.rs`,
+  `dom.rs`): `height`/`min-height`/`max-height` `calc()` expressions containing `%` on
+  `position: absolute` boxes whose positioned ancestor has auto height (and on abspos
+  pseudo-elements) are now stored in `LayoutStyle::abs_height_calc` and resolved by Taffy's
+  calc resolver against the final containing block instead of prematurely falling back to
+  `viewport.1`. Fixes YouTube's comment `.threadline` (`height: calc(100% - 40px); bottom: 0`),
+  which drew `760px` vertical lines up across the description card and video player.

@@ -1351,6 +1351,10 @@ pub struct LayoutStyle {
     /// Owns a functional basis until the local Taffy tree is dropped. Retained
     /// restyles build a new tree, so replacing this owner cannot stale a handle.
     pub(crate) flex_basis_calc: Option<std::sync::Arc<crate::style::GridCalcExpression>>,
+    // rbrowser: deferred calc() height/min-height/max-height for abspos boxes
+    // whose positioned ancestor has auto height, resolved by Taffy against the
+    // final containing block instead of prematurely falling back to viewport.1.
+    pub(crate) abs_height_calc: [Option<std::sync::Arc<crate::style::GridCalcExpression>>; 3],
 
     // CSS Grid. Tracks are stored as taffy sizing functions; `grid_areas` is the
     // parsed `grid-template-areas` matrix (one Vec per row, `.` for a null cell),
@@ -2673,6 +2677,16 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
         width: dimension(style.max_width),
         height: dimension(style.max_height),
     };
+    // rbrowser: hand deferred abspos vertical calc() expressions to Taffy.
+    if let Some(calc) = &style.abs_height_calc[0] {
+        s.size.height = calc.flex_basis_dimension();
+    }
+    if let Some(calc) = &style.abs_height_calc[1] {
+        s.min_size.height = calc.flex_basis_dimension();
+    }
+    if let Some(calc) = &style.abs_height_calc[2] {
+        s.max_size.height = calc.flex_basis_dimension();
+    }
     // Two definite replaced axes size independently of the preferred ratio.
     // Keep the decoded ratio in LayoutStyle for object fitting, but do not let
     // Taffy transfer min/max constraints to the other authored axis. Percentage
