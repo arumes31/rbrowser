@@ -448,6 +448,9 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// Is it a replaced element like an image or form field?
     /// <https://drafts.csswg.org/css-sizing-3/#min-content-zero>
     pub item_is_replaced: bool,
+    /// rbrowser: the node's baseline is its bottom margin edge (CSS 2.1 inline-block whose
+    /// overflow is not visible).
+    pub baseline_at_bottom: bool,
     /// Whether `aspect_ratio` came from intrinsic media metadata.
     pub item_aspect_ratio_is_intrinsic: bool,
     /// Whether descendants are ignored for intrinsic size contributions in each axis.
@@ -604,6 +607,7 @@ impl<S: CheapCloneStr> Style<S> {
         display: Display::DEFAULT,
         item_is_table: false,
         item_is_replaced: false,
+        baseline_at_bottom: false,
         item_aspect_ratio_is_intrinsic: false,
         intrinsic_size_containment: Size { width: false, height: false },
         box_sizing: BoxSizing::BorderBox,
@@ -1239,6 +1243,7 @@ mod tests {
             display: Default::default(),
             item_is_table: false,
             item_is_replaced: false,
+            baseline_at_bottom: false,
             item_aspect_ratio_is_intrinsic: false,
             intrinsic_size_containment: Size { width: false, height: false },
             box_sizing: Default::default(),

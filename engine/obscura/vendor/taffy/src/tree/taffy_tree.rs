@@ -385,7 +385,8 @@ where
             debug_log_node!(inputs);
 
             // Dispatch to a layout algorithm based on the node's display style and whether the node has children or not.
-            match (display_mode, has_children) {
+            let baseline_at_bottom = tree.taffy.nodes[node_id.into()].style.baseline_at_bottom;
+            let mut output = match (display_mode, has_children) {
                 (Display::None, _) => compute_hidden_layout(tree, node_id),
                 #[cfg(feature = "block_layout")]
                 (Display::Block, true) => compute_block_layout(tree, node_id, inputs, block_ctx),
@@ -431,7 +432,14 @@ where
                     }
                     output
                 }
+            };
+            if baseline_at_bottom {
+                use crate::util::ResolveOrZero;
+                let margin = tree.taffy.nodes[node_id.into()].style.margin.bottom;
+                output.first_baselines.y =
+                    Some(output.size.height + margin.resolve_or_zero(inputs.parent_size.width, |_, _| 0.0));
             }
+            output
         };
         if context_dependent {
             let result = compute(self, node_id, inputs);
