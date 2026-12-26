@@ -2083,8 +2083,10 @@ impl TextEngine {
             .then_some(base.webkit_line_clamp)
             .flatten()
             .map(|lines| lines as usize);
-        let ellipsis_overflow =
-            base.text_overflow == crate::TextOverflow::Ellipsis && base.clips_overflow_x();
+        // rbrowser: CSS Overflow 3: text-overflow only applies to block containers, not display:inline.
+        let ellipsis_overflow = base.text_overflow == crate::TextOverflow::Ellipsis
+            && base.clips_overflow_x()
+            && (base.display != crate::Display::Inline || base.is_inline_block);
         let marker_attrs = (line_clamp.is_some() || ellipsis_overflow)
             .then(|| spans.last().map(|(_, attrs)| attrs.clone()))
             .flatten();
@@ -6266,6 +6268,57 @@ gamma</div>"#,
         assert!(
             colors.len() > 20,
             "the bundled CBDT face must rasterize as color, not a monochrome mask"
+        );
+    }
+
+    #[test]
+    fn inline_display_never_enables_ellipsis_overflow() {
+        let mut engine = TextEngine::new();
+        let make_style = |display, is_inline_block| LayoutStyle {
+            display,
+            is_inline_block,
+            text_overflow: crate::TextOverflow::Ellipsis,
+            overflow_axes_set: true,
+            overflow_clip_x: true,
+            overflow_hidden: true,
+            white_space: Some(crate::WhiteSpace::NoWrap),
+            font_size: Some(16.0),
+            ..Default::default()
+        };
+        let inline_idx = engine
+            .push_generated_text(
+                "Join the Twitch community!",
+                &make_style(Display::Inline, false),
+            )
+            .unwrap();
+        engine.finalize(inline_idx, (0.0, 0.0), 40.0, None);
+        assert!(
+            engine.items[inline_idx].marker.is_none(),
+            "non-replaced display:inline must not emit an ellipsis marker"
+        );
+
+        let inline_block_idx = engine
+            .push_generated_text(
+                "Join the Twitch community!",
+                &make_style(Display::Inline, true),
+            )
+            .unwrap();
+        engine.finalize(inline_block_idx, (0.0, 0.0), 40.0, None);
+        assert!(
+            engine.items[inline_block_idx].marker.is_some(),
+            "inline-block must emit an ellipsis marker when overflowing"
+        );
+
+        let block_idx = engine
+            .push_generated_text(
+                "Join the Twitch community!",
+                &make_style(Display::Block, false),
+            )
+            .unwrap();
+        engine.finalize(block_idx, (0.0, 0.0), 40.0, None);
+        assert!(
+            engine.items[block_idx].marker.is_some(),
+            "block container must emit an ellipsis marker when overflowing"
         );
     }
 }

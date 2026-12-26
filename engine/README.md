@@ -920,3 +920,9 @@ Every change is marked with an `rbrowser:` comment.
   timing fields, and `responseStatus`. Observers still receive entries when the buffer is full.
   shortcut: streamed `bodyRid` fetches record at header arrival, and `resourcetimingbufferfull`
   is not dispatched.
+- **No per-word ellipsis on `display: inline` or word-split fallbacks**
+  (`obscura-render/src/inline.rs`, `dom.rs`): `ellipsis_overflow` now requires a block-container
+  base (`Display != Inline || is_inline_block`), matching CSS Overflow 3 and Chromium, and
+  `build_shaped_word_leaves` resets `token_style.text_overflow` to `Clip` so fallback word
+  leaves never stamp `...` onto individual words. Fixes Twitch's bottom-banner heading
+  (`"Joi...the Twitc...communit..."` -> `"Join the Twitch community!"`).

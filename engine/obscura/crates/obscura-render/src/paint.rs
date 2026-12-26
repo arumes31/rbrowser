@@ -17436,6 +17436,33 @@ mod tests {
     }
 
     #[test]
+    fn inline_and_word_fallback_do_not_synthesize_per_word_ellipsis() {
+        let make_tree = |mode: &str| {
+            parse_html(&format!(
+                r#"<html><body style="margin:0">
+                <div style="position:absolute;top:0;width:240px;font:14px/20px Arial">
+                  <strong style="display:inline;white-space:nowrap;overflow-x:hidden;text-overflow:{mode}">Join the Twitch community!</strong>
+                </div>
+                <div style="position:absolute;top:30px;width:80px;font:14px/20px Arial">
+                  <strong style="display:inline;white-space:nowrap;overflow-x:hidden;text-overflow:{mode}">Join the Twitch community!</strong>
+                </div>
+                <div style="position:absolute;top:60px;width:80px;font:14px/20px Arial;white-space:nowrap;overflow-x:hidden;text-overflow:{mode}"><span style="display:inline-block;width:1px;height:1px"></span>Join the Twitch community!</div>
+                </body></html>"#
+            ))
+        };
+        let ellipsis = paint_dom(&make_tree("ellipsis"), (420.0, 100.0), None).unwrap();
+        let clip = paint_dom(&make_tree("clip"), (420.0, 100.0), None).unwrap();
+        let diff = (0..420)
+            .flat_map(|x| (0..100).map(move |y| (x, y)))
+            .filter(|&(x, y)| ellipsis.pixel(x, y) != clip.pixel(x, y))
+            .count();
+        assert_eq!(
+            diff, 0,
+            "display:inline and word-split fallbacks must not synthesize per-word ellipsis ({diff} differing pixels)"
+        );
+    }
+
+    #[test]
     fn percentage_border_radius_paints_circles_ellipses_and_replaced_clips() {
         let tree = parse_html(
             r##"<html><body style="margin:0">

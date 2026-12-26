@@ -11855,6 +11855,8 @@ fn build_shaped_word_leaves(
         // paragraph path trimming collapsible trailing whitespace.
         let mut token_style = style.clone();
         token_style.white_space = Some(crate::WhiteSpace::Pre);
+        // rbrowser: individual word leaves must not synthesize per-word ellipsis markers.
+        token_style.text_overflow = crate::TextOverflow::Clip;
         let Some(item) = engine.push_generated_text(&token, &token_style) else {
             // Returning no leaves makes the caller use the deterministic
             // layout-only/static-font fallback for the whole text node.
