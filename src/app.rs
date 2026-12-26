@@ -429,7 +429,7 @@ impl BrowserApp {
                 if let Some(url) = params["url"].as_str() {
                     self.new_tab(url.to_string());
                     // A form POST (target=_blank) is submitted in the new tab.
-                    let post: serde_json::Map<String, Value> = ["__method", "__body", "__bodyBase64", "__contentType"].into_iter()
+                    let post: serde_json::Map<String, Value> = ["__method", "__body", "__bodyBase64", "__contentType", "__initiator"].into_iter()
                         .filter_map(|key| params.get(key).map(|value| (key.to_string(), value.clone()))).collect();
                     if let Some(tab) = self.tabs.last_mut().filter(|_| !post.is_empty()) {
                         tab.initial_post = Some(post);

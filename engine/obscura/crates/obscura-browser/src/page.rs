@@ -6598,8 +6598,21 @@ impl Page {
         body: &[u8],
         content_type: Option<&str>,
     ) -> Result<(), PageError> {
-        self.sync_history_updates();
         let initiator = self.url.clone();
+        self.navigate_from_document_request_by(url, method, body, content_type, initiator).await
+    }
+
+    /// rbrowser: a navigation a document started, which may be another page's: a form POST into a
+    /// new window is the opener's request (Origin, Referer, Sec-Fetch-Site), not about:blank's.
+    pub async fn navigate_from_document_request_by(
+        &mut self,
+        url: &str,
+        method: &str,
+        body: &[u8],
+        content_type: Option<&str>,
+        initiator: Option<Url>,
+    ) -> Result<(), PageError> {
+        self.sync_history_updates();
         let source_url = initiator.as_ref().and_then(|source| {
             Url::parse(url).ok().map(|target| navigation_referrer(source, &target))
         }).unwrap_or_default();

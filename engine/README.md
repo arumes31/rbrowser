@@ -162,6 +162,11 @@ Every change is marked with an `rbrowser:` comment.
   and submit there (`op_open_window_post`, `target.rs` createTarget with `__method`), urlencoded
   and multipart; they used to submit in place. A multipart body (`__bodyBase64`, `__contentType`)
   was dropped by `page.rs` navigate, so it arrived as a GET; it is now sent as the document request.
+  The new window started the request from its own about:blank (`Sec-Fetch-Site: none` or
+  `cross-site`, no Referer, `Origin: null`), which CSRF checks reject; the popup now carries the
+  opener's URL (`__initiator`), and `Page::navigate_from_document_request_by` sends the request
+  as the opener's. shortcut: a GET window still sends no Referer, until popups know about
+  noreferrer.
 - **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
   `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
   always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no

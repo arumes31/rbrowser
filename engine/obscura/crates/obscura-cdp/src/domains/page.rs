@@ -1516,9 +1516,12 @@ async fn do_navigate(
             use base64::Engine as _;
             base64::engine::general_purpose::STANDARD.decode(body).ok()
         });
-        let result = if let (Some(body), "POST") = (encoded_body.as_deref(), nav_method) {
+        // The opener's URL, so the POST is its request (see server.rs take_live_pending_popups).
+        let initiator = params.get("__initiator").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok());
+        let result = if nav_method == "POST" && (encoded_body.is_some() || initiator.is_some()) {
             let content_type = params.get("__contentType").and_then(Value::as_str);
-            page.navigate_from_document_request(url, nav_method, body, content_type)
+            let body = encoded_body.as_deref().unwrap_or(nav_body.as_bytes());
+            page.navigate_from_document_request_by(url, nav_method, body, content_type, initiator)
                 .await
                 .map_err(|e| navigation_error_message(e.to_string(), page.navigation_was_blocked()))
         } else if nav_method == "POST" && !nav_body.is_empty() {

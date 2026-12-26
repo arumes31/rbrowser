@@ -35,7 +35,10 @@ fn serve() -> String {
                 let body = if req.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=") {
                     if body.contains("name=\"q\"\r\n\r\na b\r\n") { "multipart q=a b" } else { "multipart without q" }
                 } else { body };
-                let page = format!("<!doctype html><title>echo {body}</title>");
+                // The request identity Chrome gives a form POST: the form's page, not the new tab's about:blank.
+                let header = |name: &str| req.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix(name).map(|v| v.trim().to_string())).unwrap_or_default();
+                let (site, origin, referer) = (header("sec-fetch-site:"), header("origin:"), header("referer:"));
+                let page = format!("<!doctype html><title>echo {body} [{site} {origin} {referer}]</title>");
                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
                 continue;
             }
@@ -102,12 +105,12 @@ fn a_popup_posts_to_its_opener_and_closes_itself() {
     frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
     frame(&mut app, vec![button(false)]);
     wait("POST submitted in a new tab", &mut app, &mut frame,
-        &|a| a.tab_summary().len() == 2 && a.active_title() == "echo q=a+b");
+        &|a| a.tab_summary().len() == 2 && a.active_title() == format!("echo q=a+b [same-origin {} {base}form]", base.trim_end_matches('/')));
 
     app.open_url_in_active(&format!("{base}formmp"));
     wait("multipart form page shown", &mut app, &mut frame, &|a| a.active_title() == "formmp" && a.active_has_picture());
     frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
     frame(&mut app, vec![button(false)]);
     wait("multipart POST submitted in a new tab", &mut app, &mut frame,
-        &|a| a.tab_summary().len() == 3 && a.active_title() == "echo multipart q=a b");
+        &|a| a.tab_summary().len() == 3 && a.active_title() == format!("echo multipart q=a b [same-origin {} {base}formmp]", base.trim_end_matches('/')));
 }

@@ -2027,6 +2027,9 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
             // A form POST: createTarget submits it, as Page.navigate does for a POST in place.
             if let Some((body, content_type)) = &popup.post {
                 params["__method"] = json!("POST");
+                // shortcut: only a POST carries its opener's URL; a GET window sends no Referer until
+                // popups know about noreferrer.
+                params["__initiator"] = json!(page.url_string());
                 if content_type.is_empty() {
                     params["__body"] = json!(String::from_utf8_lossy(body));
                 } else {
@@ -2039,7 +2042,7 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
             // shortcut: windows of private contexts still open here.
             if ctx.noopener_windows_as_events && popup.token == 0 && page.context.id == ctx.default_context.id {
                 let mut event = json!({ "url": popup.url, "windowName": "", "windowFeatures": ["noopener"], "userGesture": true });
-                for key in ["__method", "__body", "__bodyBase64", "__contentType"] {
+                for key in ["__method", "__body", "__bodyBase64", "__contentType", "__initiator"] {
                     if let Some(value) = params.get(key) {
                         event[key] = value.clone();
                     }
@@ -2357,6 +2360,7 @@ async fn process_with_interception(
     let nav_body = req.params.get("__body").and_then(|v| v.as_str()).unwrap_or("").to_string();
     // rbrowser: an embedder's Page.navigate carries a form body too (a POST opened as a new tab).
     let nav_content_type = req.params.get("__contentType").and_then(|v| v.as_str()).map(str::to_string);
+    let nav_initiator = req.params.get("__initiator").and_then(|v| v.as_str()).and_then(|u| url::Url::parse(u).ok());
     let nav_body_bytes = match req.params.get("__bodyBase64").and_then(|v| v.as_str()) {
         Some(body) => match BASE64.decode(body) {
             Ok(bytes) => bytes,
@@ -2432,7 +2436,9 @@ async fn process_with_interception(
         page.set_preload_scripts(preload_scripts);
         let (result, cancelled) = tokio::select! {
             result = async {
-                if !send_command_response || nav_content_type.is_some() {
+                if nav_method == "POST" && nav_initiator.is_some() {
+                    page.navigate_from_document_request_by(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref(), nav_initiator.clone()).await
+                } else if !send_command_response || nav_content_type.is_some() {
                     page.navigate_from_document_request(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref()).await
                 } else if nav_method == "POST" && !nav_body.is_empty() {
                     page.navigate_with_wait_post(&url_owned, wait_until, &nav_method, &nav_body).await
@@ -5519,12 +5525,17 @@ mod tests {
         let body = "--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\na b\r\n--b--\r\n";
         let mut ctx = crate::dispatch::CdpContext::new();
         // What take_live_pending_popups sends for a multipart form with target=_blank.
-        crate::domains::target::handle("createTarget", &json!({ "url": url, "__method": "POST",
+        let opener = url.replace("/echo", "/form");
+        crate::domains::target::handle("createTarget", &json!({ "url": url, "__method": "POST", "__initiator": opener,
             "__bodyBase64": super::BASE64.encode(body), "__contentType": "multipart/form-data; boundary=b" }), &mut ctx, &None).await.unwrap();
         let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         assert!(request.starts_with("POST /echo "), "{request}");
         assert!(request.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=b\r\n"), "{request}");
         assert!(request.ends_with(body), "{request}");
+        // The opener's request, as Chrome sends it, not one from the new window's about:blank.
+        let request = request.to_ascii_lowercase();
+        assert!(request.contains("sec-fetch-site: same-origin\r\n"), "{request}");
+        assert!(request.contains(&format!("referer: {opener}\r\n")), "{request}");
     }
 
     #[tokio::test(flavor = "current_thread")]
