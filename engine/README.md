@@ -182,6 +182,13 @@ Every change is marked with an `rbrowser:` comment.
   the tree walk, so a missing member such as `document.webkitFullscreenElement` costs a set lookup.
   Measured: a member read through either proxy costs ~150 ns more, and live YouTube, Twitch and
   The Verge made ~2,200 such reads in 40 s.
+- **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
+  values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
+  `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`
+  (`selectedIndex`, `add`, `remove`) and `document.anchors`/`embeds`/`plugins`/`dir`/`designMode`/
+  `lastModified` missing; they now exist, gated on their tag like the other shared `Element`
+  members. shortcut: `designMode=on` does not make the document editable, `lastModified` is the
+  current time, and `document.caretRangeFromPoint` and `window.find` are still missing.
 - **Popups and their opener** (`bootstrap.js` `_OpenedWindow`, `ops.rs` `op_post_window_message`,
   `server.rs` `take_live_pending_popups`, `target.rs`, `dispatch.rs` `WindowLink`): `window.open`
   always returned `null`, which sign-in libraries read as a blocked popup, and the popup had no

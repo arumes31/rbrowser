@@ -5875,6 +5875,33 @@ class Element extends Node {
   set action(v) { _attr('setAttribute', this, "action", v); }
   get method() { return _attr('getAttribute', this, "method") || "get"; }
   set method(v) { _attr('setAttribute', this, "method", v); }
+  // rbrowser: reflected form and control attributes Chrome has (enctype with its alias encoding,
+  // noValidate, acceptCharset, defaultChecked) and a fieldset's own elements; undefined on other tags.
+  get dir() {
+    const dir = (_attr('getAttribute', this, 'dir') || '').trim().toLowerCase();
+    return dir === 'ltr' || dir === 'rtl' || dir === 'auto' ? dir : '';
+  }
+  set dir(v) { _attr('setAttribute', this, 'dir', v); }
+  get enctype() {
+    if (this.localName !== 'form') return undefined;
+    const type = (_attr('getAttribute', this, 'enctype') || '').trim().toLowerCase();
+    return type === 'multipart/form-data' || type === 'text/plain' ? type : 'application/x-www-form-urlencoded';
+  }
+  set enctype(v) { _attr('setAttribute', this, 'enctype', v); }
+  get encoding() { return this.enctype; }
+  set encoding(v) { this.enctype = v; }
+  get noValidate() { return this.localName === 'form' ? _attr('hasAttribute', this, 'novalidate') : undefined; }
+  set noValidate(v) { v ? _attr('setAttribute', this, 'novalidate', '') : _attr('removeAttribute', this, 'novalidate'); }
+  get acceptCharset() { return this.localName === 'form' ? _attr('getAttribute', this, 'accept-charset') || '' : undefined; }
+  set acceptCharset(v) { _attr('setAttribute', this, 'accept-charset', v); }
+  get defaultChecked() { return this.localName === 'input' ? _attr('hasAttribute', this, 'checked') : undefined; }
+  set defaultChecked(v) { v ? _attr('setAttribute', this, 'checked', '') : _attr('removeAttribute', this, 'checked'); }
+  get elements() {
+    if (this.localName !== 'fieldset') return undefined;
+    const listed = new Set(['button', 'fieldset', 'input', 'object', 'output', 'select', 'textarea']);
+    return HTMLCollection._from(Array.from(this.getElementsByTagName('*')).filter(el => listed.has(el.localName)
+      && !(el.localName === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'image')));
+  }
   get form() {
     return _formOwner(this);
   }
@@ -5919,8 +5946,12 @@ class Element extends Node {
   }
   get options() {
     if (this.localName !== 'select') return [];
-    return HTMLCollection._from(this.namespaceURI === 'http://www.w3.org/1999/xhtml'
+    const options = HTMLCollection._from(this.namespaceURI === 'http://www.w3.org/1999/xhtml'
       ? _selectOptions(this) : this.querySelectorAll('option'));
+    // rbrowser: an HTMLOptionsCollection (selectedIndex, add, remove), as in Chrome.
+    Object.setPrototypeOf(options, HTMLOptionsCollection.prototype);
+    _optionsSelect.set(options, this);
+    return options;
   }
   add(item, before = null) {
     _selectApply(_validateSelect, this, []);
@@ -7561,6 +7592,19 @@ class Document extends Node {
   get images() { return HTMLCollection._from(this.querySelectorAll("img")); }
   get links() { return HTMLCollection._from(this.querySelectorAll("a[href], area[href]")); }
   get scripts() { return HTMLCollection._from(this.querySelectorAll("script")); }
+  // rbrowser: the other legacy document collections and attributes Chrome has.
+  get anchors() { return HTMLCollection._from(this.querySelectorAll("a[name]")); }
+  get embeds() { return HTMLCollection._from(this.querySelectorAll("embed")); }
+  get plugins() { return this.embeds; }
+  get dir() { return this.documentElement?.dir ?? ''; }
+  set dir(v) { if (this.documentElement) this.documentElement.setAttribute('dir', v); }
+  get designMode() { return _documentDesignMode.get(this) ?? 'off'; }
+  set designMode(v) { v = String(v).toLowerCase(); if (v === 'on' || v === 'off') _documentDesignMode.set(this, v); }
+  // shortcut: the time the getter runs, as Chrome reports a document without Last-Modified.
+  get lastModified() {
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  }
   // rbrowser: undetectable like every browser's, so if (document.all) still takes the standards path.
   get all() {
     // The collection is falsy, so the cache test compares with undefined.
@@ -17111,6 +17155,16 @@ globalThis.HTMLCollection = class HTMLCollection extends Array {
 };
 _markNative(HTMLCollection.prototype.item);
 _markNative(HTMLCollection.prototype.namedItem);
+// rbrowser: select.options. shortcut: a snapshot of the options like other collections here, but
+// selectedIndex, add and remove act on the select itself.
+const _optionsSelect = new WeakMap();
+const _documentDesignMode = new WeakMap();
+globalThis.HTMLOptionsCollection = class HTMLOptionsCollection extends HTMLCollection {
+  get selectedIndex() { return _optionsSelect.get(this)?.selectedIndex ?? -1; }
+  set selectedIndex(v) { const select = _optionsSelect.get(this); if (select) select.selectedIndex = v; }
+  add(item, before = null) { _optionsSelect.get(this)?.add(item, before); }
+  remove(index) { _optionsSelect.get(this)?.remove(index); }
+};
 // Shared (allocated once) Proxy traps for HTMLCollection named access. Indices,
 // length, and inherited methods resolve normally via Reflect; only an unknown
 // non-numeric string key falls back to namedItem(), so item/namedItem and the

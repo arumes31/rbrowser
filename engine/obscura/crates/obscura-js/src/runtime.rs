@@ -23006,6 +23006,25 @@ mod tests {
         assert_eq!(v, serde_json::json!("form|u1|img|img|undefined|string|2|true|undefined|true"));
     }
 
+    /// Legacy members Chrome has and pages use: form attributes, fieldset.elements, the options
+    /// collection, select.remove(index), dir and the other document collections.
+    #[test]
+    fn legacy_form_and_document_members_match_chrome() {
+        let mut rt = setup_runtime(r#"<form id=f enctype="MULTIPART/form-data" novalidate accept-charset=utf-8><select id=s><option value=a>A</option>
+            <option value=b>B</option><option value=c>C</option></select><input id=c type=checkbox checked><fieldset id=fs><input name=inner><input type=image></fieldset></form>
+            <a name=x>x</a><a href=/y>y</a><div id=d dir=RTL></div>"#);
+        let v = rt.evaluate(r#"(function(){ const f = document.getElementById("f"), s = document.getElementById("s");
+            const r = [f.enctype, f.encoding, f.noValidate, f.acceptCharset, String(s.enctype), document.getElementById("c").defaultChecked];
+            const fs = document.getElementById("fs"); r.push(fs.elements.length, fs.elements.inner.name);
+            s.options.selectedIndex = 2; r.push(s.value, s.options.selectedIndex, s.options instanceof HTMLCollection);
+            s.remove(0); r.push(s.length, s.isConnected); s.options.remove(0); r.push(s.length);
+            const o = document.createElement("option"); o.value = "z"; s.options.add(o); r.push(s.options[1].value);
+            r.push(document.anchors.length, document.embeds.length, document.plugins.length, document.getElementById("d").dir, document.dir);
+            document.dir = "rtl"; r.push(document.documentElement.getAttribute("dir"), document.designMode, /^\d\d\/\d\d\/\d{4} \d\d:\d\d:\d\d$/.test(document.lastModified));
+            return r.join("|"); })()"#).unwrap();
+        assert_eq!(v, serde_json::json!("multipart/form-data|multipart/form-data|true|utf-8|undefined|true|1|inner|c|2|true|2|true|1|z|1|0|0|rtl||rtl|off|true"));
+    }
+
     /// Regression for #105: `Element.prepend` must actually insert at the
     /// start, not silently no-op.
     #[test]
