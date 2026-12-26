@@ -676,11 +676,21 @@ fn generate_item_list(
                 float,
                 #[cfg(feature = "float_layout")]
                 clear: child_style.clear(),
-                size: child_style
-                    .size()
-                    .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
+                size: {
+                    let authored_size = child_style.size();
+                    let resolved_size =
+                        authored_size.maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis));
+                    // rbrowser: an unresolved non-auto width (e.g. width:100% under indefinite parent width)
+                    // must not synthesize a definite width from height*aspect-ratio during intrinsic sizing.
+                    let size_aspect_ratio = if resolved_size.width.is_none() && !authored_size.width.is_auto() {
+                        None
+                    } else {
+                        aspect_ratio
+                    };
+                    resolved_size
+                        .maybe_apply_aspect_ratio(size_aspect_ratio)
+                        .maybe_add(box_sizing_adjustment)
+                },
                 min_size: child_style
                     .min_size()
                     .maybe_resolve(node_inner_size, |val, basis| tree.calc(val, basis))

@@ -931,3 +931,10 @@ Every change is marked with an `rbrowser:` comment.
   `script`/`style`/`noscript`/`template`), selecting cross-element matches via `Range`/
   `Selection` (verified against Docker Chromium). shortcut: ignores CSS visibility,
   `searchInFrames`, and `showDialog`; assumes `toLowerCase()` preserves UTF-16 length.
+- **Unresolved non-auto width skips `aspect-ratio` transfer** (vendored taffy
+  `src/compute/block.rs`, `src/compute/leaf.rs`): during intrinsic sizing, an unresolved
+  percentage width (e.g. `width: 100%; height: 100%` or `height: 24px` on an SVG inside a
+  `24×24` div in a `12×12` flex container) no longer synthesizes a definite `width` from
+  `height * aspect-ratio`. Matches Docker Chromium (`d_pct`/`d_px` shrink to `12px`, `auto`
+  keeps `24px`, unresolved `height: 100%` keeps `[48, 48]`), fixing YouTube's verified badge
+  overlapping `"Blender"`.

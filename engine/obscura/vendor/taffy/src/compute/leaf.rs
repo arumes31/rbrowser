@@ -42,11 +42,16 @@ where
             (node_size, node_min_size, node_max_size, None)
         }
         SizingMode::InherentSize => {
-            let resolved_size = style.size().maybe_resolve(parent_size, &resolve_calc_value);
+            let authored_size = style.size();
+            let resolved_size = authored_size.maybe_resolve(parent_size, &resolve_calc_value);
             // A preferred ratio only supplies an automatic axis. Once both
             // authored axes resolve, including percentages with definite
             // bases, it must not raise the used height or transfer constraints.
-            let aspect_ratio = if resolved_size.width.is_some() && resolved_size.height.is_some() {
+            // rbrowser: an unresolved non-auto width (e.g. width:100% under indefinite parent width)
+            // must not synthesize a definite width from height*aspect-ratio during intrinsic sizing.
+            let aspect_ratio = if (resolved_size.width.is_some() && resolved_size.height.is_some())
+                || (resolved_size.width.is_none() && !authored_size.width.is_auto())
+            {
                 None
             } else {
                 style.aspect_ratio()

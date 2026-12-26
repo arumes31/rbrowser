@@ -26072,4 +26072,48 @@ mod tests {
         );
         assert!(rect("bSort").width > 120.0, "bSort={:?}", rect("bSort"));
     }
+
+    #[test]
+    fn percentage_width_replaced_child_does_not_block_flex_shrink_via_aspect_ratio() {
+        let tree = parse_html(
+            r#"<style>html, body { margin: 0 }</style>
+            <div style="display:flex;width:12px;height:12px;justify-content:center;align-items:center">
+              <div id="d_pct" style="width:24px;height:24px;display:block">
+                <svg id="s_pct" width="24" height="24" viewBox="0 0 24 24" style="display:block;width:100%;height:100%"></svg>
+              </div>
+            </div>
+            <div style="display:flex;width:12px;height:12px;justify-content:center;align-items:center">
+              <div id="d_px" style="width:24px;height:24px;display:block">
+                <svg id="s_px" width="24" height="24" viewBox="0 0 24 24" style="display:block;width:100%;height:24px"></svg>
+              </div>
+            </div>
+            <div style="display:flex;width:12px;height:12px;justify-content:center;align-items:center">
+              <div id="d_auto" style="width:24px;height:24px;display:block">
+                <svg id="s_auto" width="24" height="24" viewBox="0 0 24 24" style="display:block;width:auto;height:100%"></svg>
+              </div>
+            </div>
+            <div id="fit_pct" style="width:fit-content;height:24px">
+              <svg width="24" height="24" viewBox="0 0 24 24" style="display:block;width:100%;height:100%"></svg>
+            </div>
+            <div id="fit_auto" style="width:fit-content;height:24px">
+              <svg width="24" height="24" viewBox="0 0 24 24" style="display:block;width:auto;height:100%"></svg>
+            </div>
+            <div style="width:200px">
+              <svg id="h_pct" width="24" height="24" viewBox="0 0 24 24" style="display:block;width:48px;height:100%"></svg>
+            </div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        assert_eq!(rect("d_pct").width, 12.0, "d_pct={:?}", rect("d_pct"));
+        assert_eq!(rect("s_pct").width, 12.0, "s_pct={:?}", rect("s_pct"));
+        assert_eq!(rect("d_px").width, 12.0, "d_px={:?}", rect("d_px"));
+        assert_eq!(rect("s_px").width, 12.0, "s_px={:?}", rect("s_px"));
+        assert_eq!(rect("d_auto").width, 24.0, "d_auto={:?}", rect("d_auto"));
+        assert_eq!(rect("s_auto").width, 24.0, "s_auto={:?}", rect("s_auto"));
+        assert_eq!(rect("fit_pct").width, 24.0, "fit_pct={:?}", rect("fit_pct"));
+        assert_eq!(rect("fit_auto").width, 24.0, "fit_auto={:?}", rect("fit_auto"));
+        assert_eq!(rect("h_pct").width, 48.0, "h_pct={:?}", rect("h_pct"));
+        assert_eq!(rect("h_pct").height, 48.0, "h_pct={:?}", rect("h_pct"));
+    }
 }
