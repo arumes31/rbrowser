@@ -11078,11 +11078,14 @@ fn build_any(
                 let mut adjusted = current.clone();
                 adjusted.align_self = Some(align_self);
                 // rbrowser: CSS 2.1 puts an inline-block that is a scroll container on its bottom edge.
+                // Otherwise its baseline is that of its last line.
                 let scrolls = |overflow| matches!(overflow, taffy::Overflow::Hidden | taffy::Overflow::Scroll);
-                adjusted.baseline_at_bottom = align_self == taffy::AlignSelf::BASELINE
+                let inline_block = align_self == taffy::AlignSelf::BASELINE
                     && styles.get(&id).is_some_and(|style| style.is_inline_block
-                        && !matches!(style.display, crate::Display::Flex | crate::Display::Grid))
-                    && (scrolls(current.overflow.x) || scrolls(current.overflow.y));
+                        && !matches!(style.display, crate::Display::Flex | crate::Display::Grid));
+                adjusted.baseline_at_bottom =
+                    inline_block && (scrolls(current.overflow.x) || scrolls(current.overflow.y));
+                adjusted.baseline_from_last = inline_block;
                 let _ = taffy_tree.set_style(inner, adjusted);
             }
         }
@@ -15030,6 +15033,8 @@ fn build_mixed_block(
                                 width: taffy::style::Dimension::percent(1.0),
                                 height: taffy::style::Dimension::length(0.0),
                             },
+                            // rbrowser: no baseline, so its own line gets no strut.
+                            align_self: Some(taffy::AlignSelf::FLEX_START),
                             ..Default::default()
                         };
                         atoms.push(taffy_tree.new_leaf(breaker_style).ok()?);
@@ -15061,13 +15066,17 @@ fn build_mixed_block(
                 let mut wrapper_style = run_wrapper_style(style, has_text_strut);
                 // rbrowser: a line with an atomic inline on the baseline aligns its text there too.
                 // shortcut: lines inside inline elements and float bands keep their text at the top;
-                // a line without text has no strut below its baseline (no gap under a lone image); an
-                // inline-block uses its first line's baseline, not its last, and keeps it with overflow
-                // other than visible. Upgrade with a real line box builder.
+                // wrapped text in one leaf reports its first line's baseline, not its last. Upgrade
+                // with a real line box builder.
                 if atoms.iter().any(|&atom| taffy_tree.style(atom)
                     .is_ok_and(|atom| atom.align_self == Some(taffy::AlignSelf::BASELINE)))
                 {
                     wrapper_style.align_items = Some(taffy::AlignItems::BASELINE);
+                    // rbrowser: each such line starts with the parent's strut, so an image sits on
+                    // the baseline with the descent below it; quirks mode drops it on lines without text.
+                    if has_text_strut || !tree.is_quirks() {
+                        wrapper_style.line_strut = Some(engine.line_strut(style));
+                    }
                 }
                 let wrapper = taffy_tree.new_with_children(wrapper_style, &atoms).ok()?;
                 child_ids.push(wrapper);
@@ -22756,6 +22765,9 @@ mod tests {
             <div id=t4 style='font:16px/20px sans-serif'>Ab<span id=i4 style='display:inline-block;width:10px;height:40px'></span></div>
             <div id=t5 style='font:20px/30px sans-serif'>Ab<img id=i5 style='width:10px;height:10px;vertical-align:top'></div>
             <div id=t6 style='font:20px/30px sans-serif'>Ab<sup><span id=i6 style='display:inline-block;font:10px/12px sans-serif'>1</span></sup></div>
+            <div id=t8 style='font:16px/20px sans-serif'><img id=i8 style='width:30px;height:30px'></div>
+            <div style='height:0.3px'></div><div id=t10 style='font:15px/19px sans-serif'><span style='display:inline-block'>Ab</span></div>
+            <div id=t9 style='font:16px/20px sans-serif'>Ab<span style='display:inline-block;width:5px;height:5px'></span><br>Cd</div>
             <style>#i7::before{content:'^';font-size:10px;line-height:10px}</style><div id=t7 style='font:20px/30px sans-serif'>Ab<a id=i7 href=#x><b style='position:absolute'>label</b>1</a><span style='display:inline-block;width:5px;height:5px'></span></div>"#);
         let laid = layout_dom(&tree, (400.0, 400.0));
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
@@ -22767,8 +22779,14 @@ mod tests {
         }
         // 6: an atom in a superscript stays at the top of the line (not shifted up like Chrome's).
         assert!(offset(6).abs() < 0.5, "case 6: {}", offset(6));
-        // The tall box raises the baseline, so the line grows below it by the strut descent.
-        assert!((rect("t4").height - 45.0).abs() <= 1.0, "{:?}", rect("t4"));
+        // A tall box raises the baseline, so the line grows below it by the strut descent; a lone
+        // image gets the same gap under it.
+        // A forced break's own zero-height line gets no strut.
+        for (line, chrome) in [("t4", 45.0), ("t8", 35.0), ("t9", 40.0)] {
+            assert!((rect(line).height - chrome).abs() <= 1.0, "{line}: {:?}", rect(line));
+        }
+        // An inline-block of the parent's own text keeps the line height, also from a fractional y.
+        assert!((rect("t10").height - 19.0).abs() < 0.05, "t10: {:?}", rect("t10"));
     }
 
     #[test]
@@ -22779,11 +22797,16 @@ mod tests {
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m2></span><span id=i2 style='display:inline-flex;align-items:flex-end;height:40px;font:12px/14px sans-serif'><i>x</i></span></div>
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m3></span><span id=i3 style='display:inline-grid;font:12px/14px sans-serif'><i>x</i><i>y</i></span></div>
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m4></span><span id=i4 style='display:inline-block;overflow:hidden;margin-bottom:3px;font:10px/12px sans-serif'>x</span></div>
-            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m5></span><span id=i5 style='display:inline-flex;width:20px;overflow:hidden;font:10px/12px sans-serif'>x</span></div>"#);
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m5></span><span id=i5 style='display:inline-flex;width:20px;overflow:hidden;font:10px/12px sans-serif'>x</span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m6></span><span id=i6 style='display:inline-block'><div>one</div><div>two</div></span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m7></span><span id=i7 style='display:inline-block'><div>one</div><div style='height:30px'></div></span></div>
+            <div style='font:13px/13px sans-serif'><span class=m id=m8></span><div id=i8 style='display:inline-block'><div style='display:flex;padding:16px 0'><h2 style='margin:0;font:18px/20px sans-serif'>Title</h2><p style='margin:0'>a</p></div></div></div>"#);
         let laid = layout_dom(&tree, (400.0, 400.0));
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
         // 4: an inline-block scroll container sits on its bottom margin edge; 5: inline-flex does not.
-        for (i, chrome) in [(1, 26.0), (2, 37.0), (3, 11.0), (4, 15.0), (5, 9.0)] {
+        // 6-8: an inline-block of blocks takes its last child's baseline that has one (7 skips an
+        // empty block), and a block reports its first child's.
+        for (i, chrome) in [(1, 26.0), (2, 37.0), (3, 11.0), (4, 15.0), (5, 9.0), (6, 35.0), (7, 15.0), (8, 32.0)] {
             let baseline = rect(&format!("m{i}")).y - rect(&format!("i{i}")).y;
             assert!((baseline - chrome).abs() <= 1.0, "case {i}: {baseline} vs {chrome}");
         }

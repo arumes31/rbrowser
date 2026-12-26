@@ -1580,6 +1580,22 @@ impl TextEngine {
         used_line_height_for_font(style, &font)
     }
 
+    /// rbrowser: baseline offset and height of the strut of a line box of this style. The
+    /// baseline is placed like cosmic-text places shaped text (unrounded ascent and descent,
+    /// centred in the line height), so a line with text and an atom keeps the text's height.
+    pub(crate) fn line_strut(&self, style: &LayoutStyle) -> (f32, f32) {
+        let font = resolve_loaded_font(
+            style.font_family.as_deref(),
+            crate::style::used_font_weight(style),
+            style.font_style_italic.unwrap_or(false),
+            &self.loaded_families,
+        );
+        let scale = style.font_size.unwrap_or(16.0) / font.metrics.units_per_em.max(1.0);
+        let (ascent, descent) = (font.metrics.ascent * scale, font.metrics.descent * scale);
+        let height = used_line_height_for_font(style, &font).max(0.0);
+        ((height - ascent - descent) / 2.0 + ascent, height)
+    }
+
     /// Shape and paint a single standalone string (such as a form control value,
     /// placeholder, `<select>` label, or `<img alt>` fallback) through the
     /// configured font database so `--font-dir` and webfont fallback apply.

@@ -165,6 +165,8 @@ struct AlgoConstants {
     is_wrap: bool,
     /// Is the wrap direction inverted
     is_wrap_reverse: bool,
+    /// rbrowser: the strut (baseline offset, height) of each line with baseline-aligned items
+    line_strut: Option<(f32, f32)>,
 
     /// The item's min_size style
     min_size: Size<Option<f32>>,
@@ -448,10 +450,14 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
     let first_vertical_baseline = if flex_lines.is_empty() {
         None
     } else {
-        flex_lines[0]
+        // rbrowser: an inline-block column takes its last item's baseline (CSS 2.1).
+        let last_item = (constants.is_column && tree.get_flexbox_container_style(node).baseline_from_last())
+            .then(|| flex_lines.last().and_then(|line| line.items.last()))
+            .flatten();
+        last_item.or_else(|| flex_lines[0]
             .items
             .iter()
-            .find(|item| constants.is_column || item.align_self == AlignSelf::BASELINE)
+            .find(|item| constants.is_column || item.align_self == AlignSelf::BASELINE))
             .or_else(|| flex_lines[0].items.iter().next())
             // rbrowser: calculate_flex_item already stores the baseline from the container's
             // border-box top; adding the item offset again pushed it below the item.
@@ -521,6 +527,7 @@ fn compute_constants(
         is_column,
         is_wrap,
         is_wrap_reverse,
+        line_strut: if is_row { style.line_strut() } else { None },
         min_size: style
             .min_size()
             .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
@@ -1561,7 +1568,8 @@ fn calculate_children_base_lines(
         // If a flex line has one or zero items participating in baseline alignment then baseline alignment is a no-op so we skip
         let line_baseline_child_count =
             line.items.iter().filter(|child| child.align_self == AlignSelf::BASELINE).count();
-        if line_baseline_child_count <= 1 {
+        // rbrowser: the line strut is a participant of its own.
+        if line_baseline_child_count + usize::from(constants.line_strut.is_some()) <= 1 {
             continue;
         }
 
@@ -1644,7 +1652,10 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
         //    3. The used cross-size of the flex line is the largest of the numbers found in the
         //       previous two steps and zero.
         for line in flex_lines.iter_mut() {
-            let max_baseline: f32 = line.items.iter().map(|child| child.baseline).fold(0.0, |acc, x| acc.max(x));
+            let strut = line_strut(line, constants);
+            let max_baseline: f32 = line.items.iter().map(|child| child.baseline)
+                .fold(strut.map_or(0.0, |(baseline, _)| baseline), |acc, x| acc.max(x));
+            let strut_extent = strut.map_or(0.0, |(baseline, height)| max_baseline - baseline + height);
             line.cross_size = line
                 .items
                 .iter()
@@ -1658,7 +1669,7 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
                         child.hypothetical_outer_size.cross(constants.dir)
                     }
                 })
-                .fold(0.0, |acc, x| acc.max(x));
+                .fold(strut_extent, |acc, x| acc.max(x));
         }
 
         // If the flex container is single-line, then clamp the line’s cross-size to be within the container’s computed min and max cross sizes.
@@ -1673,6 +1684,12 @@ fn calculate_cross_size(flex_lines: &mut [FlexLine], node_size: Size<Option<f32>
             );
         }
     }
+}
+
+/// rbrowser: the strut of a line that has baseline-aligned items; other lines (such as a forced
+/// break's zero-height line) keep their own height.
+fn line_strut(line: &FlexLine, constants: &AlgoConstants) -> Option<(f32, f32)> {
+    constants.line_strut.filter(|_| line.items.iter().any(|child| child.align_self == AlignSelf::BASELINE))
 }
 
 /// Handle 'align-content: stretch'.
@@ -1855,7 +1872,9 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
 fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &AlgoConstants) {
     for line in flex_lines {
         let line_cross_size = line.cross_size;
-        let max_baseline: f32 = line.items.iter_mut().map(|child| child.baseline).fold(0.0, |acc, x| acc.max(x));
+        let strut_baseline = line_strut(line, constants).map_or(0.0, |(baseline, _)| baseline);
+        let max_baseline: f32 =
+            line.items.iter_mut().map(|child| child.baseline).fold(strut_baseline, |acc, x| acc.max(x));
 
         for child in line.items.iter_mut() {
             let free_space = line_cross_size - child.outer_target_size.cross(constants.dir);

@@ -38,6 +38,11 @@ pub trait FlexboxContainerStyle: CoreStyle {
     fn justify_content(&self) -> Option<JustifyContent> {
         Style::<Self::CustomIdent>::DEFAULT.justify_content
     }
+    /// rbrowser: the line strut (baseline offset, height) of a row standing in for line boxes.
+    #[inline(always)]
+    fn line_strut(&self) -> Option<(f32, f32)> {
+        None
+    }
 }
 
 /// The set of styles required for a Flexbox item (child of a Flexbox container)

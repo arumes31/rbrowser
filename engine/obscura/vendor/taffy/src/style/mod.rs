@@ -110,6 +110,11 @@ pub trait CoreStyle {
     fn box_sizing(&self) -> BoxSizing {
         BoxSizing::BorderBox
     }
+    /// rbrowser: take the baseline from the last in-flow child instead of the first.
+    #[inline(always)]
+    fn baseline_from_last(&self) -> bool {
+        false
+    }
 
     /// The direction of text, table and grid columns, and horizontal overflow.
     #[inline(always)]
@@ -451,8 +456,14 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     /// rbrowser: the node's baseline is its bottom margin edge (CSS 2.1 inline-block whose
     /// overflow is not visible).
     pub baseline_at_bottom: bool,
+    /// rbrowser: the node's baseline comes from its last in-flow child with one instead of its
+    /// first (CSS 2.1 inline-block).
+    pub baseline_from_last: bool,
     /// Whether `aspect_ratio` came from intrinsic media metadata.
     pub item_aspect_ratio_is_intrinsic: bool,
+    /// rbrowser: a flex row standing in for line boxes: the baseline offset and height of the
+    /// strut every line with baseline-aligned items starts with.
+    pub line_strut: Option<(f32, f32)>,
     /// Whether descendants are ignored for intrinsic size contributions in each axis.
     ///
     /// Ordinary final layout is unaffected, allowing an auto-sized grid item to
@@ -608,7 +619,9 @@ impl<S: CheapCloneStr> Style<S> {
         item_is_table: false,
         item_is_replaced: false,
         baseline_at_bottom: false,
+        baseline_from_last: false,
         item_aspect_ratio_is_intrinsic: false,
+        line_strut: None,
         intrinsic_size_containment: Size { width: false, height: false },
         box_sizing: BoxSizing::BorderBox,
         direction: Direction::Ltr,
@@ -714,6 +727,10 @@ impl<S: CheapCloneStr> CoreStyle for Style<S> {
         self.box_sizing
     }
     #[inline(always)]
+    fn baseline_from_last(&self) -> bool {
+        self.baseline_from_last
+    }
+    #[inline(always)]
     fn direction(&self) -> Direction {
         self.direction
     }
@@ -785,6 +802,10 @@ impl<T: CoreStyle> CoreStyle for &'_ T {
     #[inline(always)]
     fn box_sizing(&self) -> BoxSizing {
         (*self).box_sizing()
+    }
+    #[inline(always)]
+    fn baseline_from_last(&self) -> bool {
+        (*self).baseline_from_last()
     }
     #[inline(always)]
     fn direction(&self) -> Direction {
@@ -928,6 +949,10 @@ impl<S: CheapCloneStr> FlexboxContainerStyle for Style<S> {
     fn justify_content(&self) -> Option<JustifyContent> {
         self.justify_content
     }
+    #[inline(always)]
+    fn line_strut(&self) -> Option<(f32, f32)> {
+        self.line_strut
+    }
 }
 
 #[cfg(feature = "flexbox")]
@@ -955,6 +980,10 @@ impl<T: FlexboxContainerStyle> FlexboxContainerStyle for &'_ T {
     #[inline(always)]
     fn justify_content(&self) -> Option<JustifyContent> {
         (*self).justify_content()
+    }
+    #[inline(always)]
+    fn line_strut(&self) -> Option<(f32, f32)> {
+        (*self).line_strut()
     }
 }
 
@@ -1244,7 +1273,9 @@ mod tests {
             item_is_table: false,
             item_is_replaced: false,
             baseline_at_bottom: false,
+            baseline_from_last: false,
             item_aspect_ratio_is_intrinsic: false,
+            line_strut: None,
             intrinsic_size_containment: Size { width: false, height: false },
             box_sizing: Default::default(),
             #[cfg(feature = "float_layout")]
