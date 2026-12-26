@@ -13,6 +13,12 @@
 
 use taffy::prelude::*;
 
+// rbrowser: fast non-cryptographic maps for engine-assigned opaque IDs only
+// (NodeId, taffy::NodeId, usize). Author-controlled string keys keep SipHash.
+pub use rustc_hash::{FxHashMap, FxHashSet};
+pub type NodeMap<V> = FxHashMap<obscura_dom::tree::NodeId, V>;
+pub type NodeSet = FxHashSet<obscura_dom::tree::NodeId>;
+
 pub mod css;
 pub use css::{CssMediaType, Stylesheet, StylesheetCache};
 
@@ -149,7 +155,6 @@ pub use inline::configure_font_directories;
 #[cfg(not(feature = "paint"))]
 pub mod inline {
     use obscura_dom::tree::{DomTree, NodeId};
-    use std::collections::HashMap;
 
     #[derive(Clone)]
     pub(crate) struct WebFont {
@@ -233,7 +238,7 @@ pub mod inline {
             &mut self,
             _tree: &DomTree,
             _id: NodeId,
-            _styles: &HashMap<NodeId, crate::LayoutStyle>,
+            _styles: &crate::NodeMap<crate::LayoutStyle>,
         ) -> Option<usize> {
             None
         }
@@ -244,7 +249,7 @@ pub mod inline {
             _tree: &DomTree,
             _parent: NodeId,
             _run: &[NodeId],
-            _styles: &HashMap<NodeId, crate::LayoutStyle>,
+            _styles: &crate::NodeMap<crate::LayoutStyle>,
         ) -> Option<usize> {
             None
         }

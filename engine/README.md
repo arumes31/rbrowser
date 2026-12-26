@@ -236,6 +236,30 @@ Every change is marked with an `rbrowser:` comment.
   30 s live YouTube `V8 --prof` + `/MAP` profile, `containing_shadow_root` (2.5%) and
   `text_may_need_emoji_font` (0.5%) dropped out of the top 30 symbols; 2-round wall-clock A/B was
   noisy (~140-340 ms/layout, still dominated by `SipHash` on `NodeId` maps and `str::split`).
+- **Fast engine-ID maps, container-query index, and layout allocation trims** (`obscura-render`
+  `Cargo.toml`, `lib.rs`, `css.rs`, `dom.rs`, `inline.rs`, `paint.rs`): adds `rustc-hash = "2"`
+  (already in both lockfiles) and exports `FxHashMap`/`FxHashSet`/`NodeMap`/`NodeSet` for
+  engine-assigned opaque integer IDs (`NodeId`, `taffy::NodeId`, `usize`) while keeping SipHash
+  for all author-controlled string keys and preserving external `&HashMap` signatures
+  (`layout_dom_with_images`, `layout_dom_with_resources`, `accessibility_styles_without_layout`,
+  `resolve_scroll_state*`). Adds a separate `ContainerQueryIndex` on `Stylesheet` and
+  `PseudoRuleMap` so `has_container_queries` is O(1) and `node_matches_container_query_rule` skips
+  non-container rules and `class`/attribute splits. Makes `Stylesheet::apply_internal` generic
+  over `AsRef<str>` so `cascade_node_style` passes borrowed `Vec<&str>` classes (and
+  `retained_style_plan` diffs borrowed `HashSet<&str>`). Guards shadow walks in `cascade_walk`,
+  early-exits `resolve_css_counters` when no counters exist, walks siblings directly without
+  `tree.children()` allocations, removes tag `to_string()` in table helpers, shares
+  `font_family`/`font_variation_settings`/`container_names` via `Rc` in `Inherited` with
+  `collect_style_children` leaf skipping and a `settle_pseudo` guard, replaces `flat_map` in
+  `build()` with a plain loop, and outlines `finalize_inline_taffy_node` /
+  `finalize_built_taffy_node` with `#[inline(never)]` so 128-deep trees pass on the default 2 MB
+  Windows debug stack. In a live YouTube `V8 --prof` + `/MAP` profile (`ytprof2` 13,913 ticks vs
+  `ytprof3` 12,089 ticks), `RandomState::hash_one` (486 ticks) and
+  `node_matches_container_query_rule` (110 ticks) vanished from the top 35, `Sip13Rounds::write`
+  fell 288->112 (-61%), `HashMap<NodeId>::insert` fell 215->121 (-44%), `DomTree::children` fell
+  192->99 (-48%), `SplitWhitespace` fell 480->330 (-31%), `layout_dom_once` fell 637->508 (-20%),
+  and `cascade_node_style` fell 131->91 (-31%); in 2-round live YouTube 25 s A/B, `r2-new` reached
+  all 20 lockups, all 10 dialog SVGs, and masthead `Sign in` within 25 s.
 - **Legacy form and document members** (`bootstrap.js`): a probe of 80 members against Chrome's
   values found `form.enctype`/`encoding`/`noValidate`/`acceptCharset`, `input.defaultChecked`,
   `fieldset.elements`, `element.dir`, `select.options` as an `HTMLOptionsCollection`

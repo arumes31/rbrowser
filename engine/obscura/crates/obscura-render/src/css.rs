@@ -2439,6 +2439,51 @@ struct PseudoRule {
     layer: Option<LayerOrder>,
 }
 
+// rbrowser: index @container rules separately so non-container rules and
+// class/attribute splits are skipped when querying container-query subjects.
+#[derive(Clone, Default)]
+struct ContainerQueryIndex {
+    has_rules: bool,
+    by_root: Vec<usize>,
+    by_id: HashMap<String, Vec<usize>>,
+    by_class: HashMap<String, Vec<usize>>,
+    by_attribute: HashMap<String, Vec<usize>>,
+    by_local: HashMap<String, Vec<usize>>,
+    universal: Vec<usize>,
+}
+
+impl ContainerQueryIndex {
+    fn push_keys(&mut self, keys: &[SelectorKey], index: usize, quirks: bool) {
+        self.has_rules = true;
+        for key in keys {
+            match key {
+                SelectorKey::Root => self.by_root.push(index),
+                SelectorKey::Id(value) => self
+                    .by_id
+                    .entry(selector_bucket_key(value, quirks).into_owned())
+                    .or_default()
+                    .push(index),
+                SelectorKey::Class(value) => self
+                    .by_class
+                    .entry(selector_bucket_key(value, quirks).into_owned())
+                    .or_default()
+                    .push(index),
+                SelectorKey::Attribute(value) => self
+                    .by_attribute
+                    .entry(value.clone())
+                    .or_default()
+                    .push(index),
+                SelectorKey::Local(value) => self
+                    .by_local
+                    .entry(value.clone())
+                    .or_default()
+                    .push(index),
+                SelectorKey::Universal => self.universal.push(index),
+            }
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct PseudoRuleMap {
     quirks: bool,
@@ -2449,6 +2494,7 @@ struct PseudoRuleMap {
     by_attribute: HashMap<String, Vec<usize>>,
     by_local: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    cq_index: ContainerQueryIndex,
     candidate_slot_count: usize,
 }
 
@@ -2459,6 +2505,10 @@ impl PseudoRuleMap {
             rule.candidate_slot = u32::try_from(self.candidate_slot_count)
                 .expect("pseudo selector candidate slot count exceeds u32");
             self.candidate_slot_count += 1;
+        }
+        if rule.container_condition_id != ContainerConditionId::NONE {
+            self.cq_index
+                .push_keys(rule.sel.candidate_keys(), index, self.quirks);
         }
         for key in rule.sel.candidate_keys() {
             match key {
@@ -2511,6 +2561,9 @@ impl PseudoRuleMap {
         matcher: &mut Matcher,
         nid: NodeId,
     ) -> bool {
+        if !self.cq_index.has_rules {
+            return false;
+        }
         if self.candidate_slot_count != 0 {
             matcher.begin_candidate_collection(self.candidate_slot_count);
         }
@@ -2519,51 +2572,60 @@ impl PseudoRuleMap {
         };
         node.as_element().is_some_and(|element| {
             self.bucket_matches_container_query_rule(
-                self.by_local.get(element.local.as_ref()),
+                self.cq_index.by_local.get(element.local.as_ref()),
                 tree,
                 matcher,
                 nid,
-            ) || (is_root_element(tree, nid)
+            ) || (!self.cq_index.by_root.is_empty()
+                && is_root_element(tree, nid)
                 && self.bucket_matches_container_query_rule(
-                    (!self.by_root.is_empty()).then_some(&self.by_root),
+                    Some(&self.cq_index.by_root),
                     tree,
                     matcher,
                     nid,
                 ))
-                || node.get_attribute("id").is_some_and(|id| {
-                    self.bucket_matches_container_query_rule(
-                        self.by_id.get(selector_bucket_key(id, self.quirks).as_ref()),
+                || (!self.cq_index.by_id.is_empty()
+                    && node.get_attribute("id").is_some_and(|id| {
+                        self.bucket_matches_container_query_rule(
+                            self.cq_index
+                                .by_id
+                                .get(selector_bucket_key(id, self.quirks).as_ref()),
+                            tree,
+                            matcher,
+                            nid,
+                        )
+                    }))
+                || (!self.cq_index.by_class.is_empty()
+                    && node.get_attribute("class").is_some_and(|classes| {
+                        classes.split_whitespace().any(|class| {
+                            self.bucket_matches_container_query_rule(
+                                self.cq_index
+                                    .by_class
+                                    .get(selector_bucket_key(class, self.quirks).as_ref()),
+                                tree,
+                                matcher,
+                                nid,
+                            )
+                        })
+                    }))
+                || (!self.cq_index.by_attribute.is_empty()
+                    && node.attrs().is_some_and(|attributes| {
+                        attributes.iter().any(|attribute| {
+                            self.bucket_matches_container_query_rule(
+                                self.cq_index.by_attribute.get(attribute.name.local.as_ref()),
+                                tree,
+                                matcher,
+                                nid,
+                            )
+                        })
+                    }))
+                || (!self.cq_index.universal.is_empty()
+                    && self.bucket_matches_container_query_rule(
+                        Some(&self.cq_index.universal),
                         tree,
                         matcher,
                         nid,
-                    )
-                })
-                || node.get_attribute("class").is_some_and(|classes| {
-                    classes.split_whitespace().any(|class| {
-                        self.bucket_matches_container_query_rule(
-                            self.by_class.get(selector_bucket_key(class, self.quirks).as_ref()),
-                            tree,
-                            matcher,
-                            nid,
-                        )
-                    })
-                })
-                || node.attrs().is_some_and(|attributes| {
-                    attributes.iter().any(|attribute| {
-                        self.bucket_matches_container_query_rule(
-                            self.by_attribute.get(attribute.name.local.as_ref()),
-                            tree,
-                            matcher,
-                            nid,
-                        )
-                    })
-                })
-                || self.bucket_matches_container_query_rule(
-                    (!self.universal.is_empty()).then_some(&self.universal),
-                    tree,
-                    matcher,
-                    nid,
-                )
+                    ))
         })
     }
 }
@@ -2836,7 +2898,7 @@ impl PartialEq for ContainerBox {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ContainerSnapshot {
-    pub(crate) boxes: HashMap<NodeId, ContainerBox>,
+    pub(crate) boxes: crate::NodeMap<ContainerBox>,
     pub(crate) root_font_size: f32,
 }
 
@@ -3331,6 +3393,7 @@ pub struct Stylesheet {
     by_attribute: HashMap<String, Vec<usize>>,
     by_local: HashMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    cq_index: ContainerQueryIndex,
     candidate_slot_count: usize,
     /// `sel::before` / `sel::after` rules matched against their ordinary base
     /// selector. Keeping their full declaration cascade supports both literal
@@ -4030,16 +4093,10 @@ impl Stylesheet {
     }
 
     pub(crate) fn has_container_queries(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|rule| rule.container_condition_id != ContainerConditionId::NONE)
-            || self
-                .before_rules
-                .rules
-                .iter()
-                .chain(&self.after_rules.rules)
-                .chain(&self.placeholder_rules.rules)
-                .any(|rule| rule.container_condition_id != ContainerConditionId::NONE)
+        self.cq_index.has_rules
+            || self.before_rules.cq_index.has_rules
+            || self.after_rules.cq_index.has_rules
+            || self.placeholder_rules.cq_index.has_rules
     }
 
     /// Whether `nid` can receive a declaration from any container-conditional
@@ -4071,71 +4128,90 @@ impl Stylesheet {
         matcher: &mut Matcher,
         nid: NodeId,
     ) -> bool {
-        if self.candidate_slot_count != 0 {
-            matcher.begin_candidate_collection(self.candidate_slot_count);
+        if !self.has_container_queries() {
+            return false;
         }
         let Some(node) = tree.borrow_node(nid) else {
             return false;
         };
-        let normal_match = node.as_element().is_some_and(|element| {
-            self.bucket_matches_container_query_rule(
-                self.by_local.get(element.local.as_ref()),
-                tree,
-                matcher,
-                nid,
-            ) || (is_root_element(tree, nid)
-                && self.bucket_matches_container_query_rule(
-                    (!self.by_root.is_empty()).then_some(&self.by_root),
-                    tree,
-                    matcher,
-                    nid,
-                ))
-                || node.get_attribute("id").is_some_and(|id| {
+        let normal_match = self.cq_index.has_rules
+            && {
+                if self.candidate_slot_count != 0 {
+                    matcher.begin_candidate_collection(self.candidate_slot_count);
+                }
+                node.as_element().is_some_and(|element| {
                     self.bucket_matches_container_query_rule(
-                        self.by_id.get(selector_bucket_key(id, tree.is_quirks()).as_ref()),
+                        self.cq_index.by_local.get(element.local.as_ref()),
                         tree,
                         matcher,
                         nid,
-                    )
-                })
-                || node.get_attribute("class").is_some_and(|classes| {
-                    classes.split_whitespace().any(|class| {
-                        self.bucket_matches_container_query_rule(
-                            self.by_class.get(selector_bucket_key(class, tree.is_quirks()).as_ref()),
+                    ) || (!self.cq_index.by_root.is_empty()
+                        && is_root_element(tree, nid)
+                        && self.bucket_matches_container_query_rule(
+                            Some(&self.cq_index.by_root),
                             tree,
                             matcher,
                             nid,
-                        )
-                    })
+                        ))
+                        || (!self.cq_index.by_id.is_empty()
+                            && node.get_attribute("id").is_some_and(|id| {
+                                self.bucket_matches_container_query_rule(
+                                    self.cq_index
+                                        .by_id
+                                        .get(selector_bucket_key(id, tree.is_quirks()).as_ref()),
+                                    tree,
+                                    matcher,
+                                    nid,
+                                )
+                            }))
+                        || (!self.cq_index.by_class.is_empty()
+                            && node.get_attribute("class").is_some_and(|classes| {
+                                classes.split_whitespace().any(|class| {
+                                    self.bucket_matches_container_query_rule(
+                                        self.cq_index.by_class.get(
+                                            selector_bucket_key(class, tree.is_quirks()).as_ref(),
+                                        ),
+                                        tree,
+                                        matcher,
+                                        nid,
+                                    )
+                                })
+                            }))
+                        || (!self.cq_index.by_attribute.is_empty()
+                            && node.attrs().is_some_and(|attributes| {
+                                attributes.iter().any(|attribute| {
+                                    self.bucket_matches_container_query_rule(
+                                        self.cq_index.by_attribute.get(attribute.name.local.as_ref()),
+                                        tree,
+                                        matcher,
+                                        nid,
+                                    )
+                                })
+                            }))
+                        || (!self.cq_index.universal.is_empty()
+                            && self.bucket_matches_container_query_rule(
+                                Some(&self.cq_index.universal),
+                                tree,
+                                matcher,
+                                nid,
+                            ))
                 })
-                || node.attrs().is_some_and(|attributes| {
-                    attributes.iter().any(|attribute| {
-                        self.bucket_matches_container_query_rule(
-                            self.by_attribute.get(attribute.name.local.as_ref()),
-                            tree,
-                            matcher,
-                            nid,
-                        )
-                    })
-                })
-                || self.bucket_matches_container_query_rule(
-                    (!self.universal.is_empty()).then_some(&self.universal),
-                    tree,
-                    matcher,
-                    nid,
-                )
-        });
-        let supports_placeholder = node.as_element().is_some_and(|element| {
-            matches!(element.local.as_ref(), "input" | "textarea")
-        });
-        normal_match
-            || self
+            };
+        if normal_match {
+            return true;
+        }
+        (self.before_rules.cq_index.has_rules
+            && self
                 .before_rules
-                .node_matches_container_query_rule(tree, matcher, nid)
-            || self
-                .after_rules
-                .node_matches_container_query_rule(tree, matcher, nid)
-            || (supports_placeholder
+                .node_matches_container_query_rule(tree, matcher, nid))
+            || (self.after_rules.cq_index.has_rules
+                && self
+                    .after_rules
+                    .node_matches_container_query_rule(tree, matcher, nid))
+            || (self.placeholder_rules.cq_index.has_rules
+                && node.as_element().is_some_and(|element| {
+                    matches!(element.local.as_ref(), "input" | "textarea")
+                })
                 && self
                     .placeholder_rules
                     .node_matches_container_query_rule(tree, matcher, nid))
@@ -4234,6 +4310,7 @@ impl Stylesheet {
             by_attribute: HashMap::new(),
             by_local: HashMap::new(),
             universal: Vec::new(),
+            cq_index: ContainerQueryIndex::default(),
             candidate_slot_count: 0,
             before_rules: PseudoRuleMap { quirks, ..Default::default() },
             after_rules: PseudoRuleMap { quirks, ..Default::default() },
@@ -4474,6 +4551,11 @@ impl Stylesheet {
                 } else {
                     NO_CANDIDATE_SLOT
                 };
+                if container_condition_id != ContainerConditionId::NONE {
+                    sheet
+                        .cq_index
+                        .push_keys(sel.candidate_keys(), idx, quirks);
+                }
                 for key in sel.candidate_keys() {
                     match key {
                         SelectorKey::Root => sheet.by_root.push(idx),
@@ -5069,7 +5151,7 @@ impl Stylesheet {
     /// context precedes specificity and layer order: shadow normal declarations
     /// are weaker than document/inline normal declarations, while shadow
     /// `!important` is stronger than document/inline author-important.
-    pub(crate) fn apply_with_shadow_scopes_at_animation_time(
+    pub(crate) fn apply_with_shadow_scopes_at_animation_time<S: AsRef<str>>(
         &self,
         shadow_host_sheet: Option<&Stylesheet>,
         slotted_scopes: &[ShadowSlottedScope<'_>],
@@ -5078,7 +5160,7 @@ impl Stylesheet {
         matcher: &mut Matcher,
         nid: NodeId,
         id: Option<&str>,
-        classes: &[String],
+        classes: &[S],
         local: &str,
         style: &mut LayoutStyle,
         parent_props: &HashMap<String, String>,
@@ -5108,13 +5190,13 @@ impl Stylesheet {
         )
     }
 
-    fn apply_internal(
+    fn apply_internal<S: AsRef<str>>(
         &self,
         tree: &DomTree,
         matcher: &mut Matcher,
         nid: NodeId,
         id: Option<&str>,
-        classes: &[String],
+        classes: &[S],
         local: &str,
         style: &mut LayoutStyle,
         parent_props: &HashMap<String, String>,
@@ -5236,7 +5318,8 @@ impl Stylesheet {
         }
         for c in classes {
             consider(
-                self.by_class.get(selector_bucket_key(c, tree.is_quirks()).as_ref()),
+                self.by_class
+                    .get(selector_bucket_key(c.as_ref(), tree.is_quirks()).as_ref()),
                 &mut normal_matched,
                 &mut important_matched,
             );
@@ -12639,5 +12722,98 @@ mod tests {
         assert!(wide
             .iter()
             .any(|(_, declarations)| declarations.contains("display: flex")));
+    }
+
+    #[test]
+    fn container_query_index_matches_element_and_pseudo_rules_without_scanning_unconditional_rules() {
+        let tree = obscura_dom::parse_html(
+            r#"<div id="host">
+                <span id="plain" class="plain"></span>
+                <p id="local"></p>
+                <div id="byid"></div>
+                <div id="byclass" class="hit"></div>
+                <div id="byattr" data-cq="1"></div>
+                <div id="before" class="b"></div>
+                <div id="after" class="a"></div>
+                <input id="ph" placeholder="x">
+            </div>"#,
+        );
+        let id = |name| tree.get_element_by_id(name).unwrap();
+        let unconditional = Stylesheet::parse(
+            &tree,
+            &[r#"
+                p { color: red }
+                .plain { color: blue }
+                #byid { color: green }
+                [data-cq] { color: black }
+                .b::before { content: "x" }
+                .a::after { content: "y" }
+                input::placeholder { color: gray }
+            "#
+            .to_string()],
+        );
+        assert!(!unconditional.has_container_queries());
+        let mut matcher = tree.matcher();
+        assert!(!unconditional.node_matches_container_query_rule(&tree, &mut matcher, id("plain")));
+        assert!(!unconditional.node_matches_container_query_rule(&tree, &mut matcher, id("before")));
+
+        let sheet = Stylesheet::parse(
+            &tree,
+            &[r#"
+                .plain { color: blue }
+                @container (min-width: 100px) {
+                    p { width: 10px }
+                    #byid { width: 20px }
+                    .hit { width: 30px }
+                    [data-cq] { width: 40px }
+                    .b::before { content: "b" }
+                    .a::after { content: "a" }
+                    input::placeholder { color: red }
+                }
+            "#
+            .to_string()],
+        );
+        assert!(sheet.has_container_queries());
+        assert!(!sheet.node_matches_container_query_rule(&tree, &mut matcher, id("plain")));
+        for matched in ["local", "byid", "byclass", "byattr", "before", "after", "ph"] {
+            assert!(
+                sheet.node_matches_container_query_rule(&tree, &mut matcher, id(matched)),
+                "{matched} should match cq_index"
+            );
+        }
+        // Pseudo rules must not falsely match plain element rules with unrelated tags/classes.
+        assert!(!sheet.node_matches_container_query_rule(&tree, &mut matcher, id("host")));
+
+        // Appending a @container rule through continuation must update cq_index too.
+        let mut state = ParseContinuation::default();
+        let mut continued = Stylesheet::parse(&tree, &[".plain { color: blue }".to_string()]);
+        assert!(!continued.has_container_queries());
+        continued.append_sources(
+            &tree,
+            &["@container (min-width: 50px) { .plain { width: 5px } }".to_string()],
+            (1280.0, 720.0),
+            CssMediaType::Screen,
+            &mut state,
+        );
+        assert!(continued.has_container_queries());
+        assert!(continued.node_matches_container_query_rule(&tree, &mut matcher, id("plain")));
+
+        // :root and universal container rules also index properly.
+        let root_id = tree.descendants(tree.document())
+            .into_iter()
+            .find(|nid| tree.with_node(*nid, |n| n.is_element()).unwrap_or(false))
+            .unwrap();
+        let root_sheet = Stylesheet::parse(
+            &tree,
+            &["@container (min-width: 10px) { :root { width: 1px } }".to_string()],
+        );
+        assert!(root_sheet.node_matches_container_query_rule(&tree, &mut matcher, root_id));
+        assert!(!root_sheet.node_matches_container_query_rule(&tree, &mut matcher, id("plain")));
+
+        let universal_sheet = Stylesheet::parse(
+            &tree,
+            &["@container (min-width: 10px) { * { width: 1px } }".to_string()],
+        );
+        assert!(universal_sheet.node_matches_container_query_rule(&tree, &mut matcher, id("plain")));
     }
 }

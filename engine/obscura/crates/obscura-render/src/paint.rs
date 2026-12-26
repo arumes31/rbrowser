@@ -8,6 +8,7 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use obscura_dom::tree::{DomTree, NodeId};
 use std::cell::RefCell;
+use crate::{FxHashMap, NodeMap, NodeSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tiny_skia::{
@@ -172,7 +173,7 @@ struct CachedRasterPaint {
 #[derive(Default)]
 struct HtmlImageRequests {
     // Request key, failure state, arena identity, generation, successful metadata.
-    nodes: HashMap<NodeId, (Arc<str>, bool, u64, Option<u64>, Option<crate::ReplacedIntrinsic>)>,
+    nodes: NodeMap<(Arc<str>, bool, u64, Option<u64>, Option<crate::ReplacedIntrinsic>)>,
     cohorts: HashMap<Arc<str>, HtmlImageCohort>,
     next_generation: u64,
     successful_keys: usize,
@@ -182,7 +183,7 @@ struct HtmlImageRequests {
 struct HtmlImageCohort {
     // Terminal members remain indexed while another transport of their own
     // attempt may finish. Every indexed member also occupies one bounded node record.
-    attempts: HashMap<u64, HashSet<NodeId>>,
+    attempts: FxHashMap<u64, NodeSet>,
     count: usize,
     successful: usize,
     pending: Option<u64>,
@@ -334,7 +335,7 @@ pub struct RenderResourceCache {
     raster_paint_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
-    content_image_intrinsics: HashMap<obscura_dom::tree::NodeId, RememberedContentImageIntrinsic>,
+    content_image_intrinsics: NodeMap<RememberedContentImageIntrinsic>,
     content_image_intrinsic_order: VecDeque<obscura_dom::tree::NodeId>,
     max_content_image_intrinsics: usize,
     #[cfg(test)]
@@ -384,7 +385,7 @@ impl RenderResourceCache {
             raster_paint_bytes: 0,
             max_entries,
             max_bytes,
-            content_image_intrinsics: HashMap::new(),
+            content_image_intrinsics: NodeMap::default(),
             content_image_intrinsic_order: VecDeque::new(),
             max_content_image_intrinsics: max_entries.min(DEFAULT_CONTENT_IMAGE_INTRINSIC_ENTRIES),
             #[cfg(test)]
@@ -1115,15 +1116,15 @@ impl RenderResourceCache {
     fn seed_content_image_intrinsics(
         &mut self,
         tree: &DomTree,
-        intrinsic: &mut HashMap<obscura_dom::tree::NodeId, crate::ReplacedIntrinsic>,
-        selected: &mut HashMap<obscura_dom::tree::NodeId, SelectedImage>,
-    ) -> HashSet<obscura_dom::tree::NodeId> {
+        intrinsic: &mut NodeMap<crate::ReplacedIntrinsic>,
+        selected: &mut NodeMap<SelectedImage>,
+    ) -> NodeSet {
         let remembered = self
             .content_image_intrinsics
             .iter()
             .map(|(&nid, value)| (nid, value.clone()))
             .collect::<Vec<_>>();
-        let mut seeded = HashSet::with_capacity(remembered.len());
+        let mut seeded = NodeSet::with_capacity_and_hasher(remembered.len(), Default::default());
         for (nid, value) in remembered {
             let is_live_image = tree.get_node(nid).is_some_and(|node| {
                 node.as_element()
@@ -1501,10 +1502,10 @@ pub struct PreparedRender {
     base_url: Option<String>,
     has_dynamic_fonts: bool,
     content_size: (f32, f32),
-    viewport_fixed: std::collections::HashSet<obscura_dom::tree::NodeId>,
+    viewport_fixed: NodeSet,
     sticky: crate::StickyLayout,
     scroll_tree: crate::dom::ScrollTree,
-    selected_images: HashMap<obscura_dom::tree::NodeId, SelectedImage>,
+    selected_images: NodeMap<SelectedImage>,
     svg_fonts: Arc<usvg::fontdb::Database>,
     layout: crate::DomLayout,
     // Owned by the same document preparation as the final layout; replaced on
@@ -1711,7 +1712,7 @@ impl PreparedRender {
         self.content_size
     }
 
-    pub fn viewport_fixed_nodes(&self) -> &std::collections::HashSet<obscura_dom::tree::NodeId> {
+    pub fn viewport_fixed_nodes(&self) -> &NodeSet {
         &self.viewport_fixed
     }
 
@@ -1862,7 +1863,7 @@ impl PreparedRender {
             tree: &DomTree,
             laid: &crate::DomLayout,
             movement: &[(f32, f32)],
-            viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
+            viewport_fixed: &NodeSet,
             id: obscura_dom::tree::NodeId,
             inherited: Option<crate::dom::OverflowClip>,
             out: &mut [Option<crate::dom::OverflowClip>],
@@ -3707,7 +3708,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
                 animation_sample, &mut timeline,
             ) {
                 // Debug text so NaN rects compare equal.
-                let differ = |a: &HashMap<NodeId, crate::Rect>, b: &HashMap<NodeId, crate::Rect>| a.len().abs_diff(b.len())
+                let differ = |a: &NodeMap<crate::Rect>, b: &NodeMap<crate::Rect>| a.len().abs_diff(b.len())
                     + a.iter().filter(|(n, r)| format!("{r:?}") != format!("{:?}", b.get(n).unwrap_or(&crate::Rect::default()))).count();
                 eprintln!("[animation-oracle] t={} rects_differ={} transforms_equal={}",
                     animation_sample.time.milliseconds, differ(&full.layout.rects, &previous.layout.rects),
@@ -3892,7 +3893,7 @@ pub fn prepare_dom_with_retained_styles_with_animation_state(
 
 fn retained_animation_restyle_mutations(
     tree: &DomTree,
-    styles: &HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>,
+    styles: &NodeMap<crate::LayoutStyle>,
     animation_timeline: &crate::AnimationTimelineState,
 ) -> Vec<crate::dom::RetainedStyleMutation> {
     let connected = |node: obscura_dom::tree::NodeId| {
@@ -3957,11 +3958,11 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     let source_intrinsic = remembered_content_nodes
         .iter()
         .filter_map(|nid| intrinsic.get(nid).copied().map(|value| (*nid, value)))
-        .collect::<HashMap<_, _>>();
+        .collect::<NodeMap<_>>();
     let source_selected_images = remembered_content_nodes
         .iter()
         .filter_map(|nid| selected_images.get(nid).cloned().map(|value| (*nid, value)))
-        .collect::<HashMap<_, _>>();
+        .collect::<NodeMap<_>>();
     let seeded_content_images =
         resources.seed_content_image_intrinsics(tree, &mut intrinsic, &mut selected_images);
     let sources = collect_font_sources(tree, viewport, media_type, base_url, dynamic_fonts);
@@ -3969,7 +3970,7 @@ fn prepare_dom_with_dynamic_fonts_and_stylesheet_cache_internal(
     // so with SVG text every face stays loaded.
     let svg_text = has_inline_svg_text(tree);
     let mut fonts = None;
-    let mut layout = |resources: &mut RenderResourceCache, intrinsic: &HashMap<NodeId, crate::ReplacedIntrinsic>,
+    let mut layout = |resources: &mut RenderResourceCache, intrinsic: &NodeMap<crate::ReplacedIntrinsic>,
         retained, mutations: &[crate::dom::RetainedStyleMutation], query_seed: &mut Option<RetainedStyleMaps>, container_seed: &mut Option<crate::css::ContainerSnapshot>| {
         layout_dom_with_query_seed(
             tree, viewport, intrinsic,
@@ -4829,11 +4830,11 @@ fn paint_laid_dom_scrolled(
     shared_scroll_state: Option<&ScrollPaintState<'_>>,
     mut pixmap: Pixmap,
     image_cache: &mut RenderResourceCache,
-    selected_images: &HashMap<obscura_dom::tree::NodeId, SelectedImage>,
+    selected_images: &NodeMap<SelectedImage>,
     canvas_surfaces: &dyn CanvasSurfaceSource,
     svg_fonts: &Arc<usvg::fontdb::Database>,
     content_size: (f32, f32),
-    viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
+    viewport_fixed: &NodeSet,
     sticky: &crate::StickyLayout,
     scroll_tree: &crate::dom::ScrollTree,
     laid: &mut crate::DomLayout,
@@ -4919,13 +4920,13 @@ fn paint_laid_dom_scrolled(
     // their painting is owned by that raster, so they are skipped in both the
     // box/text loop below and the inline-formatting loop after it (an svg
     // `<text>` element must not also paint its glyphs on top of the raster).
-    let mut svg_subtree_skip: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut svg_subtree_skip: NodeSet =
+        NodeSet::default();
     // Text is painted in a second pass, after the box-order loop. Remember
     // every subtree already painted into an opacity layer so its shaped text
     // is not drawn a second time at full opacity in the outer pass.
-    let mut opacity_subtree_skip: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut opacity_subtree_skip: NodeSet =
+        NodeSet::default();
     // External sprite symbols, keyed by "url#id", extracted from a fetched
     // sprite file so a `<use href="url#id">` resolves. One sprite backs many
     // icons (a whole logo/icon band), so cache the parsed symbol across every
@@ -4962,11 +4963,11 @@ fn paint_laid_dom_scrolled(
     let mut pos_layers: Vec<(i32, Vec<obscura_dom::tree::NodeId>, bool)> = Vec::new();
     let mut float_layers: Vec<obscura_dom::tree::NodeId> = Vec::new();
     let mut normal: Vec<obscura_dom::tree::NodeId> = Vec::new();
-    let mut consumed: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut consumed: NodeSet =
+        NodeSet::default();
     // rbrowser: members of the z >= 0 layers. They paint after the in-flow inline text below.
-    let mut late_members: std::collections::HashSet<obscura_dom::tree::NodeId> =
-        std::collections::HashSet::new();
+    let mut late_members: NodeSet =
+        NodeSet::default();
     let mut paint_nodes = paint_root.into_iter().collect::<Vec<_>>();
     paint_nodes.extend(crate::dom::rendered_descendants(
         tree,
@@ -5102,13 +5103,13 @@ fn paint_laid_dom_scrolled(
     let mut generated_after_at: Vec<Vec<crate::dom::GeneratedBox>> =
         vec![Vec::new(); paint_order.len()];
     if !laid.generated_boxes.is_empty() {
-        let paint_indices: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
+        let paint_indices: NodeMap<usize> =
             paint_order
                 .iter()
                 .enumerate()
                 .map(|(index, &nid)| (nid, index))
                 .collect();
-        let mut last_index: std::collections::HashMap<obscura_dom::tree::NodeId, usize> =
+        let mut last_index: NodeMap<usize> =
             paint_indices.clone();
         let dom_preorder = paint_nodes.clone();
         for nid in dom_preorder.into_iter().rev() {
@@ -6865,11 +6866,11 @@ struct ScrollPaintState<'a> {
     tree: &'a DomTree,
     viewport: (f32, f32),
     scroll: (f32, f32),
-    viewport_fixed: &'a std::collections::HashSet<obscura_dom::tree::NodeId>,
-    sticky: Arc<std::collections::HashMap<obscura_dom::tree::NodeId, (f32, f32)>>,
-    sticky_clips: Arc<std::collections::HashMap<obscura_dom::tree::NodeId, (f32, f32)>>,
+    viewport_fixed: &'a NodeSet,
+    sticky: Arc<NodeMap<(f32, f32)>>,
+    sticky_clips: Arc<NodeMap<(f32, f32)>>,
     viewport_fixed_clips:
-        Arc<std::collections::HashMap<obscura_dom::tree::NodeId, Option<crate::dom::OverflowClip>>>,
+        Arc<NodeMap<Option<crate::dom::OverflowClip>>>,
     resolved: Option<&'a ResolvedScrollState>,
     clip_scope_root: Option<obscura_dom::tree::NodeId>,
     surface_extent: Option<(f32, f32)>,
@@ -6880,20 +6881,17 @@ struct ScrollPaintState<'a> {
 fn viewport_fixed_clip_map(
     tree: &DomTree,
     laid: &crate::DomLayout,
-    viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
-    sticky: &std::collections::HashMap<obscura_dom::tree::NodeId, (f32, f32)>,
-) -> std::collections::HashMap<obscura_dom::tree::NodeId, Option<crate::dom::OverflowClip>> {
+    viewport_fixed: &NodeSet,
+    sticky: &NodeMap<(f32, f32)>,
+) -> NodeMap<Option<crate::dom::OverflowClip>> {
     fn walk(
         tree: &DomTree,
         laid: &crate::DomLayout,
-        viewport_fixed: &std::collections::HashSet<obscura_dom::tree::NodeId>,
-        sticky: &std::collections::HashMap<obscura_dom::tree::NodeId, (f32, f32)>,
+        viewport_fixed: &NodeSet,
+        sticky: &NodeMap<(f32, f32)>,
         id: obscura_dom::tree::NodeId,
         inherited: Option<crate::dom::OverflowClip>,
-        out: &mut std::collections::HashMap<
-            obscura_dom::tree::NodeId,
-            Option<crate::dom::OverflowClip>,
-        >,
+        out: &mut NodeMap<Option<crate::dom::OverflowClip>>,
     ) {
         out.insert(id, inherited.clone());
         let next = match (laid.styles.get(&id), laid.rects.get(&id)) {
@@ -6922,7 +6920,7 @@ fn viewport_fixed_clip_map(
         }
     }
 
-    let mut out = std::collections::HashMap::with_capacity(viewport_fixed.len());
+    let mut out = NodeMap::with_capacity_and_hasher(viewport_fixed.len(), Default::default());
     for &id in viewport_fixed {
         let starts_subtree = crate::dom::rendered_parent(tree, id)
             .is_none_or(|parent| !viewport_fixed.contains(&parent));
@@ -6939,7 +6937,7 @@ impl<'a> ScrollPaintState<'a> {
         viewport: (f32, f32),
         requested: (f32, f32),
         content: (f32, f32),
-        viewport_fixed: &'a std::collections::HashSet<obscura_dom::tree::NodeId>,
+        viewport_fixed: &'a NodeSet,
         sticky_layout: &crate::StickyLayout,
         scroll_tree: &crate::dom::ScrollTree,
         laid: &crate::DomLayout,
@@ -6976,7 +6974,7 @@ impl<'a> ScrollPaintState<'a> {
             let sticky = Arc::new(if active {
                 sticky_layout.resolved_root_translations(viewport, scroll_tree, scroll)
             } else {
-                std::collections::HashMap::new()
+                NodeMap::default()
             });
             let sticky_clips = Arc::new(sticky_layout.clip_translations_from(&sticky));
             let viewport_fixed_clips =
@@ -7002,7 +7000,7 @@ impl<'a> ScrollPaintState<'a> {
     fn from_resolved(
         tree: &'a DomTree,
         viewport: (f32, f32),
-        viewport_fixed: &'a std::collections::HashSet<obscura_dom::tree::NodeId>,
+        viewport_fixed: &'a NodeSet,
         resolved: &'a ResolvedScrollState,
         clip_scope_root: Option<obscura_dom::tree::NodeId>,
         surface_extent: Option<(f32, f32)>,
@@ -7013,9 +7011,9 @@ impl<'a> ScrollPaintState<'a> {
             viewport,
             scroll: resolved.root_offset(),
             viewport_fixed,
-            sticky: Arc::new(std::collections::HashMap::new()),
-            sticky_clips: Arc::new(std::collections::HashMap::new()),
-            viewport_fixed_clips: Arc::new(std::collections::HashMap::new()),
+            sticky: Arc::new(NodeMap::default()),
+            sticky_clips: Arc::new(NodeMap::default()),
+            viewport_fixed_clips: Arc::new(NodeMap::default()),
             resolved: Some(resolved),
             clip_scope_root,
             surface_extent,
@@ -8817,7 +8815,7 @@ fn load_font_sources(
     sources: &FontSources,
     base_url: Option<&str>,
     cache: &mut RenderResourceCache,
-    styles: Option<&HashMap<NodeId, crate::LayoutStyle>>,
+    styles: Option<&NodeMap<crate::LayoutStyle>>,
 ) -> Vec<crate::inline::WebFont> {
     let mut seen = HashSet::new();
     let mut registered = HashSet::new();
@@ -11165,15 +11163,15 @@ fn collect_image_intrinsics(
     base_url: Option<&str>,
     cache: &mut RenderResourceCache,
 ) -> (
-    HashMap<obscura_dom::tree::NodeId, crate::ReplacedIntrinsic>,
-    HashMap<obscura_dom::tree::NodeId, SelectedImage>,
+    NodeMap<crate::ReplacedIntrinsic>,
+    NodeMap<SelectedImage>,
 ) {
     enum Source {
         Image,
         VideoPoster(String),
     }
-    let mut out = std::collections::HashMap::new();
-    let mut selected = HashMap::new();
+    let mut out = NodeMap::default();
+    let mut selected = NodeMap::default();
     for nid in crate::dom::rendered_descendants(tree, tree.document()) {
         let source = tree.with_node(nid, |node| {
             match node.as_element()?.local.as_ref() {
@@ -11227,14 +11225,14 @@ fn collect_image_intrinsics(
 /// entry was added and layout therefore needs one resource-aware retry.
 fn collect_content_image_intrinsics(
     tree: &DomTree,
-    styles: &std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>,
+    styles: &NodeMap<crate::LayoutStyle>,
     base_url: Option<&str>,
     cache: &mut RenderResourceCache,
-    out: &mut std::collections::HashMap<obscura_dom::tree::NodeId, crate::ReplacedIntrinsic>,
-    selected: &mut HashMap<obscura_dom::tree::NodeId, SelectedImage>,
-    source_intrinsic: &HashMap<obscura_dom::tree::NodeId, crate::ReplacedIntrinsic>,
-    source_selected: &HashMap<obscura_dom::tree::NodeId, SelectedImage>,
-    seeded: &HashSet<obscura_dom::tree::NodeId>,
+    out: &mut NodeMap<crate::ReplacedIntrinsic>,
+    selected: &mut NodeMap<SelectedImage>,
+    source_intrinsic: &NodeMap<crate::ReplacedIntrinsic>,
+    source_selected: &NodeMap<SelectedImage>,
+    seeded: &NodeSet,
 ) -> bool {
     let mut changed = false;
     let mut active = HashSet::new();
@@ -12654,9 +12652,8 @@ fn serialize_svg(tree: &DomTree, root: obscura_dom::tree::NodeId) -> String {
 fn serialize_svg_styled(
     tree: &DomTree,
     root: obscura_dom::tree::NodeId,
-    styles: &std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>,
-    custom_properties: &std::collections::HashMap<
-        obscura_dom::tree::NodeId,
+    styles: &NodeMap<crate::LayoutStyle>,
+    custom_properties: &NodeMap<
         std::rc::Rc<std::collections::HashMap<String, String>>,
     >,
     suppress_opacity_for: Option<obscura_dom::tree::NodeId>,
@@ -12698,10 +12695,9 @@ fn serialize_svg_node(
     tree: &DomTree,
     nid: obscura_dom::tree::NodeId,
     is_root: bool,
-    styles: Option<&std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>>,
+    styles: Option<&NodeMap<crate::LayoutStyle>>,
     custom_properties: Option<
-        &std::collections::HashMap<
-            obscura_dom::tree::NodeId,
+        &NodeMap<
             std::rc::Rc<std::collections::HashMap<String, String>>,
         >,
     >,
@@ -13078,10 +13074,9 @@ fn svg_escape_attr(s: &str, buf: &mut String) {
 fn inject_external_sprites(
     tree: &DomTree,
     root: obscura_dom::tree::NodeId,
-    styles: Option<&std::collections::HashMap<obscura_dom::tree::NodeId, crate::LayoutStyle>>,
+    styles: Option<&NodeMap<crate::LayoutStyle>>,
     custom_properties: Option<
-        &std::collections::HashMap<
-            obscura_dom::tree::NodeId,
+        &NodeMap<
             std::rc::Rc<std::collections::HashMap<String, String>>,
         >,
     >,
@@ -17894,7 +17889,7 @@ mod tests {
         // The first cascade exposes the style image. Feeding its decoded
         // dimensions back through the ordinary intrinsic map must give the
         // source-less replaced element its 30x20 CSS box.
-        let mut intrinsic = std::collections::HashMap::new();
+        let mut intrinsic = NodeMap::default();
         let first = layout_dom_with_web_fonts(&tree, (120.0, 80.0), &intrinsic, &[]);
         let host_id = tree
             .query_selector("#host")
@@ -17923,7 +17918,7 @@ mod tests {
             (0.0, 0.0, 100.0, 40.0)
         );
         let mut cache = RenderResourceCache::default();
-        let mut selected = HashMap::new();
+        let mut selected = NodeMap::default();
         assert!(collect_content_image_intrinsics(
             &tree,
             &first.styles,
@@ -17931,9 +17926,9 @@ mod tests {
             &mut cache,
             &mut intrinsic,
             &mut selected,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashSet::new(),
+            &NodeMap::default(),
+            &NodeMap::default(),
+            &NodeSet::default(),
         ));
         let laid = layout_dom_with_web_fonts(&tree, (120.0, 80.0), &intrinsic, &[]);
         let image_id = tree
@@ -22051,7 +22046,7 @@ mod tests {
             "the timeline accessor must return the exact deduplicated target set"
         );
 
-        let mutations = retained_animation_restyle_mutations(&tree, &HashMap::new(), &timeline);
+        let mutations = retained_animation_restyle_mutations(&tree, &NodeMap::default(), &timeline);
         assert_eq!(
             mutations,
             vec![crate::dom::RetainedStyleMutation::WaapiAnimation { node: connected }],
@@ -22303,7 +22298,7 @@ mod tests {
             candidate
                 .sticky
                 .translations(viewport, candidate_scroll.root_offset),
-            HashMap::new(),
+            NodeMap::default(),
         );
         let candidate_pixels = paint_prepared_with_scroll(
             &tree,

@@ -4101,6 +4101,7 @@ dependencies = [
  "obscura-dom",
  "obscura-ssrf",
  "resvg",
+ "rustc-hash 2.1.5",
  "swash",
  "taffy",
  "tiny-skia 0.12.0",

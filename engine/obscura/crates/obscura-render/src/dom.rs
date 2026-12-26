@@ -7,6 +7,7 @@
 //! correct.
 
 use std::collections::{HashMap, HashSet};
+use crate::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 
 use obscura_dom::tree::{DomTree, Node, NodeId};
@@ -115,7 +116,7 @@ struct NativeButtonIntrinsicContent {
 fn native_button_intrinsic_content(
     tree: &DomTree,
     root: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     font_size: f32,
 ) -> NativeButtonIntrinsicContent {
     fn definite_inline_size(dimension: crate::Dimension, font_size: f32) -> Option<f32> {
@@ -131,7 +132,7 @@ fn native_button_intrinsic_content(
     fn walk(
         tree: &DomTree,
         id: NodeId,
-        styles: &HashMap<NodeId, crate::LayoutStyle>,
+        styles: &FxHashMap<NodeId, crate::LayoutStyle>,
         font_size: f32,
         content: &mut NativeButtonIntrinsicContent,
     ) {
@@ -357,42 +358,42 @@ impl OverflowClip {
 
 /// Per-element border boxes after layout, in viewport coordinates.
 pub struct DomLayout {
-    pub rects: HashMap<NodeId, Rect>,
+    pub rects: FxHashMap<NodeId, Rect>,
     /// Native grid track extents beyond the content box, including unoccupied
     /// tracks. Only element scroll containers expose these through CSSOM.
-    grid_overflow: HashMap<NodeId, Rect>,
+    grid_overflow: FxHashMap<NodeId, Rect>,
     /// Per-line border-box fragments for ordinary non-replaced inline
     /// elements. `rects` retains their union for `getBoundingClientRect()`;
     /// this list is the source for background/border painting and
     /// `getClientRects()` as wrapping support is extended.
-    pub inline_fragments: HashMap<NodeId, Vec<Rect>>,
-    pub styles: HashMap<NodeId, crate::LayoutStyle>,
+    pub inline_fragments: FxHashMap<NodeId, Vec<Rect>>,
+    pub styles: FxHashMap<NodeId, crate::LayoutStyle>,
     /// Computed custom properties in force for each element. Values are
     /// reference-counted because the overwhelmingly common case is inheritance
     /// without an override: an entire subtree can share one cascade map while
     /// CSSOM still exposes every inherited `--token` through
     /// `getComputedStyle()`.
-    pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    pub custom_properties: FxHashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
     /// The per-axis clip inherited from ancestor non-visible overflow, keyed
     /// per node, in SCREEN space (the clip owner's box shifted by the owner's
     /// accumulated translate; see `resolve_clip_rects`). `None` means
     /// unclipped. Does not include the node's own overflow (that only clips
     /// its children, not itself).
-    pub clip_rects: HashMap<NodeId, Option<OverflowClip>>,
+    pub clip_rects: FxHashMap<NodeId, Option<OverflowClip>>,
     /// Accumulated `transform: translate()` per node (own + ancestors), in CSS
     /// px. Only nodes with a non-zero accumulation are present; paint shifts
     /// each box by this to reach screen space.
-    pub translates: HashMap<NodeId, (f32, f32)>,
+    pub translates: FxHashMap<NodeId, (f32, f32)>,
     /// Accumulated authored transforms in immutable document coordinates.
     /// Entries exist only inside a non-identity transformed subtree, keeping
     /// ordinary documents on the allocation-free identity path.
-    pub transforms: HashMap<NodeId, crate::Affine2>,
+    pub transforms: FxHashMap<NodeId, crate::Affine2>,
     /// Per-word geometry for text nodes: a text DOM node lays out as one
     /// taffy leaf per word (see `build_text_words`), each wrapping
     /// independently within its container, so its rendered content is a list
     /// of (box, word text) pairs rather than a single box, unlike every other
     /// node kind. Keyed by the text node's `NodeId`, in layout order.
-    pub text_runs: HashMap<NodeId, Vec<(Rect, String)>>,
+    pub text_runs: FxHashMap<NodeId, Vec<(Rect, String)>>,
     /// Inline formatting contexts that were shaped by cosmic-text (see
     /// `inline`): a single leaf per container, its glyphs held in
     /// `text_engine`. `ifc_items` maps the container's `NodeId` to its item
@@ -400,18 +401,18 @@ pub struct DomLayout {
     #[cfg(feature = "paint")]
     pub text_engine: crate::inline::TextEngine,
     #[cfg(feature = "paint")]
-    pub ifc_items: HashMap<NodeId, usize>,
+    pub ifc_items: FxHashMap<NodeId, usize>,
     /// Anonymous inline-run contexts: a mixed block's consecutive inline
     /// children folded to one shaped leaf each (see `build_mixed_block`).
     /// Keyed by the parent block's `NodeId`, in document order; the leaves
     /// have no DOM node of their own.
     #[cfg(feature = "paint")]
-    pub run_ifc_items: HashMap<NodeId, Vec<usize>>,
+    pub run_ifc_items: FxHashMap<NodeId, Vec<usize>>,
     /// Webfont-shaped items backing the general per-word fallback. Unlike
     /// `run_ifc_items`, these remain keyed by their real DOM text node so they
     /// can paint in exact tree order at each independently wrapped Taffy box.
     #[cfg(feature = "paint")]
-    pub word_ifc_items: HashMap<NodeId, Vec<usize>>,
+    pub word_ifc_items: FxHashMap<NodeId, Vec<usize>>,
     /// Anonymous in-flow boxes generated by `::before`/`::after`. These have
     /// no DOM node of their own, but unlike the legacy text-only fast path
     /// they participate in layout with their pseudo style's real box model.
@@ -643,8 +644,8 @@ impl From<TreeStyleMutation> for RetainedStyleMutation {
 /// these post-layout values; moving ownership avoids cloning their heap-heavy
 /// payloads when a final layout or query-disabled seed is replaced.
 pub(crate) struct RetainedStyleMaps {
-    pub styles: HashMap<NodeId, crate::LayoutStyle>,
-    pub custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    pub styles: FxHashMap<NodeId, crate::LayoutStyle>,
+    pub custom_properties: FxHashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
 }
 
 /// Dense identifier for one scrolling area in a prepared render. Index zero
@@ -695,7 +696,7 @@ pub(crate) struct ScrollTree {
 /// viewport-fixed ownership and root overflow several times per frame.
 pub(crate) struct DerivedLayoutState {
     pub content_size: (f32, f32),
-    pub viewport_fixed: HashSet<NodeId>,
+    pub viewport_fixed: FxHashSet<NodeId>,
     pub sticky: StickyLayout,
     pub scroll_tree: ScrollTree,
 }
@@ -714,8 +715,8 @@ pub(crate) struct DerivedGeometryState {
 #[derive(Debug, Clone, Default)]
 pub struct StickyLayout {
     frames: Vec<StickyFrame>,
-    owners: HashMap<NodeId, NodeId>,
-    clip_owners: HashMap<NodeId, NodeId>,
+    owners: FxHashMap<NodeId, NodeId>,
+    clip_owners: FxHashMap<NodeId, NodeId>,
     // Only populated by the public compatibility constructor. Production
     // prepared renders own the topology separately and avoid duplicating its
     // dense node vectors.
@@ -745,12 +746,12 @@ impl StickyLayout {
         &self,
         viewport: (f32, f32),
         scroll: (f32, f32),
-    ) -> HashMap<NodeId, (f32, f32)> {
+    ) -> FxHashMap<NodeId, (f32, f32)> {
         if let Some(scroll_tree) = &self.compatibility_scroll_tree {
             let cumulative = root_only_cumulative_scroll(scroll_tree, scroll);
             return self.resolved_frame_offsets(viewport, scroll_tree, &cumulative);
         }
-        let mut frame_offsets = HashMap::with_capacity(self.frames.len());
+        let mut frame_offsets = FxHashMap::with_capacity_and_hasher(self.frames.len(), Default::default());
         for frame in &self.frames {
             let inherited = frame
                 .parent_sticky
@@ -808,7 +809,7 @@ impl StickyLayout {
         viewport: (f32, f32),
         scroll_tree: &ScrollTree,
         cumulative_scroll: &[(f32, f32)],
-    ) -> HashMap<NodeId, (f32, f32)> {
+    ) -> FxHashMap<NodeId, (f32, f32)> {
         let frame_offsets = self.resolved_frame_offsets(viewport, scroll_tree, cumulative_scroll);
         self.owners
             .iter()
@@ -821,7 +822,7 @@ impl StickyLayout {
         viewport: (f32, f32),
         scroll_tree: &ScrollTree,
         scroll: (f32, f32),
-    ) -> HashMap<NodeId, (f32, f32)> {
+    ) -> FxHashMap<NodeId, (f32, f32)> {
         let cumulative = root_only_cumulative_scroll(scroll_tree, scroll);
         self.resolved_translations(viewport, scroll_tree, &cumulative)
     }
@@ -831,8 +832,8 @@ impl StickyLayout {
         viewport: (f32, f32),
         scroll_tree: &ScrollTree,
         cumulative_scroll: &[(f32, f32)],
-    ) -> HashMap<NodeId, (f32, f32)> {
-        let mut frame_offsets = HashMap::with_capacity(self.frames.len());
+    ) -> FxHashMap<NodeId, (f32, f32)> {
+        let mut frame_offsets = FxHashMap::with_capacity_and_hasher(self.frames.len(), Default::default());
         for frame in &self.frames {
             let inherited = frame
                 .parent_sticky
@@ -957,7 +958,7 @@ impl StickyLayout {
         &self,
         viewport: (f32, f32),
         scroll: (f32, f32),
-    ) -> HashMap<NodeId, (f32, f32)> {
+    ) -> FxHashMap<NodeId, (f32, f32)> {
         let frame_offsets = self.frame_offsets(viewport, scroll);
         self.owners
             .iter()
@@ -970,8 +971,8 @@ impl StickyLayout {
     /// while a clip established inside the sticky subtree moves with it.
     pub fn clip_translations_from(
         &self,
-        translations: &HashMap<NodeId, (f32, f32)>,
-    ) -> HashMap<NodeId, (f32, f32)> {
+        translations: &FxHashMap<NodeId, (f32, f32)>,
+    ) -> FxHashMap<NodeId, (f32, f32)> {
         self.clip_owners
             .iter()
             .filter_map(|(&id, owner)| translations.get(owner).copied().map(|offset| (id, offset)))
@@ -1082,7 +1083,7 @@ impl DomLayout {
         &self,
         tree: &DomTree,
         viewport: (f32, f32),
-        viewport_fixed: &HashSet<NodeId>,
+        viewport_fixed: &FxHashSet<NodeId>,
     ) -> DerivedGeometryState {
         let nodes = rendered_descendants(tree, tree.document());
         self.derived_geometry_with_fixed_in(tree, viewport, viewport_fixed, &nodes)
@@ -1092,7 +1093,7 @@ impl DomLayout {
         &self,
         tree: &DomTree,
         viewport: (f32, f32),
-        viewport_fixed: &HashSet<NodeId>,
+        viewport_fixed: &FxHashSet<NodeId>,
         nodes: &[NodeId],
     ) -> DerivedGeometryState {
         let content_size = self.scrolling_content_size_with_fixed(tree, viewport, viewport_fixed);
@@ -1110,7 +1111,7 @@ impl DomLayout {
     /// chain, which avoids underflow making a deep fractional-opacity subtree
     /// incorrectly disappear.
     pub(crate) fn refresh_effective_visibility(&mut self, tree: &DomTree) {
-        let mut inherited: HashMap<NodeId, (bool, bool)> = HashMap::new();
+        let mut inherited: FxHashMap<NodeId, (bool, bool)> = FxHashMap::default();
         for id in rendered_descendants(tree, tree.document()) {
             let parent_state = rendered_parent(tree, id)
                 .and_then(|parent| inherited.get(&parent).copied())
@@ -1217,19 +1218,19 @@ impl DomLayout {
     /// stationary when the document scrolls. A fixed element captured by a
     /// transformed/filter/contain ancestor remains in the document scrolling
     /// coordinate space instead.
-    pub fn viewport_fixed_nodes(&self, tree: &DomTree) -> HashSet<NodeId> {
+    pub fn viewport_fixed_nodes(&self, tree: &DomTree) -> FxHashSet<NodeId> {
         if !self.styles.values().any(|style| style.position_fixed) {
-            return HashSet::new();
+            return FxHashSet::default();
         }
         let nodes = rendered_descendants(tree, tree.document());
         self.viewport_fixed_nodes_in(tree, &nodes)
     }
 
-    fn viewport_fixed_nodes_in(&self, tree: &DomTree, nodes: &[NodeId]) -> HashSet<NodeId> {
+    fn viewport_fixed_nodes_in(&self, tree: &DomTree, nodes: &[NodeId]) -> FxHashSet<NodeId> {
         if !self.styles.values().any(|style| style.position_fixed) {
-            return HashSet::new();
+            return FxHashSet::default();
         }
-        let mut fixed = HashSet::new();
+        let mut fixed = FxHashSet::default();
         let node_capacity = nodes
             .iter()
             .map(|id| id.index())
@@ -1273,7 +1274,7 @@ impl DomLayout {
         tree: &DomTree,
         viewport: (f32, f32),
         root_content_size: (f32, f32),
-        viewport_fixed: &HashSet<NodeId>,
+        viewport_fixed: &FxHashSet<NodeId>,
     ) -> ScrollTree {
         let nodes = rendered_descendants(tree, tree.document());
         self.scroll_tree_in(tree, viewport, root_content_size, viewport_fixed, &nodes)
@@ -1284,7 +1285,7 @@ impl DomLayout {
         tree: &DomTree,
         viewport: (f32, f32),
         root_content_size: (f32, f32),
-        viewport_fixed: &HashSet<NodeId>,
+        viewport_fixed: &FxHashSet<NodeId>,
         nodes: &[NodeId],
     ) -> ScrollTree {
         let node_capacity = nodes
@@ -1333,7 +1334,7 @@ impl DomLayout {
             inherited_owner: Option<ScrollId>,
             parent_fixed: bool,
             use_shadow: bool,
-            viewport_fixed: &HashSet<NodeId>,
+            viewport_fixed: &FxHashSet<NodeId>,
             affine_coordinate_space: &[bool],
             containers: &mut Vec<ScrollContainer>,
             node_container: &mut [Option<ScrollId>],
@@ -1581,7 +1582,7 @@ impl DomLayout {
         &self,
         tree: &DomTree,
         viewport: (f32, f32),
-        fixed: &HashSet<NodeId>,
+        fixed: &FxHashSet<NodeId>,
     ) -> (f32, f32) {
         let mut right = viewport.0.max(0.0);
         let mut bottom = viewport.1.max(0.0);
@@ -1867,11 +1868,11 @@ fn accumulate_scrolling_overflow(
     tree: &DomTree,
     id: NodeId,
     inherited_clip: Option<OverflowClip>,
-    fixed: &HashSet<NodeId>,
-    rects: &HashMap<NodeId, Rect>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    translates: &HashMap<NodeId, (f32, f32)>,
-    transforms: &HashMap<NodeId, crate::Affine2>,
+    fixed: &FxHashSet<NodeId>,
+    rects: &FxHashMap<NodeId, Rect>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    translates: &FxHashMap<NodeId, (f32, f32)>,
+    transforms: &FxHashMap<NodeId, crate::Affine2>,
     right: &mut f32,
     bottom: &mut f32,
 ) {
@@ -1931,7 +1932,7 @@ fn accumulate_scrolling_overflow(
     }
 }
 
-fn is_viewport_overflow_source(id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>) -> bool {
+fn is_viewport_overflow_source(id: NodeId, styles: &FxHashMap<NodeId, crate::LayoutStyle>) -> bool {
     styles
         .get(&id)
         .is_some_and(|style| style.overflow_propagated_to_viewport)
@@ -1940,7 +1941,7 @@ fn is_viewport_overflow_source(id: NodeId, styles: &HashMap<NodeId, crate::Layou
 fn mark_viewport_overflow_source(
     tree: &DomTree,
     root: NodeId,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
 ) {
     let root_is_html = tree.borrow_node(root).is_some_and(|node| {
         node.as_element()
@@ -1992,9 +1993,9 @@ fn sync_resolved_percentage_padding(
     taffy_tree: &TaffyTree<usize>,
     taffy_root: taffy::NodeId,
     initial_containing_block_width: f32,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
     generated: &[GeneratedBoxBuild],
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
 ) {
     let has_percentage_padding = styles.values().any(|style| {
         style.padding_percent.iter().any(Option::is_some)
@@ -2030,9 +2031,9 @@ fn sync_resolved_percentage_padding(
         taffy_tree: &TaffyTree<usize>,
         node: taffy::NodeId,
         containing_block_width: f32,
-        id_map: &HashMap<taffy::NodeId, NodeId>,
-        generated: &HashMap<taffy::NodeId, (NodeId, GeneratedBoxKind)>,
-        styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+        id_map: &FxHashMap<taffy::NodeId, NodeId>,
+        generated: &FxHashMap<taffy::NodeId, (NodeId, GeneratedBoxKind)>,
+        styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
     ) {
         let Ok(layout) = taffy_tree.layout(node) else {
             return;
@@ -2107,9 +2108,9 @@ fn resolve_inline_percentage_heights(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
     taffy_root: taffy::NodeId,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    definite_height_nodes: &HashSet<NodeId>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    definite_height_nodes: &FxHashSet<NodeId>,
 ) -> bool {
     if definite_height_nodes.is_empty()
         || !styles
@@ -2125,9 +2126,9 @@ fn resolve_inline_percentage_heights(
         node: taffy::NodeId,
         nearest_dom_parent: Option<NodeId>,
         containing_block_height: f32,
-        id_map: &HashMap<taffy::NodeId, NodeId>,
-        styles: &HashMap<NodeId, crate::LayoutStyle>,
-        definite_height_nodes: &HashSet<NodeId>,
+        id_map: &FxHashMap<taffy::NodeId, NodeId>,
+        styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+        definite_height_nodes: &FxHashSet<NodeId>,
         changed: &mut bool,
     ) {
         let Ok(layout) = taffy_tree.layout(node) else {
@@ -2214,8 +2215,8 @@ fn resolve_inline_percentage_heights(
 }
 
 fn sync_positioned_pseudo_percentage_padding(
-    rects: &HashMap<NodeId, Rect>,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    rects: &FxHashMap<NodeId, Rect>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
 ) {
     let has_positioned_percentage_padding = styles.values().any(|style| {
         [
@@ -2270,26 +2271,26 @@ fn sync_positioned_pseudo_percentage_padding(
 /// rects are captured separately; see `compute_absolute_rects`).
 #[derive(Default)]
 struct IfcRegistry {
-    whole: HashMap<NodeId, usize>,
-    runs: HashMap<NodeId, Vec<usize>>,
-    word_items: HashMap<NodeId, Vec<usize>>,
+    whole: FxHashMap<NodeId, usize>,
+    runs: FxHashMap<NodeId, Vec<usize>>,
+    word_items: FxHashMap<NodeId, Vec<usize>>,
     /// Zero-sized inline placeholders retain out-of-flow source positions
     /// without changing the real box's percentage containing block.
-    static_positions: HashMap<NodeId, taffy::NodeId>,
+    static_positions: FxHashMap<NodeId, taffy::NodeId>,
     generated: Vec<GeneratedBoxBuild>,
     /// Specified column widths per table grid node, from `<col>` elements and
     /// colspan-1 cells: `(px, percent)` per column index. Consumed by the
     /// table column-balancing pass in `layout_dom_with_images`, which pins
     /// specified columns instead of sizing them purely from content.
-    table_cols: HashMap<taffy::NodeId, (Vec<Option<f32>>, Vec<Option<f32>>)>,
+    table_cols: FxHashMap<taffy::NodeId, (Vec<Option<f32>>, Vec<Option<f32>>)>,
     /// Column constraints for the fixed table-layout algorithm. Unlike
     /// `table_cols`, these are sourced only from columns and the first row and
     /// deliberately exclude later-row intrinsic content.
-    fixed_table_cols: HashMap<taffy::NodeId, Vec<FixedTableColumn>>,
+    fixed_table_cols: FxHashMap<taffy::NodeId, Vec<FixedTableColumn>>,
     /// Minimum row heights per table grid node, one entry per source row.
     /// The post-width row-sizing pass combines these with each cell's final
     /// content height and pins the tracks before vertical alignment.
-    table_rows: HashMap<taffy::NodeId, Vec<Option<f32>>>,
+    table_rows: FxHashMap<taffy::NodeId, Vec<Option<f32>>>,
     /// Floats whose direct block parent does not establish a block formatting
     /// context and whose exclusion can therefore continue through later
     /// descendant blocks of the same BFC. The first layout pass gives these
@@ -2301,7 +2302,7 @@ struct IfcRegistry {
     /// one measured leaf gives Taffy no descendant at which the shared BFC
     /// float context can shorten the line while retaining the block's full
     /// border-box width.
-    float_aware_blocks: HashSet<NodeId>,
+    float_aware_blocks: FxHashSet<NodeId>,
     /// CSS multi-column containers built as a row of anonymous block
     /// fragmentainers. All in-flow boxes start in the first fragmentainer so
     /// the preliminary layout measures them at the final column width; the
@@ -2351,12 +2352,12 @@ fn resolve_clip_rects(
     inherited: Option<OverflowClip>,
     tx: f32,
     ty: f32,
-    rects: &HashMap<NodeId, Rect>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    clip_rects: &mut HashMap<NodeId, Option<OverflowClip>>,
-    translates: &mut HashMap<NodeId, (f32, f32)>,
+    rects: &FxHashMap<NodeId, Rect>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    clip_rects: &mut FxHashMap<NodeId, Option<OverflowClip>>,
+    translates: &mut FxHashMap<NodeId, (f32, f32)>,
     parent_transform: crate::Affine2,
-    transforms: &mut HashMap<NodeId, crate::Affine2>,
+    transforms: &mut FxHashMap<NodeId, crate::Affine2>,
     root_font_size: f32,
     viewport: (f32, f32),
     use_shadow: bool,
@@ -2783,10 +2784,10 @@ fn cascade_node_style(
     id: NodeId,
     sheet: &crate::css::Stylesheet,
     document_sheet: &crate::css::Stylesheet,
-    shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
+    shadow_sheets: &FxHashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: &mut HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
+    custom_properties: &mut FxHashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
     parent_props: &std::rc::Rc<HashMap<String, String>>,
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
@@ -2795,7 +2796,7 @@ fn cascade_node_style(
     animation_timeline: &mut crate::AnimationTimelineState,
     inherited_cell_padding: Option<f32>,
     inherited_color_scheme_dark: bool,
-    fresh_styles: Option<&HashSet<NodeId>>,
+    fresh_styles: Option<&FxHashSet<NodeId>>,
     ancestor_display_none: bool,
 ) -> Option<(
     std::rc::Rc<HashMap<String, String>>,
@@ -2955,9 +2956,9 @@ fn cascade_node_style(
         apply_presentational_hints(&node, &mut style);
         apply_picture_source_hints(tree, id, viewport, &mut style);
         let node_id = node.get_attribute("id");
-        let classes: Vec<String> = node
+        let classes: Vec<&str> = node
             .get_attribute("class")
-            .map(|c| c.split_whitespace().map(|s| s.to_string()).collect())
+            .map(|c| c.split_whitespace().collect())
             .unwrap_or_default();
         let shadow_host_sheet = tree
             .shadow_root(id)
@@ -3080,10 +3081,10 @@ fn cascade_walk(
     id: NodeId,
     sheet: &crate::css::Stylesheet,
     document_sheet: &crate::css::Stylesheet,
-    shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
+    shadow_sheets: &FxHashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     matcher: &mut obscura_dom::selector::Matcher,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: &mut HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
+    custom_properties: &mut FxHashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
     parent_props: &std::rc::Rc<HashMap<String, String>>,
     container_evaluator: &mut Option<&mut crate::css::ContainerQueryEvaluator<'_>>,
     quirks_mode: bool,
@@ -3092,7 +3093,7 @@ fn cascade_walk(
     animation_timeline: &mut crate::AnimationTimelineState,
     inherited_cell_padding: Option<f32>,
     inherited_color_scheme_dark: bool,
-    fresh_styles: Option<&HashSet<NodeId>>,
+    fresh_styles: Option<&FxHashSet<NodeId>>,
 ) {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum MatcherBase {
@@ -3136,6 +3137,7 @@ fn cascade_walk(
         use_container_evaluator: true,
     })];
 
+    let use_shadow = tree.has_connected_shadow_roots();
     while let Some(item) = work.pop() {
         match item {
             Work::PopAncestor(id) => {
@@ -3214,58 +3216,62 @@ fn cascade_walk(
                 // LIFO: push the later phases first so regular children run
                 // first, then assigned nodes, then the shadow subtree, all in
                 // document order.
-                if let Some(root) = tree.shadow_root(visit.id) {
-                    if let Some(shadow_sheet) = shadow_sheets.get(&root) {
-                        for child in tree.children(root).into_iter().rev() {
+                if use_shadow {
+                    if let Some(root) = tree.shadow_root(visit.id) {
+                        if let Some(shadow_sheet) = shadow_sheets.get(&root) {
+                            for child in tree.children(root).into_iter().rev() {
+                                work.push(Work::Visit(Visit {
+                                    id: child,
+                                    sheet: shadow_sheet,
+                                    props: this_props.clone(),
+                                    cell_padding: None,
+                                    color_scheme_dark: descendant_color_scheme_dark,
+                                    display_none: descendant_display_none,
+                                    matcher_base: MatcherBase::FreshEmpty,
+                                    use_container_evaluator: false,
+                                }));
+                            }
+                        }
+                    }
+                    if let Some(assigned_nodes) = tree.assigned_nodes(visit.id) {
+                        for cid in assigned_nodes.into_iter().rev() {
+                            let assigned_sheet = tree
+                                .containing_shadow_root(cid)
+                                .and_then(|root| shadow_sheets.get(&root).map(|sheet| &**sheet))
+                                .unwrap_or(document_sheet);
                             work.push(Work::Visit(Visit {
-                                id: child,
-                                sheet: shadow_sheet,
+                                id: cid,
+                                sheet: assigned_sheet,
                                 props: this_props.clone(),
-                                cell_padding: None,
+                                cell_padding: descendant_cell_padding,
                                 color_scheme_dark: descendant_color_scheme_dark,
                                 display_none: descendant_display_none,
-                                matcher_base: MatcherBase::FreshEmpty,
-                                use_container_evaluator: false,
+                                matcher_base: MatcherBase::FreshFromAncestors,
+                                use_container_evaluator: true,
                             }));
                         }
                     }
                 }
-                if let Some(assigned_nodes) = tree.assigned_nodes(visit.id) {
-                    for cid in assigned_nodes.into_iter().rev() {
-                        let assigned_sheet = tree
-                            .containing_shadow_root(cid)
-                            .and_then(|root| shadow_sheets.get(&root).map(|sheet| &**sheet))
-                            .unwrap_or(document_sheet);
+                let is_shadow_host = use_shadow && tree.shadow_root(visit.id).is_some();
+                let mut cid = tree.with_node(visit.id, |node| node.last_child).flatten();
+                while let Some(child_id) = cid {
+                    let prev = tree.with_node(child_id, |node| node.prev_sibling).flatten();
+                    // Assigned light children are cascaded from their flattened
+                    // slot above. Unslotted children still need CSSOM-computed
+                    // styles and stay on the ordinary host path.
+                    if !(is_shadow_host && tree.assigned_slot(child_id).is_some()) {
                         work.push(Work::Visit(Visit {
-                            id: cid,
-                            sheet: assigned_sheet,
+                            id: child_id,
+                            sheet: visit.sheet,
                             props: this_props.clone(),
                             cell_padding: descendant_cell_padding,
                             color_scheme_dark: descendant_color_scheme_dark,
                             display_none: descendant_display_none,
-                            matcher_base: MatcherBase::FreshFromAncestors,
-                            use_container_evaluator: true,
+                            matcher_base: MatcherBase::Incremental,
+                            use_container_evaluator: visit.use_container_evaluator,
                         }));
                     }
-                }
-                let is_shadow_host = tree.shadow_root(visit.id).is_some();
-                for cid in tree.children(visit.id).into_iter().rev() {
-                    // Assigned light children are cascaded from their flattened
-                    // slot above. Unslotted children still need CSSOM-computed
-                    // styles and stay on the ordinary host path.
-                    if is_shadow_host && tree.assigned_slot(cid).is_some() {
-                        continue;
-                    }
-                    work.push(Work::Visit(Visit {
-                        id: cid,
-                        sheet: visit.sheet,
-                        props: this_props.clone(),
-                        cell_padding: descendant_cell_padding,
-                        color_scheme_dark: descendant_color_scheme_dark,
-                        display_none: descendant_display_none,
-                        matcher_base: MatcherBase::Incremental,
-                        use_container_evaluator: visit.use_container_evaluator,
-                    }));
+                    cid = prev;
                 }
             }
         }
@@ -3367,12 +3373,38 @@ impl CssCounterState {
 /// its descendants and following siblings, and expire with their shared
 /// parent. That is the scope shape used by browser counter managers and covers
 /// nested chapter numbering as well as line counters reset on a `<code>`.
-fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
+fn resolve_css_counters(tree: &DomTree, styles: &mut FxHashMap<NodeId, crate::LayoutStyle>) {
+    // rbrowser: skip the whole-tree walk when no element uses CSS counters.
+    let has_counter_items = |pseudo: Option<&crate::LayoutStyle>| {
+        pseudo.is_some_and(|pseudo| {
+            pseudo.generated_content.as_deref().is_some_and(|items| {
+                items.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::GeneratedContentItem::Counter { .. }
+                            | crate::GeneratedContentItem::Counters { .. }
+                    )
+                })
+            })
+        })
+    };
+    let has_counters = styles.values().any(|style| {
+        !style.counter_reset.is_empty()
+            || !style.counter_increment.is_empty()
+            || !style.counter_set.is_empty()
+            || has_counter_items(style.before_pseudo.as_deref())
+            || has_counter_items(style.after_pseudo.as_deref())
+    });
+    if !has_counters {
+        return;
+    }
+
     fn walk(
         tree: &DomTree,
         id: NodeId,
-        styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+        styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
         counters: &mut CssCounterState,
+        use_shadow: bool,
     ) -> Vec<String> {
         if tree.with_node(id, |_| ()).is_none() {
             return Vec::new();
@@ -3405,9 +3437,11 @@ fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::Layo
                 .and_then(|pseudo| pseudo.before_content.clone());
         }
 
+        let mut children = Vec::new();
+        for_each_rendered_child(tree, id, use_shadow, |child| children.push(child));
         let mut child_scopes = Vec::new();
-        for child in rendered_children(tree, id) {
-            child_scopes.extend(walk(tree, child, styles, counters));
+        for child in children {
+            child_scopes.extend(walk(tree, child, styles, counters, use_shadow));
         }
         counters.pop_created(&child_scopes);
 
@@ -3430,7 +3464,8 @@ fn resolve_css_counters(tree: &DomTree, styles: &mut HashMap<NodeId, crate::Layo
     }
 
     let mut counters = CssCounterState::default();
-    let root_scopes = walk(tree, tree.document(), styles, &mut counters);
+    let use_shadow = tree.has_connected_shadow_roots();
+    let root_scopes = walk(tree, tree.document(), styles, &mut counters, use_shadow);
     counters.pop_created(&root_scopes);
 }
 
@@ -3483,7 +3518,7 @@ pub fn layout_dom_with_resources(
     layout_dom_with_web_fonts(tree, viewport, &intrinsic, &fonts)
 }
 
-type ReplacedIntrinsicMap = HashMap<NodeId, crate::ReplacedIntrinsic>;
+type ReplacedIntrinsicMap = FxHashMap<NodeId, crate::ReplacedIntrinsic>;
 
 const CONTAINER_LAYOUT_SAFETY_LIMIT: usize = 512;
 
@@ -3530,7 +3565,7 @@ fn container_iteration_termination<T: PartialEq>(
 
 enum RetainedStylePlan {
     Reuse {
-        dirty: HashSet<NodeId>,
+        dirty: FxHashSet<NodeId>,
         has_animation_damage: bool,
     },
     Full,
@@ -3544,7 +3579,7 @@ fn add_rule_subject_subtrees(
     map: &crate::css::InvalidationMap,
     root: NodeId,
     rule_orders: &[usize],
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
     let Some(filter) = map.rule_subject_filter(rule_orders) else {
         add_style_subtree(tree, root, dirty);
@@ -3564,7 +3599,7 @@ fn add_rule_subject_subtrees(
     }
 }
 
-fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut HashSet<NodeId>) {
+fn add_style_subtree(tree: &DomTree, root: NodeId, dirty: &mut FxHashSet<NodeId>) {
     dirty.insert(root);
     dirty.extend(tree.descendants(root));
     // Rebuild the context chain too. A retained ancestor may carry a final
@@ -3580,11 +3615,14 @@ fn add_container_query_reset_scopes(
     id: NodeId,
     sheet: &crate::css::Stylesheet,
     matcher: &mut obscura_dom::selector::Matcher,
-    active_containers: &HashSet<NodeId>,
+    active_containers: &FxHashSet<NodeId>,
     inside_active_container: bool,
     selected_ancestor: bool,
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
+    if !sheet.has_container_queries() {
+        return;
+    }
     let is_element = tree.with_node(id, |node| node.is_element()).unwrap_or(false);
     let can_query_here = inside_active_container || active_containers.contains(&id);
     let selected_here = !selected_ancestor
@@ -3615,10 +3653,12 @@ fn add_container_query_reset_scopes(
         matcher.push_ancestor(tree, id);
     }
     let children_inside_container = inside_active_container || active_containers.contains(&id);
-    for child in tree.children(id) {
+    let mut child = tree.with_node(id, |node| node.first_child).flatten();
+    while let Some(cid) = child {
+        let next = tree.with_node(cid, |node| node.next_sibling).flatten();
         add_container_query_reset_scopes(
             tree,
-            child,
+            cid,
             sheet,
             matcher,
             active_containers,
@@ -3626,6 +3666,7 @@ fn add_container_query_reset_scopes(
             selected,
             dirty,
         );
+        child = next;
     }
     if is_element {
         matcher.pop_ancestor();
@@ -3633,6 +3674,9 @@ fn add_container_query_reset_scopes(
 }
 
 fn has_container_query_subject(tree: &DomTree, sheet: &crate::css::Stylesheet) -> bool {
+    if !sheet.has_container_queries() {
+        return false;
+    }
     let mut matcher = tree.matcher();
     let mut work = vec![(tree.document(), false)];
     while let Some((id, exiting)) = work.pop() {
@@ -3647,12 +3691,17 @@ fn has_container_query_subject(tree: &DomTree, sheet: &crate::css::Stylesheet) -
             matcher.push_ancestor(tree, id);
             work.push((id, true));
         }
-        work.extend(tree.children(id).into_iter().rev().map(|child| (child, false)));
+        let mut child = tree.with_node(id, |node| node.last_child).flatten();
+        while let Some(cid) = child {
+            let prev = tree.with_node(cid, |node| node.prev_sibling).flatten();
+            work.push((cid, false));
+            child = prev;
+        }
     }
     false
 }
 
-fn add_following_sibling_subtrees(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
+fn add_following_sibling_subtrees(tree: &DomTree, node: NodeId, dirty: &mut FxHashSet<NodeId>) {
     let mut sibling = tree.borrow_node(node).and_then(|node| node.next_sibling);
     while let Some(id) = sibling {
         add_style_subtree(tree, id, dirty);
@@ -3699,7 +3748,7 @@ fn subtree_may_match_relational_path(
 fn add_inserted_relational_anchor_candidates(
     tree: &DomTree,
     node: NodeId,
-    candidates: &mut HashSet<NodeId>,
+    candidates: &mut FxHashSet<NodeId>,
 ) {
     let mut current = Some(node);
     while let Some(id) = current {
@@ -3722,7 +3771,7 @@ fn add_inserted_relational_anchor_candidates(
 fn add_removed_relational_anchor_candidates(
     tree: &DomTree,
     old_parent: NodeId,
-    candidates: &mut HashSet<NodeId>,
+    candidates: &mut FxHashSet<NodeId>,
 ) {
     let mut current = Some(old_parent);
     while let Some(id) = current {
@@ -3740,7 +3789,7 @@ fn add_relational_anchor_scope(
     tree: &DomTree,
     anchor: NodeId,
     reaches: crate::css::InvalidationReaches,
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
     // Re-cascading the anchor subtree covers anchor-self changes, inheritance,
     // and every descendant subject. It is intentionally broader than the
@@ -3760,7 +3809,7 @@ fn add_relational_tree_invalidation(
     map: &crate::css::InvalidationMap,
     mutation: &TreeStyleMutation,
     batch: &[RetainedStyleMutation],
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) -> bool {
     if map.relational_invalidations().is_empty() {
         return true;
@@ -3769,7 +3818,7 @@ fn add_relational_tree_invalidation(
         TreeStyleMutation::Remove { node, .. } => removed_subtree_changed(tree, node, batch),
         _ => false,
     };
-    let mut candidates = HashSet::new();
+    let mut candidates = FxHashSet::default();
     match *mutation {
         TreeStyleMutation::Insert {
             node, old_parent, ..
@@ -3846,9 +3895,9 @@ fn add_relational_attribute_invalidation(
     node: NodeId,
     attribute: &str,
     rule_orders: &[usize],
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) -> bool {
-    let mut candidates = HashSet::new();
+    let mut candidates = FxHashSet::default();
     add_inserted_relational_anchor_candidates(tree, node, &mut candidates);
     for invalidation in map
         .relational_invalidations()
@@ -3900,12 +3949,12 @@ fn removed_subtree_changed(tree: &DomTree, root: NodeId, batch: &[RetainedStyleM
     })
 }
 
-fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut HashSet<NodeId>) {
+fn add_style_context_chain(tree: &DomTree, node: NodeId, dirty: &mut FxHashSet<NodeId>) {
     dirty.insert(node);
     dirty.extend(tree.ancestors(node));
 }
 
-fn add_table_row_child_scope(tree: &DomTree, parent: NodeId, dirty: &mut HashSet<NodeId>) {
+fn add_table_row_child_scope(tree: &DomTree, parent: NodeId, dirty: &mut FxHashSet<NodeId>) {
     let is_table_row = tree.borrow_node(parent).is_some_and(|node| {
         node.as_element()
             .is_some_and(|element| element.local.as_ref() == "tr")
@@ -3944,7 +3993,7 @@ fn add_structural_candidate_scope(
     state: &str,
     candidate: NodeId,
     parent: NodeId,
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
     let invalidations = map
         .structural_invalidations(state)
@@ -3980,8 +4029,8 @@ fn add_inserted_structural_scopes(
     node: NodeId,
     parent: NodeId,
     insertion_count: usize,
-    dirty: &mut HashSet<NodeId>,
-    batched_parents: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
+    batched_parents: &mut FxHashSet<NodeId>,
 ) {
     if batched_parents.contains(&parent) {
         return;
@@ -4065,7 +4114,7 @@ fn add_removed_structural_scopes(
     map: &crate::css::InvalidationMap,
     removed: NodeId,
     parent: NodeId,
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
     let siblings = element_children(tree, parent);
     if let Some(first) = siblings.first().copied() {
@@ -4116,7 +4165,7 @@ fn add_inserted_sibling_scopes(
     map: &crate::css::InvalidationMap,
     node: NodeId,
     parent: NodeId,
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
     if !map.has_adjacent_sibling_selectors() && !map.has_general_sibling_selectors() {
         return;
@@ -4146,7 +4195,7 @@ fn add_removed_sibling_scopes(
     tree: &DomTree,
     map: &crate::css::InvalidationMap,
     parent: NodeId,
-    dirty: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
 ) {
     if !map.has_adjacent_sibling_selectors() && !map.has_general_sibling_selectors() {
         return;
@@ -4210,8 +4259,8 @@ fn add_empty_parent_scope(
     map: &crate::css::InvalidationMap,
     parent: NodeId,
     mutations: &[RetainedStyleMutation],
-    dirty: &mut HashSet<NodeId>,
-    checked_parents: &mut HashSet<NodeId>,
+    dirty: &mut FxHashSet<NodeId>,
+    checked_parents: &mut FxHashSet<NodeId>,
 ) {
     if !checked_parents.insert(parent) {
         return;
@@ -4248,10 +4297,10 @@ fn retained_style_plan(
     sheet: &crate::css::Stylesheet,
     mutations: &[RetainedStyleMutation],
 ) -> RetainedStylePlan {
-    let mut dirty = HashSet::new();
-    let mut batched_insert_parents = HashSet::new();
-    let mut checked_empty_parents = HashSet::new();
-    let mut insertion_counts = HashMap::new();
+    let mut dirty = FxHashSet::default();
+    let mut batched_insert_parents = FxHashSet::default();
+    let mut checked_empty_parents = FxHashSet::default();
+    let mut insertion_counts = FxHashMap::default();
     for mutation in mutations {
         if let RetainedStyleMutation::Tree(TreeStyleMutation::Insert { node, new_parent, .. }) = mutation {
             if tree.with_node(*node, |node| node.is_element()).unwrap_or(false) {
@@ -4433,9 +4482,13 @@ fn retained_style_plan(
             }
         } else if name == "class" {
             // rbrowser: a class on both sides of the change matches the same rules before and after.
-            let classes = |value: &Option<String>| {
-                value.as_deref().unwrap_or("").split_whitespace().map(str::to_string).collect::<HashSet<_>>()
-            };
+            fn classes(value: &Option<String>) -> HashSet<&str> {
+                value
+                    .as_deref()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect()
+            }
             let (old, new) = (classes(&mutation.old_value), classes(&mutation.new_value));
             for class in old.symmetric_difference(&new) {
                 dependencies.extend_from_slice(map.class_dependencies(class));
@@ -4837,7 +4890,7 @@ fn collect_shadow_stylesheets(
     tree: &DomTree,
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
-) -> HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>> {
+) -> FxHashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>> {
     collect_shadow_stylesheet_sources(tree, viewport, media_type)
         .into_iter()
         .map(|(root, sources)| {
@@ -4853,9 +4906,9 @@ fn collect_shadow_stylesheet_sources(
     tree: &DomTree,
     viewport: (f32, f32),
     media_type: crate::CssMediaType,
-) -> HashMap<NodeId, Vec<String>> {
+) -> FxHashMap<NodeId, Vec<String>> {
     if !tree.has_shadow_roots() {
-        return HashMap::new();
+        return FxHashMap::default();
     }
     let external = tree.external_stylesheets();
     let mut roots = Vec::new();
@@ -4938,9 +4991,9 @@ pub struct NonGeometricStyleCache {
     viewport: (f32, f32),
     quirks: bool,
     has_container_queries: bool,
-    styles: HashMap<NodeId, crate::LayoutStyle>,
-    custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
-    ancestors: HashMap<NodeId, (Option<f32>, bool, bool, bool)>,
+    styles: FxHashMap<NodeId, crate::LayoutStyle>,
+    custom_properties: FxHashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
+    ancestors: FxHashMap<NodeId, (Option<f32>, bool, bool, bool)>,
     path: Vec<NodeId>,
 }
 
@@ -4978,7 +5031,7 @@ impl NonGeometricStyleCache {
         let quirks = tree.is_quirks();
         Self {
             has_container_queries: sheet.has_container_queries(), sheet, viewport, quirks,
-            styles: HashMap::new(), custom_properties: HashMap::new(), ancestors: HashMap::new(),
+            styles: FxHashMap::default(), custom_properties: FxHashMap::default(), ancestors: FxHashMap::default(),
             path: Vec::new(),
         }
     }
@@ -5042,7 +5095,7 @@ impl NonGeometricStyleCache {
         let mut color = None;
         let mut pointer_events = false;
         let mut visibility_hidden = false;
-        let shadow_sheets = HashMap::new();
+        let shadow_sheets = FxHashMap::default();
         let mut timeline = crate::AnimationTimelineState::default();
         let mut ancestor_display_none = false;
         let mut parent_is_item_container = false;
@@ -5454,7 +5507,7 @@ fn layout_dom_with_web_fonts_pass_limit_at_animation_time(
     )
 }
 
-pub(crate) type LayoutTextEngine<'a> = dyn FnMut(&HashMap<NodeId, crate::LayoutStyle>, bool)
+pub(crate) type LayoutTextEngine<'a> = dyn FnMut(&FxHashMap<NodeId, crate::LayoutStyle>, bool)
     -> crate::inline::TextEngine + 'a;
 
 pub(crate) fn layout_dom_with_query_seed(
@@ -5567,7 +5620,7 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
             .filter_map(|(node, style)| {
                 (style.container_type != crate::ContainerType::Normal).then_some(*node)
             })
-            .collect::<HashSet<_>>();
+            .collect::<FxHashSet<_>>();
         let connected = std::iter::once(tree.document())
             .chain(rendered_descendants(tree, tree.document()))
             .collect::<HashSet<_>>();
@@ -5655,10 +5708,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
         .filter(|_| match retained.as_mut() {
             None => true,
             Some((maps, dirty)) => {
-                let mut fresh = HashSet::new();
+                let mut fresh = FxHashSet::default();
                 let mut matcher = tree.matcher();
                 add_container_query_reset_scopes(
-                    tree, tree.document(), &sheet, &mut matcher, &HashSet::new(), true, false,
+                    tree, tree.document(), &sheet, &mut matcher, &FxHashSet::default(), true, false,
                     &mut fresh,
                 );
                 for node in animation_timeline.animated_nodes().collect::<Vec<_>>() {
@@ -5835,10 +5888,10 @@ fn layout_dom_with_web_fonts_pass_limit_and_query_seed(
     // Nodes with animation state are recascaded too, so each pass registers them as before.
     let query_pass_fresh = (shadow_sheets.is_empty() && !sheet.has_style_container_queries())
         .then(|| {
-            let mut fresh = HashSet::new();
+            let mut fresh = FxHashSet::default();
             let mut matcher = tree.matcher();
             add_container_query_reset_scopes(
-                tree, tree.document(), &sheet, &mut matcher, &HashSet::new(), true, false,
+                tree, tree.document(), &sheet, &mut matcher, &FxHashSet::default(), true, false,
                 &mut fresh,
             );
             let animated: Vec<NodeId> = animation_timeline
@@ -6014,9 +6067,9 @@ fn layout_dom_once(
     intrinsic: &ReplacedIntrinsicMap,
     make_text_engine: &mut LayoutTextEngine<'_>,
     sheet: &crate::css::Stylesheet,
-    shadow_sheets: &HashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
+    shadow_sheets: &FxHashMap<NodeId, std::sync::Arc<crate::css::Stylesheet>>,
     snapshot: Option<&crate::css::ContainerSnapshot>,
-    retained: Option<(RetainedStyleMaps, HashSet<NodeId>)>,
+    retained: Option<(RetainedStyleMaps, FxHashSet<NodeId>)>,
     animation_sample: crate::AnimationSample,
     animation_timeline: &mut crate::AnimationTimelineState,
 ) -> (
@@ -6030,7 +6083,7 @@ fn layout_dom_once(
     let mut matcher = tree.matcher();
     let (mut styles, mut custom_properties, fresh_styles) = match retained {
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
-        None => (HashMap::new(), HashMap::new(), None),
+        None => (FxHashMap::default(), FxHashMap::default(), None),
     };
     // rbrowser: the post-cascade pass may keep only the styles the cascade walk reused: an element
     // without a retained style (connected since the last layout without a reported insertion, or
@@ -6091,8 +6144,8 @@ fn layout_dom_once(
     // The leaf context is the index of a cosmic-text inline formatting
     // context in `engine`; leaves without text carry no context.
     let mut taffy_tree: TaffyTree<usize> = crate::new_taffy_tree();
-    let mut id_map: HashMap<taffy::NodeId, NodeId> = HashMap::new();
-    let mut words: HashMap<taffy::NodeId, (NodeId, String)> = HashMap::new();
+    let mut id_map: FxHashMap<taffy::NodeId, NodeId> = FxHashMap::default();
+    let mut words: FxHashMap<taffy::NodeId, (NodeId, String)> = FxHashMap::default();
     let mut engine = make_text_engine(&styles, needs_emoji_font);
     let mut ifc_items = IfcRegistry::default();
 
@@ -6100,13 +6153,13 @@ fn layout_dom_once(
     // element descendant (the <html> root).
     let root = first_document_element(tree);
 
-    let mut rects = HashMap::new();
-    let mut grid_overflow = HashMap::new();
-    let mut inline_fragments = HashMap::new();
-    let mut text_runs = HashMap::new();
+    let mut rects = FxHashMap::default();
+    let mut grid_overflow = FxHashMap::default();
+    let mut inline_fragments = FxHashMap::default();
+    let mut text_runs = FxHashMap::default();
     // Final absolute rects of anonymous inline-run leaves, keyed by the
     // engine item index (they have no DOM id to key `rects` by).
-    let mut anon_rects: HashMap<usize, Rect> = HashMap::new();
+    let mut anon_rects: FxHashMap<usize, Rect> = FxHashMap::default();
     let mut generated_rects: Vec<Option<Rect>> = Vec::new();
     if let Some(root_id) = root {
         let initial_cb = initial_containing_block(viewport,
@@ -6127,15 +6180,15 @@ fn layout_dom_once(
             color: Option<[u8; 4]>,
             font_size: Option<f32>,
             font_weight: u16,
-            font_family: Option<String>,
+            font_family: Option<std::rc::Rc<str>>,
             font_optical_sizing: crate::FontOpticalSizing,
-            font_variation_settings: Vec<crate::FontVariationSetting>,
+            font_variation_settings: std::rc::Rc<[crate::FontVariationSetting]>,
             letter_spacing: f32,
             word_spacing: f32,
             letter_spacing_non_normal: bool,
             container_type: crate::ContainerType,
             containment: u8,
-            container_names: Vec<String>,
+            container_names: std::rc::Rc<[String]>,
             text_align: Option<taffy::AlignItems>,
             text_indent: crate::Dimension,
             legacy_center: bool,
@@ -6193,13 +6246,13 @@ fn layout_dom_once(
                     font_weight: 400,
                     font_family: None,
                     font_optical_sizing: crate::FontOpticalSizing::Auto,
-                    font_variation_settings: Vec::new(),
+                    font_variation_settings: std::rc::Rc::from([]),
                     letter_spacing: 0.0,
                     word_spacing: 0.0,
                     letter_spacing_non_normal: false,
                     container_type: crate::ContainerType::Normal,
                     containment: 0,
-                    container_names: Vec::new(),
+                    container_names: std::rc::Rc::from([]),
                     text_align: None,
                     text_indent: crate::Dimension::Px(0.0),
                     legacy_center: false,
@@ -6264,7 +6317,9 @@ fn layout_dom_once(
         // containing-block chain. Merely retaining `height:Percent` is not
         // sufficient: under an auto-height containing block it computes to
         // auto and must never become a post-layout percentage basis.
-        let mut definite_height_nodes = HashSet::new();
+        let mut definite_height_nodes = FxHashSet::default();
+        let use_shadow = tree.has_connected_shadow_roots();
+        let mut child_buf = Vec::new();
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
             // Default the child containing-block width to this element's own
@@ -6352,6 +6407,19 @@ fn layout_dom_once(
                         vw,
                         vh,
                     );
+                    child_cb_height_deferred |= inh.cb_height_deferred
+                        && matches!(style.height, crate::Dimension::Percent(_));
+                    child_cb_height_definite = !child_cb_height_deferred && matches!(
+                        style.height,
+                        crate::Dimension::Px(_) | crate::Dimension::Percent(_)
+                    );
+                    if child_cb_height_definite {
+                        definite_height_nodes.insert(id);
+                    }
+                    collect_style_children(tree, id, use_shadow, &mut child_buf);
+                    if child_buf.is_empty() {
+                        continue;
+                    }
                     inh.display = style.display;
                     inh.direction = style.direction.unwrap_or(inh.direction);
                     inh.display_contents = style.display_contents;
@@ -6363,14 +6431,18 @@ fn layout_dom_once(
                     inh.color = style.color.or(inh.color);
                     inh.font_size = style.font_size.or(inh.font_size);
                     inh.font_weight = crate::style::used_font_weight(style);
-                    if let Some(family) = style.font_family.as_ref() {
-                        inh.font_family = Some(family.clone());
+                    if let Some(family) = style.font_family.as_deref() {
+                        if inh.font_family.as_deref() != Some(family) {
+                            inh.font_family = Some(std::rc::Rc::from(family));
+                        }
                     }
                     if let Some(value) = style.font_optical_sizing {
                         inh.font_optical_sizing = value;
                     }
-                    if let Some(settings) = style.font_variation_settings.as_ref() {
-                        inh.font_variation_settings.clone_from(settings);
+                    if let Some(settings) = style.font_variation_settings.as_deref() {
+                        if inh.font_variation_settings.as_ref() != settings {
+                            inh.font_variation_settings = std::rc::Rc::from(settings);
+                        }
                     }
                     if let Some(spacing) = style.letter_spacing {
                         inh.letter_spacing = spacing;
@@ -6383,7 +6455,9 @@ fn layout_dom_once(
                     }
                     inh.container_type = style.container_type;
                     inh.containment = style.containment;
-                    inh.container_names.clone_from(&style.container_names);
+                    if inh.container_names.as_ref() != style.container_names.as_slice() {
+                        inh.container_names = std::rc::Rc::from(style.container_names.as_slice());
+                    }
                     if let Some(align) = style.text_align {
                         inh.text_align = Some(align);
                         inh.legacy_center = style.legacy_center;
@@ -6424,26 +6498,20 @@ fn layout_dom_once(
                     if let Some(value) = style.border_collapse {
                         inh.border_collapse = value;
                     }
-                    let is_table_part = tree.borrow_node(id).is_some_and(|node| {
+                    let is_table_part = tree.with_node(id, |node| {
                         node.as_element().is_some_and(|element| {
                             matches!(
                                 element.local.as_ref(),
                                 "tbody" | "thead" | "tfoot" | "tr" | "td" | "th"
                             )
                         })
-                    });
+                    }).unwrap_or(false);
                     if is_table_part {
                         if let Some(value) = style.vertical_align {
                             inh.table_vertical_align = Some(value);
                         }
                     }
                     (inh.overflow_x, inh.overflow_y) = crate::style::computed_overflow_axes(style);
-                    child_cb_height_deferred |= inh.cb_height_deferred
-                        && matches!(style.height, crate::Dimension::Percent(_));
-                    child_cb_height_definite = !child_cb_height_deferred && matches!(
-                        style.height,
-                        crate::Dimension::Px(_) | crate::Dimension::Percent(_)
-                    );
                     if child_cb_height_definite {
                         let used_height = match style.height {
                             crate::Dimension::Px(height) => height,
@@ -6460,9 +6528,6 @@ fn layout_dom_once(
                                 - style.border.bottom)
                                 .max(0.0)
                         };
-                    }
-                    if child_cb_height_definite {
-                        definite_height_nodes.insert(id);
                     }
                     let cb_w = inh.cb_width;
                     let used_w = match style.width {
@@ -6485,14 +6550,21 @@ fn layout_dom_once(
                             - style.border.right)
                             .max(0.0)
                     };
+                } else {
+                    collect_style_children(tree, id, use_shadow, &mut child_buf);
+                    if child_buf.is_empty() {
+                        continue;
+                    }
                 }
                 inh.cb_width = child_cb_width;
                 inh.cb_height = child_cb_height;
                 inh.cb_height_definite = child_cb_height_definite;
                 inh.cb_height_deferred = child_cb_height_deferred;
-                for child in style_children(tree, id).into_iter().rev() {
+                let first = child_buf[0];
+                for &child in child_buf[1..].iter().rev() {
                     queue.push((child, inh.clone()));
                 }
+                queue.push((first, inh));
                 continue;
             }
             let inherited_grid_auto_tracks = styles.get(&id).and_then(|style| {
@@ -6632,10 +6704,12 @@ fn layout_dom_once(
                 }
                 inh.containment = style.containment;
                 if style.container_names_inherit {
-                    style.container_names.clone_from(&inh.container_names);
+                    style.container_names = inh.container_names.to_vec();
                 }
                 inh.container_type = style.container_type;
-                inh.container_names.clone_from(&style.container_names);
+                if inh.container_names.as_ref() != style.container_names.as_slice() {
+                    inh.container_names = std::rc::Rc::from(style.container_names.as_slice());
+                }
                 if style.overflow_inherit_x {
                     style.overflow_specified_x = inh.overflow_x;
                     style.overflow_inherit_x = false;
@@ -6827,18 +6901,26 @@ fn layout_dom_once(
                 );
                 style.font_weight = Some(computed_weight.to_string());
                 inh.font_weight = computed_weight;
-                match &style.font_family {
-                    Some(f) => inh.font_family = Some(f.clone()),
-                    None => style.font_family = inh.font_family.clone(),
+                match style.font_family.as_deref() {
+                    Some(f) => {
+                        if inh.font_family.as_deref() != Some(f) {
+                            inh.font_family = Some(std::rc::Rc::from(f));
+                        }
+                    }
+                    None => style.font_family = inh.font_family.as_deref().map(str::to_owned),
                 }
                 match style.font_optical_sizing {
                     Some(value) => inh.font_optical_sizing = value,
                     None => style.font_optical_sizing = Some(inh.font_optical_sizing),
                 }
-                match &style.font_variation_settings {
-                    Some(settings) => inh.font_variation_settings.clone_from(settings),
+                match style.font_variation_settings.as_deref() {
+                    Some(settings) => {
+                        if inh.font_variation_settings.as_ref() != settings {
+                            inh.font_variation_settings = std::rc::Rc::from(settings);
+                        }
+                    }
                     None => {
-                        style.font_variation_settings = Some(inh.font_variation_settings.clone())
+                        style.font_variation_settings = Some(inh.font_variation_settings.to_vec())
                     }
                 }
                 let is_table = tree.borrow_node(id).map_or(false, |node| {
@@ -7006,6 +7088,7 @@ fn layout_dom_once(
                 // Resolve pseudo-authored relative values against the host,
                 // then fill every omitted inherited property from the host's
                 // now-final computed style.
+                if style.before_pseudo.is_some() || style.after_pseudo.is_some() {
                 let host_color = style.color;
                 let host_font_size = style.font_size.unwrap_or(parent_fs);
                 let host_word_spacing = style.word_spacing.unwrap_or(0.0);
@@ -7277,6 +7360,7 @@ fn layout_dom_once(
                 if let Some(pseudo) = style.after_pseudo.as_deref_mut() {
                     settle_pseudo(pseudo);
                 }
+                }
 
                 // Containing-block width handed to this element's children is
                 // its own content-box width. A definite content-box width is
@@ -7323,8 +7407,13 @@ fn layout_dom_once(
             inh.cb_height = child_cb_height;
             inh.cb_height_definite = child_cb_height_definite;
             inh.cb_height_deferred = child_cb_height_deferred;
-            for child in style_children(tree, id).into_iter().rev() {
-                queue.push((child, inh.clone()));
+            collect_style_children(tree, id, use_shadow, &mut child_buf);
+            if !child_buf.is_empty() {
+                let first = child_buf[0];
+                for &child in child_buf[1..].iter().rev() {
+                    queue.push((child, inh.clone()));
+                }
+                queue.push((first, inh));
             }
         }
 
@@ -7343,7 +7432,7 @@ fn layout_dom_once(
         // font; author CSS widths/heights remain authoritative. Without this
         // replaced-control sizing, inputs/selects are empty auto-sized leaves
         // (0px tall and often stretched to their container).
-        let native_button_contents: HashMap<NodeId, NativeButtonIntrinsicContent> = styles
+        let native_button_contents: FxHashMap<NodeId, NativeButtonIntrinsicContent> = styles
             .iter()
             .filter_map(|(&id, style)| {
                 let node = tree.borrow_node(id)?;
@@ -7361,7 +7450,7 @@ fn layout_dom_once(
                     })
             })
             .collect();
-        let native_control_grid_stretch: HashMap<NodeId, (bool, bool)> = styles
+        let native_control_grid_stretch: FxHashMap<NodeId, (bool, bool)> = styles
             .iter()
             .filter_map(|(&id, style)| {
                 let node = tree.borrow_node(id)?;
@@ -7710,7 +7799,7 @@ fn layout_dom_once(
         // stand-in asks atomic items for max-content before its own percentage
         // width becomes definite; Gecko instead resolves this case directly
         // from the containing block's content width.
-        let ratio_only_available_widths: HashMap<NodeId, f32> = intrinsic
+        let ratio_only_available_widths: FxHashMap<NodeId, f32> = intrinsic
             .iter()
             .filter_map(|(&nid, metadata)| {
                 let style = styles.get(&nid)?;
@@ -7896,7 +7985,7 @@ fn layout_dom_once(
                         group_end += 1;
                     }
                     let group = &tables[table_index..group_end];
-                    let mut available_widths: HashMap<taffy::NodeId, f32> = HashMap::new();
+                    let mut available_widths: FxHashMap<taffy::NodeId, f32> = FxHashMap::default();
                     let needs_layout_snapshot = group.iter().any(|(_, dom, _)| {
                         styles.get(dom).is_some_and(|style| {
                             (style.width == crate::Dimension::Auto
@@ -8545,7 +8634,7 @@ fn layout_dom_once(
                 &ifc_items.generated,
                 &mut styles,
             );
-            let generated_nodes: HashMap<taffy::NodeId, usize> = ifc_items
+            let generated_nodes: FxHashMap<taffy::NodeId, usize> = ifc_items
                 .generated
                 .iter()
                 .enumerate()
@@ -8572,9 +8661,9 @@ fn layout_dom_once(
     }
     sync_positioned_pseudo_percentage_padding(&rects, &mut styles);
 
-    let mut clip_rects = HashMap::new();
-    let mut translates = HashMap::new();
-    let mut transforms = HashMap::new();
+    let mut clip_rects = FxHashMap::default();
+    let mut translates = FxHashMap::default();
+    let mut transforms = FxHashMap::default();
     let use_shadow = tree.has_connected_shadow_roots();
     if let Some(root_id) = root {
         let root_font_size = styles
@@ -8797,11 +8886,11 @@ fn layout_dom_once(
 /// descent, expanded by block-axis padding and border. Those decorations
 /// protrude into the leading and never feed back into the line height.
 fn synthesize_ordinary_inline_fragments(
-    rects: &mut HashMap<NodeId, Rect>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &mut FxHashMap<NodeId, Rect>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
-) -> HashMap<NodeId, Vec<Rect>> {
-    let mut fragments = HashMap::new();
+) -> FxHashMap<NodeId, Vec<Rect>> {
+    let mut fragments = FxHashMap::default();
     let mut unions = Vec::new();
     for (&id, style) in styles {
         if !style.ignores_used_box_sizes() {
@@ -8840,10 +8929,10 @@ fn synthesize_ordinary_inline_fragments(
 #[cfg(feature = "paint")]
 fn shaped_item_clip(
     owner: NodeId,
-    rects: &HashMap<NodeId, Rect>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    clip_rects: &HashMap<NodeId, Option<OverflowClip>>,
-    translates: &HashMap<NodeId, (f32, f32)>,
+    rects: &FxHashMap<NodeId, Rect>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    clip_rects: &FxHashMap<NodeId, Option<OverflowClip>>,
+    translates: &FxHashMap<NodeId, (f32, f32)>,
     viewport: (f32, f32),
 ) -> Option<Rect> {
     let inherited = clip_rects.get(&owner).cloned().flatten();
@@ -8864,11 +8953,11 @@ fn shaped_item_clip(
 #[cfg(feature = "paint")]
 fn synthesize_shaped_inline_fragments(
     tree: &DomTree,
-    rects: &mut HashMap<NodeId, Rect>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &mut FxHashMap<NodeId, Rect>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     engine: &crate::inline::TextEngine,
-) -> HashMap<NodeId, Vec<Rect>> {
-    let mut fragments: HashMap<NodeId, Vec<((usize, usize), Rect)>> = HashMap::new();
+) -> FxHashMap<NodeId, Vec<Rect>> {
+    let mut fragments: FxHashMap<NodeId, Vec<((usize, usize), Rect)>> = FxHashMap::default();
     for shaped in engine.inline_owner_line_fragments() {
         let Some(style) = styles.get(&shaped.owner) else {
             continue;
@@ -8899,7 +8988,7 @@ fn synthesize_shaped_inline_fragments(
             .push(((shaped.item_index, shaped.line_index), rect));
     }
 
-    let mut canonical = HashMap::with_capacity(fragments.len());
+    let mut canonical = FxHashMap::with_capacity_and_hasher(fragments.len(), Default::default());
     for (owner, mut pieces) in fragments {
         pieces.sort_by(|(order_a, rect_a), (order_b, rect_b)| {
             order_a
@@ -8930,14 +9019,14 @@ fn synthesize_shaped_inline_fragments(
 fn folded_inline_relative_offset(
     tree: &DomTree,
     owner: NodeId,
-    rects: &HashMap<NodeId, Rect>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    rects: &FxHashMap<NodeId, Rect>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<(f32, f32)> {
     fn containing_block_size(
         tree: &DomTree,
         owner: NodeId,
-        rects: &HashMap<NodeId, Rect>,
-        styles: &HashMap<NodeId, crate::LayoutStyle>,
+        rects: &FxHashMap<NodeId, Rect>,
+        styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     ) -> Option<(f32, f32)> {
         let mut ancestor = rendered_parent(tree, owner);
         while let Some(id) = ancestor {
@@ -9082,39 +9171,47 @@ fn container_snapshot(tree: &DomTree, layout: &DomLayout) -> crate::css::Contain
 /// layout intent (fixed-size leading cells, one expanding trailing cell) and
 /// leaves the others shrink-to-fit, matching a shrink-to-fit table exactly
 /// when there is no surplus width to distribute in the first place.
-fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
-    let is_tag = |id: NodeId, tags: &[&str]| -> bool {
-        match tree
-            .borrow_node(id)
-            .and_then(|n| n.as_element().map(|e| e.local.to_string()))
-        {
-            Some(local) => tags.contains(&local.as_str()),
-            None => false,
-        }
+fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut FxHashMap<NodeId, crate::LayoutStyle>) {
+    // rbrowser: scan styled <tr> nodes directly without allocating local tag strings.
+    let is_tr = |id: NodeId| {
+        tree.with_node(id, |n| n.as_element().is_some_and(|e| e.local.as_ref() == "tr"))
+            .unwrap_or(false)
     };
-    for tr in rendered_descendants(tree, tree.document()) {
-        if !is_tag(tr, &["tr"]) {
-            continue;
-        }
+    let is_cell = |id: NodeId| {
+        tree.with_node(id, |n| {
+            n.as_element()
+                .is_some_and(|e| matches!(e.local.as_ref(), "td" | "th"))
+        })
+        .unwrap_or(false)
+    };
+    let trs: Vec<NodeId> = styles.keys().copied().filter(|&id| is_tr(id)).collect();
+    for tr in trs {
         // A retained style still carries the previous layout's choice: undo it before choosing again.
-        for cid in tree.children(tr) {
+        let mut child = tree.with_node(tr, |n| n.first_child).flatten();
+        while let Some(cid) = child {
+            let next = tree.with_node(cid, |n| n.next_sibling).flatten();
             if let Some(style) = styles.get_mut(&cid).filter(|style| style.trailing_cell_grow) {
                 style.flex_grow = None;
                 style.trailing_cell_grow = false;
             }
+            child = next;
         }
-        let last_auto_cell = tree.children(tr).into_iter().rev().find(|&cid| {
-            is_tag(cid, &["td", "th"])
+        let mut child = tree.with_node(tr, |n| n.last_child).flatten();
+        while let Some(cid) = child {
+            let prev = tree.with_node(cid, |n| n.prev_sibling).flatten();
+            if is_cell(cid)
                 && styles
                     .get(&cid)
                     .map(|s| s.width == crate::Dimension::Auto && s.flex_grow.is_none())
                     .unwrap_or(false)
-        });
-        if let Some(cid) = last_auto_cell {
-            if let Some(style) = styles.get_mut(&cid) {
-                style.flex_grow = Some(1.0);
-                style.trailing_cell_grow = true;
+            {
+                if let Some(style) = styles.get_mut(&cid) {
+                    style.flex_grow = Some(1.0);
+                    style.trailing_cell_grow = true;
+                }
+                break;
             }
+            child = prev;
         }
     }
 }
@@ -9126,10 +9223,14 @@ fn grow_trailing_auto_cells(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
 /// down as the table's own row gap (space between stacked `<tr>`s) and every
 /// descendant `<tr>`'s column gap (space between cells within a row), without
 /// crossing into a nested `<table>`'s own scope.
-fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
-    fn local_name(tree: &DomTree, id: NodeId) -> Option<String> {
-        tree.borrow_node(id)
-            .and_then(|n| n.as_element().map(|e| e.local.to_string()))
+fn propagate_border_spacing(tree: &DomTree, styles: &mut FxHashMap<NodeId, crate::LayoutStyle>) {
+    fn is_tag(tree: &DomTree, id: NodeId, tag: &str) -> bool {
+        tree.with_node(id, |n| n.as_element().is_some_and(|e| e.local.as_ref() == tag))
+            .unwrap_or(false)
+    }
+
+    if !styles.keys().any(|&id| is_tag(tree, id, "table")) {
+        return;
     }
 
     fn apply_to_rows(
@@ -9137,26 +9238,28 @@ fn propagate_border_spacing(tree: &DomTree, styles: &mut HashMap<NodeId, crate::
         id: NodeId,
         h: f32,
         v: f32,
-        styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+        styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
     ) {
-        for cid in tree.children(id) {
-            if local_name(tree, cid).as_deref() == Some("table") {
-                continue;
-            }
-            if local_name(tree, cid).as_deref() == Some("tr") {
-                if let Some(s) = styles.get_mut(&cid) {
-                    s.column_gap = Some(h);
-                    s.row_gap = Some(v);
-                    s.column_gap_expression = None;
-                    s.row_gap_expression = None;
+        let mut child = tree.with_node(id, |n| n.first_child).flatten();
+        while let Some(cid) = child {
+            let next = tree.with_node(cid, |n| n.next_sibling).flatten();
+            if !is_tag(tree, cid, "table") {
+                if is_tag(tree, cid, "tr") {
+                    if let Some(s) = styles.get_mut(&cid) {
+                        s.column_gap = Some(h);
+                        s.row_gap = Some(v);
+                        s.column_gap_expression = None;
+                        s.row_gap_expression = None;
+                    }
                 }
+                apply_to_rows(tree, cid, h, v, styles);
             }
-            apply_to_rows(tree, cid, h, v, styles);
+            child = next;
         }
     }
 
     for id in rendered_descendants(tree, tree.document()) {
-        if local_name(tree, id).as_deref() != Some("table") {
+        if !is_tag(tree, id, "table") {
             continue;
         }
         let Some(table_style) = styles.get(&id) else {
@@ -9183,7 +9286,7 @@ enum EffectiveGridChild {
 fn collect_effective_grid_children(
     tree: &DomTree,
     children: &[NodeId],
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     out: &mut Vec<EffectiveGridChild>,
 ) {
     for &child in children {
@@ -9220,7 +9323,7 @@ fn collect_effective_grid_children(
 
 fn effective_grid_child_style<'a>(
     child: EffectiveGridChild,
-    styles: &'a HashMap<NodeId, crate::LayoutStyle>,
+    styles: &'a FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<&'a crate::LayoutStyle> {
     match child {
         EffectiveGridChild::Dom(node) => styles.get(&node),
@@ -9236,7 +9339,7 @@ fn effective_grid_child_style<'a>(
 
 fn effective_grid_child_style_mut<'a>(
     child: EffectiveGridChild,
-    styles: &'a mut HashMap<NodeId, crate::LayoutStyle>,
+    styles: &'a mut FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<&'a mut crate::LayoutStyle> {
     match child {
         EffectiveGridChild::Dom(node) => styles.get_mut(&node),
@@ -9257,7 +9360,7 @@ fn effective_grid_child_style_mut<'a>(
 fn resolve_grid_areas(
     tree: &DomTree,
     root: NodeId,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
 ) {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -9426,8 +9529,8 @@ fn collect_column_subgrid_descendants(
     tree: &DomTree,
     dom: NodeId,
     track_count: usize,
-    taffy_by_dom: &HashMap<NodeId, taffy::NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    taffy_by_dom: &FxHashMap<NodeId, taffy::NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     start_mbp: f32,
     end_mbp: f32,
     depth: usize,
@@ -9559,14 +9662,14 @@ fn fixed_grid_tracks(widths: &[f32]) -> Vec<taffy::GridTemplateComponent<String>
 fn apply_full_span_column_subgrids<F>(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     mut measure_max_content: F,
 ) -> bool
 where
     F: FnMut(&mut TaffyTree<usize>, taffy::NodeId) -> Option<f32>,
 {
-    let mut taffy_by_dom: Option<HashMap<NodeId, taffy::NodeId>> = None;
+    let mut taffy_by_dom: Option<FxHashMap<NodeId, taffy::NodeId>> = None;
     let mut plans = Vec::new();
 
     for (&dom, style) in styles {
@@ -9800,13 +9903,13 @@ fn compute_absolute_rects(
     taffy_id: taffy::NodeId,
     abs_x: f32,
     abs_y: f32,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    words: &HashMap<taffy::NodeId, (NodeId, String)>,
-    rects: &mut HashMap<NodeId, Rect>,
-    grid_overflow: &mut HashMap<NodeId, Rect>,
-    text_runs: &mut HashMap<NodeId, Vec<(Rect, String)>>,
-    anon_rects: &mut HashMap<usize, Rect>,
-    generated_nodes: &HashMap<taffy::NodeId, usize>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    words: &FxHashMap<taffy::NodeId, (NodeId, String)>,
+    rects: &mut FxHashMap<NodeId, Rect>,
+    grid_overflow: &mut FxHashMap<NodeId, Rect>,
+    text_runs: &mut FxHashMap<NodeId, Vec<(Rect, String)>>,
+    anon_rects: &mut FxHashMap<usize, Rect>,
+    generated_nodes: &FxHashMap<taffy::NodeId, usize>,
     generated_rects: &mut [Option<Rect>],
 ) {
     if let Ok(layout) = taffy_tree.layout(taffy_id) {
@@ -9891,16 +9994,16 @@ fn reparent_inset_positioned_nodes(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
     taffy_root: taffy::NodeId,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    static_positions: &HashMap<NodeId, taffy::NodeId>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    static_positions: &FxHashMap<NodeId, taffy::NodeId>,
 ) -> Vec<StaticPositionCandidate> {
-    let reverse: HashMap<NodeId, taffy::NodeId> = id_map
+    let reverse: FxHashMap<NodeId, taffy::NodeId> = id_map
         .iter()
         .map(|(&taffy_id, &dom_id)| (dom_id, taffy_id))
         .collect();
-    let mut nearest_abs_cb_for_children: HashMap<NodeId, taffy::NodeId> = HashMap::new();
-    let mut nearest_fixed_cb_for_children: HashMap<NodeId, taffy::NodeId> = HashMap::new();
+    let mut nearest_abs_cb_for_children: FxHashMap<NodeId, taffy::NodeId> = FxHashMap::default();
+    let mut nearest_fixed_cb_for_children: FxHashMap<NodeId, taffy::NodeId> = FxHashMap::default();
     let mut static_candidates = Vec::new();
 
     for dom_id in rendered_descendants(tree, tree.document()) {
@@ -9992,7 +10095,7 @@ fn taffy_global_origin(taffy_tree: &TaffyTree<usize>, node: taffy::NodeId) -> Op
 fn retain_reachable_boxes(
     taffy_tree: &TaffyTree<usize>,
     root: taffy::NodeId,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
 ) {
     let mut reachable = std::collections::HashSet::new();
     let mut stack = vec![root];
@@ -10009,7 +10112,7 @@ fn collect_taffy_global_rects(
     node: taffy::NodeId,
     parent_x: f32,
     parent_y: f32,
-    rects: &mut HashMap<taffy::NodeId, Rect>,
+    rects: &mut FxHashMap<taffy::NodeId, Rect>,
 ) {
     let Ok(layout) = taffy_tree.layout(node) else {
         return;
@@ -10042,7 +10145,7 @@ struct FloatBand {
 fn narrow_node_to_float_band(
     taffy_tree: &mut TaffyTree<usize>,
     node: taffy::NodeId,
-    preliminary_rects: &HashMap<taffy::NodeId, Rect>,
+    preliminary_rects: &FxHashMap<taffy::NodeId, Rect>,
     band: FloatBand,
 ) -> bool {
     let Some(&rect) = preliminary_rects.get(&node) else {
@@ -10097,7 +10200,7 @@ fn narrow_node_to_float_band(
 fn grow_bfc_to_float_bottom(
     taffy_tree: &mut TaffyTree<usize>,
     node: taffy::NodeId,
-    preliminary_rects: &HashMap<taffy::NodeId, Rect>,
+    preliminary_rects: &FxHashMap<taffy::NodeId, Rect>,
     float_bottom: f32,
 ) -> bool {
     let Some(&rect) = preliminary_rects.get(&node) else {
@@ -10132,10 +10235,10 @@ fn narrow_intersecting_descendants(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    reverse: &HashMap<NodeId, taffy::NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    reverse: &FxHashMap<NodeId, taffy::NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
-    preliminary_rects: &HashMap<taffy::NodeId, Rect>,
+    preliminary_rects: &FxHashMap<taffy::NodeId, Rect>,
     band: FloatBand,
 ) -> bool {
     let Some(&node) = reverse.get(&id) else {
@@ -10197,14 +10300,14 @@ fn narrow_intersecting_descendants(
 fn apply_float_continuations(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
     if ifc_items.float_continuations.is_empty() {
         return false;
     }
-    let reverse: HashMap<NodeId, taffy::NodeId> =
+    let reverse: FxHashMap<NodeId, taffy::NodeId> =
         id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
     let Some(root) = id_map
         .keys()
@@ -10213,7 +10316,7 @@ fn apply_float_continuations(
     else {
         return false;
     };
-    let mut preliminary_rects = HashMap::with_capacity(id_map.len());
+    let mut preliminary_rects = FxHashMap::with_capacity_and_hasher(id_map.len(), Default::default());
     collect_taffy_global_rects(taffy_tree, root, 0.0, 0.0, &mut preliminary_rects);
     let mut changed = false;
     for continuation in &ifc_items.float_continuations {
@@ -10294,8 +10397,8 @@ fn apply_float_continuations(
 /// measure cells at those widths, then derive rows bottom-up.
 fn apply_table_row_geometry(
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     ifc_items: &IfcRegistry,
 ) -> bool {
     let mut changed = false;
@@ -10558,8 +10661,8 @@ fn apply_multicol_balance(taffy_tree: &mut TaffyTree<usize>, multicol: &[Multico
 fn apply_table_cell_block_alignment(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let mut changed = false;
     for (&node, &dom_id) in id_map {
@@ -10641,8 +10744,8 @@ fn apply_table_cell_block_alignment(
 /// min/max sizing and ancestor layout consume the corrected contribution.
 fn repair_intrinsic_column_flex_negative_margins(
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let mut repairs = Vec::new();
 
@@ -10804,6 +10907,42 @@ fn style_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
         children.extend(assigned);
     }
     children
+}
+
+// rbrowser: skip leaf text/comment nodes and avoid per-node Vec allocations.
+fn collect_style_children(
+    tree: &DomTree,
+    id: NodeId,
+    use_shadow: bool,
+    out: &mut Vec<NodeId>,
+) {
+    out.clear();
+    if !use_shadow {
+        let mut child = tree.with_node(id, |node| node.first_child).flatten();
+        while let Some(cid) = child {
+            let (keep, next) = tree
+                .with_node(cid, |node| {
+                    (
+                        node.is_element() || node.first_child.is_some(),
+                        node.next_sibling,
+                    )
+                })
+                .unwrap_or((false, None));
+            if keep {
+                out.push(cid);
+            }
+            child = next;
+        }
+        return;
+    }
+    for cid in style_children(tree, id) {
+        let keep = tree
+            .with_node(cid, |node| node.is_element() || node.first_child.is_some())
+            .unwrap_or(false);
+        if keep {
+            out.push(cid);
+        }
+    }
 }
 
 /// Resolve the named-slot assignment for one `<slot>` in a native shadow tree.
@@ -10970,7 +11109,7 @@ fn for_each_rendered_child(
 // for emoji characters so megabytes of inline scripts are not rescanned every layout.
 fn document_needs_emoji_font(
     tree: &DomTree,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let use_shadow = tree.has_connected_shadow_roots();
     let mut stack = vec![tree.document()];
@@ -11058,7 +11197,7 @@ pub(crate) fn rendered_descendants(tree: &DomTree, root: NodeId) -> Vec<NodeId> 
 fn has_inline_content(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     rendered_children(tree, id).into_iter().any(|cid| {
         let Some(node) = tree.borrow_node(cid) else {
@@ -11110,7 +11249,7 @@ fn is_in_flow_block_level(style: &crate::LayoutStyle) -> bool {
 fn blockify_layout_children(
     tree: &DomTree,
     parent: NodeId,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
 ) {
     for child in rendered_children(tree, parent) {
         let transparent = styles
@@ -11136,7 +11275,7 @@ fn blockify_layout_children(
 /// fixups as real elements. They are stored inside their host style rather
 /// than in the DOM map, so the normal root/item/float/positioned loops above
 /// cannot reach them.
-fn blockify_generated_pseudos(styles: &mut HashMap<NodeId, crate::LayoutStyle>) {
+fn blockify_generated_pseudos(styles: &mut FxHashMap<NodeId, crate::LayoutStyle>) {
     for host in styles.values_mut() {
         let host_is_item_container =
             matches!(host.display, crate::Display::Flex | crate::Display::Grid)
@@ -11168,11 +11307,11 @@ fn build_any(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
     let is_text = tree
         .with_node(id, |node| matches!(node.data, obscura_dom::tree::NodeData::Text { .. }))
@@ -11232,6 +11371,18 @@ fn build_any(
     ) else {
         return Vec::new();
     };
+    finalize_inline_taffy_node(tree, id, inner, taffy_tree, styles)
+}
+
+// rbrowser: keep taffy::Style temporaries off build_any's recursive stack frame.
+#[inline(never)]
+fn finalize_inline_taffy_node(
+    tree: &DomTree,
+    id: NodeId,
+    inner: taffy::NodeId,
+    taffy_tree: &mut TaffyTree<usize>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+) -> Vec<taffy::NodeId> {
     let inline_align = styles.get(&id).and_then(|style| {
         if !crate::is_inline_level_box(style) {
             return None;
@@ -11348,11 +11499,11 @@ fn build_flex_grid_children(
     tree: &DomTree,
     parent: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
     let mut effective_children = Vec::new();
     collect_effective_grid_children(
@@ -11440,7 +11591,7 @@ fn build_flex_grid_children(
 fn is_flattenable_inline(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     // BR is boxless-looking but semantically contributes a mandatory break.
     // Flattening it as an empty wrapper deletes the break entirely.
@@ -11480,8 +11631,8 @@ fn build_text_words(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
@@ -11566,7 +11717,7 @@ fn build_shaped_word_leaves(
     text: &str,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
@@ -11654,7 +11805,7 @@ fn build_word_leaves(
     letter_spacing: f32,
     word_spacing: f32,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
 ) -> Vec<taffy::NodeId> {
     tokenize_with_spaces(text)
         .into_iter()
@@ -11695,7 +11846,7 @@ fn build_pseudo_content(
     content: &str,
     style: &crate::LayoutStyle,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Vec<taffy::NodeId> {
@@ -11763,7 +11914,7 @@ fn build_in_flow_pseudo(
     kind: GeneratedBoxKind,
     pseudo: Option<&crate::LayoutStyle>,
     taffy_tree: &mut TaffyTree<usize>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
 ) -> Option<(Vec<taffy::NodeId>, bool)> {
@@ -11845,11 +11996,11 @@ fn tokenize_with_spaces(text: &str) -> Vec<String> {
 /// extent must ignore the portion of a `rowspan` that continues through later
 /// rows. Nested-table cells must not participate at all. Sections are then the
 /// union of their already-synthesized direct rows.
-fn synthesize_row_rects(tree: &DomTree, styles: &HashMap<NodeId, crate::LayoutStyle>,
-    rects: &mut HashMap<NodeId, Rect>) {
+fn synthesize_row_rects(tree: &DomTree, styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+    rects: &mut FxHashMap<NodeId, Rect>) {
     let mut rows = Vec::new();
     let mut sections = Vec::new();
-    let mut table_inline: HashMap<NodeId, Rect> = HashMap::new();
+    let mut table_inline: FxHashMap<NodeId, Rect> = FxHashMap::default();
     let is_cell = |id| styles.get(&id).is_some_and(|style| style.is_table_cell_box)
         || tree.with_node(id, |node| node.as_element().is_some_and(|name|
             matches!(name.local.as_ref(), "td" | "th"))).unwrap_or(false);
@@ -11960,7 +12111,7 @@ fn synthesize_row_rects(tree: &DomTree, styles: &HashMap<NodeId, crate::LayoutSt
 fn table_ancestor_depth(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> usize {
     let mut depth = 0usize;
     let mut cur = id;
@@ -11983,7 +12134,7 @@ fn table_ancestor_depth(
 fn reliable_normal_flow_content_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     initial_cb_width: f32,
     depth: usize,
 ) -> Option<f32> {
@@ -12070,7 +12221,7 @@ fn reliable_normal_flow_content_width(
 fn reliable_declared_content_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     initial_cb_width: f32,
     depth: usize,
 ) -> Option<f32> {
@@ -12156,7 +12307,7 @@ fn reliable_declared_content_width(
 fn reliable_ratio_only_available_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     initial_cb_width: f32,
 ) -> Option<f32> {
     let image = styles.get(&id)?;
@@ -12190,7 +12341,7 @@ fn reliable_ratio_only_available_width(
 fn reliable_table_available_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     initial_cb_width: f32,
 ) -> Option<f32> {
     let table_style = styles.get(&id)?;
@@ -12243,8 +12394,8 @@ fn reliable_table_available_width(
 /// preferred width before the final root layout.
 fn apply_fit_content_widths<F>(
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     initial_cb_width: f32,
     mut intrinsic_width: F,
 ) -> bool
@@ -12383,7 +12534,7 @@ where
     changed
 }
 
-fn table_row_display(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>)
+fn table_row_display(tree: &DomTree, id: NodeId, styles: &FxHashMap<NodeId, crate::LayoutStyle>)
     -> Option<crate::TableRowDisplay> {
     styles.get(&id).and_then(|style| style.table_row_display).or_else(|| {
         // shortcut: preserve native display-override fixup until anonymous table boxes exist.
@@ -12399,7 +12550,7 @@ fn table_row_display(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate:
 
 /// Collect rows with the exclusive end of their originating group. Rowspans
 /// never cross a group boundary; rowspan=0 means the rest of that group.
-fn collect_table_rows(tree: &DomTree, id: NodeId, styles: &HashMap<NodeId, crate::LayoutStyle>,
+fn collect_table_rows(tree: &DomTree, id: NodeId, styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     rows: &mut Vec<(NodeId, usize)>) {
     use crate::TableRowDisplay::{Row, Header, Footer};
     let mut direct_start: Option<usize> = None;
@@ -12798,11 +12949,11 @@ fn build_table(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<taffy::NodeId> {
     let style = styles.get(&id)?;
     let native_html_table = tree.borrow_node(id).is_some_and(|node| {
@@ -13422,7 +13573,7 @@ fn container_auto_inline_size(
     tree: &DomTree,
     id: NodeId,
     style: &crate::LayoutStyle,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> ContainerAutoInlineSize {
     // Grid items are blockified and their float is ignored. Their original
     // inline-block/float provenance must not suppress grid self-alignment.
@@ -13493,7 +13644,7 @@ fn container_auto_block_size(
     tree: &DomTree,
     id: NodeId,
     style: &crate::LayoutStyle,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> ContainerAutoBlockSize {
     // Absolutely positioned descendants are not grid items. Preserve the
     // existing contained intrinsic-height behavior until their independent
@@ -13540,7 +13691,7 @@ fn apply_container_size_containment(
     tree: &DomTree,
     id: NodeId,
     style: &crate::LayoutStyle,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     taffy_style: &mut taffy::Style,
 ) {
     let kind = effective_size_containment(style);
@@ -13611,7 +13762,7 @@ enum DeferredFlexReflowPhase {
 fn definite_row_flex_intrinsic_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<f32> {
     let style = styles.get(&id)?;
     if style.display != crate::Display::Flex
@@ -13694,7 +13845,7 @@ fn definite_row_flex_intrinsic_width(
 /// restores the authored sizing after selecting the item's used width.
 fn defer_cyclic_flex_inline_sizes(
     tree: &DomTree,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
     root_fs: f32,
     vw: f32,
     vh: f32,
@@ -13850,8 +14001,8 @@ fn defer_cyclic_flex_inline_sizes(
 fn resolve_deferred_flex_inline_sizes<F>(
     tree: &DomTree,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &HashMap<taffy::NodeId, NodeId>,
-    styles: &mut HashMap<NodeId, crate::LayoutStyle>,
+    id_map: &FxHashMap<taffy::NodeId, NodeId>,
+    styles: &mut FxHashMap<NodeId, crate::LayoutStyle>,
     deferred: &[DeferredCyclicInlineSize],
     root_fs: f32,
     vw: f32,
@@ -13859,12 +14010,12 @@ fn resolve_deferred_flex_inline_sizes<F>(
     mut relayout: F,
 ) -> bool
 where
-    F: FnMut(&mut TaffyTree<usize>, &HashMap<NodeId, crate::LayoutStyle>, DeferredFlexReflowPhase),
+    F: FnMut(&mut TaffyTree<usize>, &FxHashMap<NodeId, crate::LayoutStyle>, DeferredFlexReflowPhase),
 {
     if deferred.is_empty() {
         return false;
     }
-    let taffy_by_dom: HashMap<NodeId, taffy::NodeId> =
+    let taffy_by_dom: FxHashMap<NodeId, taffy::NodeId> =
         id_map.iter().map(|(&taffy, &dom)| (dom, taffy)).collect();
 
     // This is the final-reflow boundary: preserve the main size selected by
@@ -13878,7 +14029,7 @@ where
     // ReflowInputs. Mirror that ordering by fixing every affected flex item,
     // restoring percentages that Taffy can resolve natively, and laying out
     // once before resolving functional sizes.
-    let flex_items: HashSet<NodeId> = deferred.iter().map(|entry| entry.flex_item).collect();
+    let flex_items: FxHashSet<NodeId> = deferred.iter().map(|entry| entry.flex_item).collect();
     for flex_item in flex_items {
         let Some(&taffy_id) = taffy_by_dom.get(&flex_item) else {
             continue;
@@ -14008,7 +14159,7 @@ where
     // change the basis sampled by a descendant entry. Memoize ranks across
     // rendered-parent chains so unrelated deep trees do not turn this pass
     // into O(entries * DOM depth), and reflow between dependency ranks.
-    let functional_nodes: HashSet<NodeId> = deferred
+    let functional_nodes: FxHashSet<NodeId> = deferred
         .iter()
         .filter(|entry| matches!(entry.source, DeferredCyclicInlineSource::Expression(_)))
         .map(|entry| entry.node)
@@ -14119,7 +14270,7 @@ fn is_in_flow_grid_item(
     tree: &DomTree,
     id: NodeId,
     style: &crate::LayoutStyle,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     if matches!(style.position, Some(taffy::Position::Absolute)) {
         return false;
@@ -14144,11 +14295,11 @@ fn build(
     tree: &DomTree,
     id: NodeId,
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<taffy::NodeId> {
     // Only the name and native-control flags survive this read. Avoid
     // copying every attribute (including inline data URLs) for each box.
@@ -14750,7 +14901,7 @@ fn build(
         taffy_style.display = taffy::style::Display::Block;
     }
 
-    let mut child_ids: Vec<taffy::NodeId> = if native_float_band {
+    let child_ids: Vec<taffy::NodeId> = if native_float_band {
         build_children_with_native_float_band(
             tree,
             id,
@@ -14782,15 +14933,46 @@ fn build(
             tree, id, taffy_tree, id_map, words, engine, ifc_items, styles,
         )
     } else {
-        dom_children
-            .into_iter()
-            .flat_map(|cid| {
-                build_any(
-                    tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
-                )
-            })
-            .collect()
+        // rbrowser: plain loop avoids 11 flat_map iterator stack frames per DOM level.
+        let mut children = Vec::with_capacity(dom_children.len());
+        for cid in dom_children {
+            children.extend(build_any(
+                tree, cid, taffy_tree, id_map, words, engine, ifc_items, styles,
+            ));
+        }
+        children
     };
+    finalize_built_taffy_node(
+        id,
+        style,
+        taffy_style,
+        child_ids,
+        native_float_band,
+        taffy_tree,
+        id_map,
+        words,
+        engine,
+        ifc_items,
+        styles,
+    )
+}
+
+// rbrowser: keep post-recursion taffy::Style temporaries off build's recursive stack frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finalize_built_taffy_node(
+    id: NodeId,
+    style: &crate::LayoutStyle,
+    mut taffy_style: taffy::Style,
+    mut child_ids: Vec<taffy::NodeId>,
+    native_float_band: bool,
+    taffy_tree: &mut TaffyTree<usize>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
+    engine: &mut crate::inline::TextEngine,
+    ifc_items: &mut IfcRegistry,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
+) -> Option<taffy::NodeId> {
     if !native_float_band {
         if let Some((mut before, _)) = build_in_flow_pseudo(
             id,
@@ -14923,7 +15105,7 @@ fn build(
 fn inline_wrapper_float(
     tree: &DomTree,
     wrapper: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<NodeId> {
     let wrapper_style = styles.get(&wrapper)?;
     if wrapper_style.display != crate::Display::Inline
@@ -14989,11 +15171,11 @@ fn build_mixed_block(
     mut taffy_style: taffy::Style,
     dom_children: &[NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<taffy::NodeId> {
     // The parent is a genuine block container. `to_taffy_style` may have
     // promoted it to a flex column for `text-align` (taffy block layout has
@@ -15306,7 +15488,7 @@ fn needs_column_flex_text_fit_content_cap(
     tree: &DomTree,
     id: NodeId,
     style: &crate::LayoutStyle,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     if style.display != crate::Display::Flex
         || style.internal_flex_container
@@ -15390,7 +15572,7 @@ fn needs_column_flex_text_fit_content_cap(
 fn flatten_contents_children(
     tree: &DomTree,
     children: &[NodeId],
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     out: &mut Vec<NodeId>,
 ) {
     for &cid in children {
@@ -15419,7 +15601,7 @@ fn flatten_contents_children(
 fn inline_wraps_only_in_flow_blocks(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let Some(style) = styles.get(&id) else {
         return false;
@@ -15483,7 +15665,7 @@ fn inline_wraps_only_in_flow_blocks(
 pub(crate) fn flatten_boxless_inline_children(
     tree: &DomTree,
     children: &[NodeId],
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     out: &mut Vec<NodeId>,
 ) {
     for &cid in children {
@@ -15516,7 +15698,7 @@ pub(crate) fn flatten_boxless_inline_children(
 fn inside_top_aligned_inline(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     let mut parent = rendered_parent(tree, id);
     while let Some(parent_id) = parent {
@@ -15611,7 +15793,7 @@ const DEFAULT_FLOAT_HEIGHT_ESTIMATE: f32 = 200.0;
 fn estimate_float_height(
     tree: &DomTree,
     float_id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> f32 {
     if let Some(crate::Dimension::Px(h)) = styles.get(&float_id).map(|s| s.height) {
         return h;
@@ -15680,7 +15862,7 @@ fn estimate_float_height(
 fn estimate_text_height(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     assumed_width: f32,
 ) -> f32 {
     let char_count = tree
@@ -15705,7 +15887,7 @@ fn estimate_text_height(
 fn estimate_flow_sibling_height(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
     assumed_width: f32,
 ) -> f32 {
     let style = styles.get(&id);
@@ -15772,7 +15954,7 @@ fn estimate_flow_sibling_height(
 fn max_definite_descendant_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<f32> {
     let mut best: Option<f32> = None;
     for d in tree.descendants(id) {
@@ -15793,7 +15975,7 @@ fn max_definite_descendant_width(
 fn max_definite_table_content_width(
     tree: &DomTree,
     id: NodeId,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<f32> {
     let mut best: Option<f32> = None;
     for descendant in tree.descendants(id) {
@@ -15890,7 +16072,7 @@ fn can_use_native_float_band(
     tree: &DomTree,
     parent_style: &crate::LayoutStyle,
     dom_children: &[NodeId],
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> bool {
     if parent_style.display != crate::Display::Block
         || parent_style.internal_flex_container
@@ -16072,11 +16254,11 @@ fn build_children_with_native_float_band(
     parent_style: &crate::LayoutStyle,
     dom_children: &[NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
     let mut result = Vec::new();
     for (kind, pseudo) in [
@@ -16127,11 +16309,11 @@ fn build_children_with_float_zone(
     parent_id: NodeId,
     dom_children: &[NodeId],
     taffy_tree: &mut TaffyTree<usize>,
-    id_map: &mut HashMap<taffy::NodeId, NodeId>,
-    words: &mut HashMap<taffy::NodeId, (NodeId, String)>,
+    id_map: &mut FxHashMap<taffy::NodeId, NodeId>,
+    words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
     ifc_items: &mut IfcRegistry,
-    styles: &HashMap<NodeId, crate::LayoutStyle>,
+    styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Vec<taffy::NodeId> {
     let is_float = |cid: NodeId| {
         styles
@@ -17470,7 +17652,7 @@ mod tests {
             </div>"#,
         );
         let laid = layout_dom(&tree, (400.0, 400.0));
-        let scroll = laid.scroll_tree(&tree, (400.0, 400.0), (400.0, 400.0), &HashSet::new());
+        let scroll = laid.scroll_tree(&tree, (400.0, 400.0), (400.0, 400.0), &FxHashSet::default());
         let grid = tree.get_element_by_id("grid").unwrap();
         let clipped = tree.get_element_by_id("clipped").unwrap();
         assert_eq!(scroll.node_content_size[grid.index()], Some((200.0, 300.0)));
@@ -17493,7 +17675,7 @@ mod tests {
             let grid = tree.get_element_by_id("grid").unwrap();
             let laid = layout_dom(&tree, (100.0, 100.0));
             let root_size = laid.scrolling_content_size(&tree, (100.0, 100.0));
-            let scroll = laid.scroll_tree(&tree, (100.0, 100.0), root_size, &HashSet::new());
+            let scroll = laid.scroll_tree(&tree, (100.0, 100.0), root_size, &FxHashSet::default());
             assert_eq!(scroll.node_content_size[grid.index()], Some((content, content)), "{overflow}, padding {padding}");
             assert_eq!(root_size, (root_extent, root_extent), "{overflow}, padding {padding}");
         }
@@ -18297,7 +18479,7 @@ mod tests {
             body.push_str(&format!("<div id='p{index}'><div id='t{index}'></div></div>"));
         }
         let tree = parse_html(&format!("<html><head><style>{css}</style></head><body>{body}</body></html>"));
-        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0,720.0), &HashMap::new(), &[]);
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0,720.0), &FxHashMap::default(), &[]);
         for (index, (value, query, matched)) in cases.iter().enumerate() {
             let id = tree.get_element_by_id(&format!("t{index}")).unwrap();
             assert_eq!(laid.styles[&id].width, crate::Dimension::Px(if *matched { 2.0 } else { 1.0 }),
@@ -18343,7 +18525,7 @@ mod tests {
         for _ in 0..128 { html.push_str("<div class='stage'>"); }
         html.push_str(&"</div>".repeat(129));
         let tree = parse_html(&html);
-        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0,720.0), &HashMap::new(), &[]);
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0,720.0), &FxHashMap::default(), &[]);
         let mut stages = 0;
         for id in tree.descendants(tree.document()) {
             if tree.with_node(id, |node| node.get_attribute("class") == Some("stage")).unwrap_or(false) {
@@ -18367,7 +18549,7 @@ mod tests {
         let target = tree.get_element_by_id("target").unwrap();
         let mut cache = crate::css::StylesheetCache::default();
         let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, (500.0,300.0), &HashMap::new(), &[], &mut cache,
+            &tree, (500.0,300.0), &FxHashMap::default(), &[], &mut cache,
         );
         assert_eq!(previous.styles[&target].width, crate::Dimension::Px(20.0));
         for (old, new, width) in [("wide","narrow",10.0),("narrow","wide",20.0)] {
@@ -18380,7 +18562,7 @@ mod tests {
                 node: parent, name:"class".into(), old_value:Some(old.into()), new_value:Some(new.into()),
             });
             let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (500.0,300.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained), &[mutation],
+                &tree, (500.0,300.0), &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained), &[mutation],
             );
             let full = layout_dom(&tree, (500.0,300.0));
             assert_computed_styles_match("style container mutation", &incremental, &full);
@@ -18418,7 +18600,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut previous.custom_properties),
             });
             layout_dom_with_web_fonts_pass_limit_and_query_seed(
-                &tree, (500.0, 300.0), &HashMap::new(),
+                &tree, (500.0, 300.0), &FxHashMap::default(),
                 &mut |_, emoji| crate::inline::TextEngine::new_with_web_fonts_and_emoji(&[], emoji),
                 None, Some(cache), retained, &mutations, crate::CssMediaType::Screen,
                 crate::AnimationSample::document(0.0), &mut timeline, None, Some(seed),
@@ -18451,14 +18633,14 @@ mod tests {
         let late = tree.get_element_by_id("late").unwrap();
         tree.remove_child(late);
         let mut cache = crate::css::StylesheetCache::default();
-        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         tree.append_child(parent, late);
         let retained = RetainedStyleMaps {
             styles: std::mem::take(&mut previous.styles),
             custom_properties: std::mem::take(&mut previous.custom_properties),
         };
         let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
-            &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+            &tree, (360.0, 260.0), &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained),
             &[RetainedStyleMutation::Resource],
         );
         let full = layout_dom(&tree, (360.0, 260.0));
@@ -18475,7 +18657,7 @@ mod tests {
         let late = tree.get_element_by_id("late").unwrap();
         tree.remove_child(late);
         let mut cache = crate::css::StylesheetCache::default();
-        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (500.0, 300.0), &HashMap::new(), &[], &mut cache);
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (500.0, 300.0), &FxHashMap::default(), &[], &mut cache);
         assert_eq!(previous.styles[&first].flex_grow, Some(1.0));
         tree.append_child(row, late);
         let retained = RetainedStyleMaps {
@@ -18483,7 +18665,7 @@ mod tests {
             custom_properties: std::mem::take(&mut previous.custom_properties),
         };
         let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
-            &tree, (500.0, 300.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+            &tree, (500.0, 300.0), &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained),
             // The insertion went unreported (see retained_layout_normalizes_elements_missing_from_the_retained_styles).
             &[RetainedStyleMutation::Resource],
         );
@@ -18500,18 +18682,99 @@ mod tests {
         let tree = parse_html(r#"<html dir=rtl><body><details id=box><summary>s</summary><div id=hidden style="font-size:2em">x</div></details><p>y</p></body></html>"#);
         let hidden = tree.get_element_by_id("hidden").unwrap();
         let mut cache = crate::css::StylesheetCache::default();
-        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         let retained = RetainedStyleMaps {
             styles: std::mem::take(&mut previous.styles),
             custom_properties: std::mem::take(&mut previous.custom_properties),
         };
         let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
-            &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+            &tree, (360.0, 260.0), &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained),
             &[RetainedStyleMutation::Resource],
         );
         let full = layout_dom(&tree, (360.0, 260.0));
         assert_eq!(incremental.styles.get(&hidden).map(|style| style.direction), full.styles.get(&hidden).map(|style| style.direction));
         assert_computed_styles_match("closed details", &incremental, &full);
+        assert_eq!(incremental.rects, full.rects);
+    }
+
+    #[test]
+    fn retained_layout_fast_paths_preserve_inheritance_counters_and_tables() {
+        let tree = parse_html(
+            r#"<html><head><style>
+                html, body { margin: 0 }
+                #outer { font-family: "CustomFont", sans-serif; container-name: outer; container-type: inline-size }
+                #middle { container-name: inherit }
+                #leaf { position: relative }
+                #leaf.with-pseudo::before { content: "hi"; font-size: 2em }
+                #list { counter-reset: item 5 }
+                #list.no-reset { counter-reset: none }
+                #item1, #item2 { counter-increment: item }
+                #item1::before, #item2::before { content: counter(item) }
+                #tbl { border-spacing: 6px 4px; width: 300px }
+            </style></head><body>
+                <div id="outer"><div id="middle"><span id="leaf">text</span></div></div>
+                <div id="list"><span id="item1">a</span><span id="item2">b</span></div>
+                <table id="tbl"><tr id="row"><td id="c1">1</td><td id="c2">2</td></tr></table>
+            </body></html>"#,
+        );
+        let leaf = tree.get_element_by_id("leaf").unwrap();
+        let middle = tree.get_element_by_id("middle").unwrap();
+        let list = tree.get_element_by_id("list").unwrap();
+        let item1 = tree.get_element_by_id("item1").unwrap();
+        let item2 = tree.get_element_by_id("item2").unwrap();
+        let row = tree.get_element_by_id("row").unwrap();
+        let c1 = tree.get_element_by_id("c1").unwrap();
+        let c2 = tree.get_element_by_id("c2").unwrap();
+
+        let mut cache = crate::css::StylesheetCache::default();
+        let empty = FxHashMap::default();
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(
+            &tree, (500.0, 300.0), &empty, &[], &mut cache,
+        );
+        assert_eq!(previous.styles[&middle].container_names, vec!["outer".to_string()]);
+        assert_eq!(previous.styles[&leaf].font_family.as_deref(), Some("\"customfont\", sans-serif"));
+        assert_eq!(previous.styles[&item1].before_content.as_deref(), Some("6"));
+        assert_eq!(previous.styles[&item2].before_content.as_deref(), Some("7"));
+        assert_eq!(previous.styles[&row].column_gap, Some(6.0));
+        assert_eq!(previous.styles[&row].row_gap, Some(4.0));
+        assert_eq!(previous.styles[&c1].flex_grow, None);
+        assert_eq!(previous.styles[&c2].flex_grow, Some(1.0));
+
+        // Toggle pseudo on #leaf and remove counter-reset on #list via retained mutations.
+        tree.with_node_mut(leaf, |n| n.set_attribute("class", "with-pseudo".into()));
+        tree.with_node_mut(list, |n| n.set_attribute("class", "no-reset".into()));
+        let retained = RetainedStyleMaps {
+            styles: std::mem::take(&mut previous.styles),
+            custom_properties: std::mem::take(&mut previous.custom_properties),
+        };
+        let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
+            &tree,
+            (500.0, 300.0),
+            &empty,
+            &[],
+            None,
+            Some(&mut cache),
+            Some(retained),
+            &[
+                RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                    node: leaf,
+                    name: "class".to_string(),
+                    old_value: None,
+                    new_value: Some("with-pseudo".to_string()),
+                }),
+                RetainedStyleMutation::Attribute(AttributeStyleMutation {
+                    node: list,
+                    name: "class".to_string(),
+                    old_value: None,
+                    new_value: Some("no-reset".to_string()),
+                }),
+            ],
+        );
+        let full = layout_dom(&tree, (500.0, 300.0));
+        assert_eq!(incremental.styles[&item1].before_content.as_deref(), Some("1"));
+        assert_eq!(incremental.styles[&item2].before_content.as_deref(), Some("2"));
+        assert_eq!(incremental.styles[&leaf].before_content.as_deref(), Some("hi"));
+        assert_computed_styles_match("opt2 retained fast paths", &incremental, &full);
         assert_eq!(incremental.rects, full.rects);
     }
 
@@ -18534,7 +18797,7 @@ mod tests {
             </body></html>"#,
         );
         let (laid, telemetry) =
-            layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+            layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &FxHashMap::default(), &[]);
         let container = tree.get_element_by_id("container").unwrap();
         let target = tree.get_element_by_id("target").unwrap();
         assert!((laid.rects[&container].width - 500.0).abs() < 0.1);
@@ -18560,13 +18823,13 @@ mod tests {
                 <div id="outer"><div id="inner"><div id="leaf"></div></div></div>
             </body></html>"#));
         let tree = page("");
-        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &FxHashMap::default(), &[]);
         assert!((laid.rects[&tree.get_element_by_id("inner").unwrap()].width - 250.0).abs() < 0.1);
         assert_eq!((telemetry.passes, telemetry.termination), (2, ContainerLayoutTermination::DecisionsStable));
 
         // A query on the resized container flips, so the next pass must run.
         let tree = page("@container inner (min-width:200px) { #leaf { width:150px } }");
-        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &FxHashMap::default(), &[]);
         assert!((laid.rects[&tree.get_element_by_id("leaf").unwrap()].width - 150.0).abs() < 0.1);
         assert_eq!(telemetry.passes, 3);
     }
@@ -18593,7 +18856,7 @@ mod tests {
                 <div id="outer"><div id="inner"><div id="leaf"><span id="child"></span></div></div></div>
                 <div id="fillers">{filler}</div>
             </body></html>"#));
-        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &FxHashMap::default(), &[]);
         assert_eq!(telemetry.passes, 3);
         let leaf = tree.get_element_by_id("leaf").unwrap();
         let child = tree.get_element_by_id("child").unwrap();
@@ -18635,7 +18898,7 @@ mod tests {
                 </div></div>
                 {filler}
             </body></html>"#));
-        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &HashMap::new(), &[]);
+        let (laid, telemetry) = layout_dom_with_web_fonts_measured(&tree, (1280.0, 720.0), &FxHashMap::default(), &[]);
         assert_eq!(telemetry.passes, 3);
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
         assert!((rect("s").height - 5.0).abs() < 0.1);
@@ -19550,7 +19813,7 @@ mod tests {
             <div id="container"><div id="child"></div></div>"#,
         );
         let (laid, telemetry) =
-            layout_dom_with_web_fonts_measured(&tree, (600.0, 200.0), &HashMap::new(), &[]);
+            layout_dom_with_web_fonts_measured(&tree, (600.0, 200.0), &FxHashMap::default(), &[]);
         let container = laid.rects[&tree.get_element_by_id("container").unwrap()];
         let child = tree.get_element_by_id("child").unwrap();
         assert!(container.width.abs() < 0.01, "{container:?}");
@@ -19578,7 +19841,7 @@ mod tests {
         let (laid, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (600.0, 200.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             Some(2),
             None,
@@ -19615,7 +19878,7 @@ mod tests {
         }
         let tree = parse_html(&format!("<style>{css}</style>{body}"));
         let (laid, telemetry) =
-            layout_dom_with_web_fonts_measured(&tree, (800.0, 600.0), &HashMap::new(), &[]);
+            layout_dom_with_web_fonts_measured(&tree, (800.0, 600.0), &FxHashMap::default(), &[]);
         let target = tree.get_element_by_id("target").unwrap();
         assert_eq!(laid.styles[&target].width, crate::Dimension::Px(77.0));
         assert!(
@@ -19636,7 +19899,7 @@ mod tests {
                <body><div id="target"></div></body></html>"#,
         );
         let (_, telemetry) =
-            layout_dom_with_web_fonts_measured(&tree, (800.0, 600.0), &HashMap::new(), &[]);
+            layout_dom_with_web_fonts_measured(&tree, (800.0, 600.0), &FxHashMap::default(), &[]);
         assert_eq!(
             telemetry,
             ContainerLayoutTelemetry {
@@ -19659,7 +19922,7 @@ mod tests {
             </style></head><body><div id="target"></div></body></html>"#,
         );
         let (laid, telemetry) =
-            layout_dom_with_web_fonts_measured(&tree, (800.0, 600.0), &HashMap::new(), &[]);
+            layout_dom_with_web_fonts_measured(&tree, (800.0, 600.0), &FxHashMap::default(), &[]);
         let target = tree.get_element_by_id("target").unwrap();
         assert_eq!(laid.styles[&target].width, crate::Dimension::Px(25.0));
         assert_eq!(
@@ -19696,7 +19959,7 @@ mod tests {
             ));
             let mut cache = crate::css::StylesheetCache::default();
             let (mut initial, telemetry) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (400.0, 300.0), &HashMap::new(), &[], None,
+                &tree, (400.0, 300.0), &FxHashMap::default(), &[], None,
                 Some(&mut cache), None, &[],
             );
             let target = tree.get_element_by_id("target").unwrap();
@@ -19713,7 +19976,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
             let (mut active, telemetry) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (400.0, 300.0), &HashMap::new(), &[], None,
+                &tree, (400.0, 300.0), &FxHashMap::default(), &[], None,
                 Some(&mut cache), Some(retained), &mutations,
             );
             let full = layout_dom(&tree, (400.0, 300.0));
@@ -19740,7 +20003,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut active.custom_properties),
             };
             let (inactive, telemetry) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (400.0, 300.0), &HashMap::new(), &[], None,
+                &tree, (400.0, 300.0), &FxHashMap::default(), &[], None,
                 Some(&mut cache), Some(retained), &mutations,
             );
             let full = layout_dom(&tree, (400.0, 300.0));
@@ -19761,7 +20024,7 @@ mod tests {
         let leaf = tree.get_element_by_id("leaf").unwrap();
         let mut cache = crate::css::StylesheetCache::default();
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            &tree, (400.0, 200.0), &FxHashMap::default(), &[], &mut cache,
         );
         let (old_root, old_host) = (initial.custom_properties[&root].clone(), initial.custom_properties[&host].clone());
         tree.with_node_mut(leaf, |node| node.set_attribute("class", "x".into()));
@@ -19769,7 +20032,7 @@ mod tests {
             node: leaf, name: "class".into(), old_value: None, new_value: Some("x".into()),
         }.into();
         let mut changed = layout_dom_with_web_fonts_and_retained_styles(
-            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            &tree, (400.0, 200.0), &FxHashMap::default(), &[], &mut cache,
             RetainedStyleMaps {
                 styles: std::mem::take(&mut initial.styles),
                 custom_properties: std::mem::take(&mut initial.custom_properties),
@@ -19784,7 +20047,7 @@ mod tests {
             node: host, name: "style".into(), old_value: None, new_value: Some("--c:7px".into()),
         }.into();
         let restyled = layout_dom_with_web_fonts_and_retained_styles(
-            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            &tree, (400.0, 200.0), &FxHashMap::default(), &[], &mut cache,
             RetainedStyleMaps {
                 styles: std::mem::take(&mut changed.styles),
                 custom_properties: std::mem::take(&mut changed.custom_properties),
@@ -19802,7 +20065,7 @@ mod tests {
         let item = tree.get_element_by_id("item").unwrap();
         let mut cache = crate::css::StylesheetCache::default();
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            &tree, (400.0, 200.0), &FxHashMap::default(), &[], &mut cache,
         );
         assert_eq!(initial.rects[&item].width, 220.0);
         let old_owner = initial.styles[&item].flex_basis_calc.clone().unwrap();
@@ -19812,7 +20075,7 @@ mod tests {
             new_value: Some("font-size:40px".into()),
         }.into();
         let mut changed = layout_dom_with_web_fonts_and_retained_styles(
-            &tree, (400.0, 200.0), &HashMap::new(), &[], &mut cache,
+            &tree, (400.0, 200.0), &FxHashMap::default(), &[], &mut cache,
             RetainedStyleMaps {
                 styles: std::mem::take(&mut initial.styles),
                 custom_properties: std::mem::take(&mut initial.custom_properties),
@@ -19821,7 +20084,7 @@ mod tests {
         assert_eq!(changed.rects[&item].width, 200.0);
         assert!(!std::sync::Arc::ptr_eq(&old_owner, changed.styles[&item].flex_basis_calc.as_ref().unwrap()));
         let resized = layout_dom_with_web_fonts_and_retained_styles(
-            &tree, (800.0, 200.0), &HashMap::new(), &[], &mut cache,
+            &tree, (800.0, 200.0), &FxHashMap::default(), &[], &mut cache,
             RetainedStyleMaps {
                 styles: std::mem::take(&mut changed.styles),
                 custom_properties: std::mem::take(&mut changed.custom_properties),
@@ -19862,7 +20125,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (300.0, 200.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -19908,7 +20171,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (300.0, 200.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -19981,7 +20244,7 @@ mod tests {
         else {
             panic!("WAAPI target damage must remain retainable")
         };
-        assert_eq!(dirty, HashSet::from([target]));
+        assert_eq!(dirty, FxHashSet::from_iter([target]));
         assert!(has_animation_damage);
     }
 
@@ -20012,7 +20275,7 @@ mod tests {
         let (mut initial, _) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -20029,7 +20292,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
                 &tree,
                 (800.0, 600.0),
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 None,
                 Some(&mut cache),
@@ -20043,7 +20306,7 @@ mod tests {
         let (full, _) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -20096,7 +20359,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (500.0, 300.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -20128,7 +20391,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (500.0, 300.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -20166,7 +20429,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (500.0, 300.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -20180,7 +20443,7 @@ mod tests {
         let (_, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (500.0, 300.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -20239,7 +20502,7 @@ mod tests {
             let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
                 &tree,
                 viewport,
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 &mut cache,
             );
@@ -20293,7 +20556,7 @@ mod tests {
             let target = tree.get_element_by_id("target").unwrap();
             let mut cache = crate::css::StylesheetCache::default();
             let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-                &tree, viewport, &HashMap::new(), &[], &mut cache,
+                &tree, viewport, &FxHashMap::default(), &[], &mut cache,
             );
             tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
             let mutation = RetainedStyleMutation::Attribute(AttributeStyleMutation {
@@ -20309,7 +20572,7 @@ mod tests {
         let host = tree.get_element_by_id("host").unwrap();
         let mut cache = crate::css::StylesheetCache::default();
         let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, viewport, &HashMap::new(), &[], &mut cache,
+            &tree, viewport, &FxHashMap::default(), &[], &mut cache,
         );
         tree.with_node_mut(host, |node| node.set_attribute("class", "active".into()));
         assert!(!can_retain_layout_for_metadata(&tree, viewport, &mut cache,
@@ -20326,7 +20589,7 @@ mod tests {
         let target = tree.get_element_by_id("target").unwrap();
         let mut cache = crate::css::StylesheetCache::default();
         let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, viewport, &HashMap::new(), &[], &mut cache,
+            &tree, viewport, &FxHashMap::default(), &[], &mut cache,
         );
         tree.with_node_mut(target, |node| node.set_attribute("class", "active".into()));
         assert!(!can_retain_layout_for_metadata(
@@ -20375,7 +20638,7 @@ mod tests {
             let viewport = (500.0, 300.0);
             let mut cache = crate::css::StylesheetCache::default();
             let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-                &tree, viewport, &HashMap::new(), &[], &mut cache,
+                &tree, viewport, &FxHashMap::default(), &[], &mut cache,
             );
             let changes = [
                 AttributeStyleMutation { node: image, name: "src".into(), old_value: None, new_value: Some("a.svg".into()) }.into(),
@@ -20412,7 +20675,7 @@ mod tests {
             let viewport = (500.0, 300.0);
             let mut cache = crate::css::StylesheetCache::default();
             let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-                &tree, viewport, &HashMap::new(), &[], &mut cache,
+                &tree, viewport, &FxHashMap::default(), &[], &mut cache,
             );
             let mutation = RetainedStyleMutation::Attribute(AttributeStyleMutation {
                 node: target, name: "data-state".into(), old_value: None, new_value: Some("1".into()),
@@ -20431,7 +20694,7 @@ mod tests {
         let viewport = (500.0, 300.0);
         let mut cache = crate::css::StylesheetCache::default();
         let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, viewport, &HashMap::new(), &[], &mut cache,
+            &tree, viewport, &FxHashMap::default(), &[], &mut cache,
         );
         let misses = cache.miss_count();
         for name in ["data-sfc-inited", "tabindex", "data-state"] {
@@ -20459,7 +20722,7 @@ mod tests {
         ] {
             assert!(tree.update_cssom_stylesheet(owner, 0, 0, vec![css.into()], true));
             let _ = layout_dom_with_web_fonts_and_stylesheet_cache(
-                &tree, viewport, &HashMap::new(), &[], &mut cache,
+                &tree, viewport, &FxHashMap::default(), &[], &mut cache,
             );
             let misses = cache.miss_count();
             let metadata = AttributeStyleMutation {
@@ -20504,7 +20767,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -20518,7 +20781,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -20599,7 +20862,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (320.0, 240.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -20617,7 +20880,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (320.0, 240.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -21061,7 +21324,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21075,7 +21338,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -21128,7 +21391,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(cache),
@@ -21190,7 +21453,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21221,7 +21484,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21253,7 +21516,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21292,7 +21555,7 @@ mod tests {
             let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
                 &tree,
                 (360.0, 260.0),
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 &mut cache,
             );
@@ -21327,7 +21590,7 @@ mod tests {
             let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
                 &tree,
                 (360.0, 260.0),
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 &mut cache,
             );
@@ -21356,7 +21619,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21401,7 +21664,7 @@ mod tests {
             let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
                 &tree,
                 (360.0, 260.0),
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 &mut cache,
             );
@@ -21439,7 +21702,7 @@ mod tests {
             let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
                 &tree,
                 (360.0, 260.0),
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 &mut cache,
             );
@@ -21472,7 +21735,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21504,7 +21767,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21533,7 +21796,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21578,7 +21841,7 @@ mod tests {
             let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
                 &tree,
                 (360.0, 260.0),
-                &HashMap::new(),
+                &FxHashMap::default(),
                 &[],
                 &mut cache,
             );
@@ -21608,7 +21871,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21640,7 +21903,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21670,7 +21933,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -21710,7 +21973,7 @@ mod tests {
             }
             let mut cache = crate::css::StylesheetCache::default();
             let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
-                &tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache,
+                &tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache,
             );
             assert_eq!(initial.rects[&leaf].width, if operation == "insert" { 30.0 } else { 90.0 });
             let mutation = match operation {
@@ -21732,7 +21995,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
             let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (360.0, 260.0), &HashMap::new(), &[], None,
+                &tree, (360.0, 260.0), &FxHashMap::default(), &[], None,
                 Some(&mut cache), Some(retained), &[mutation.into()],
             );
             let full = layout_dom(&tree, (360.0, 260.0));
@@ -21754,7 +22017,7 @@ mod tests {
         let run = |name: &str, change: &dyn Fn(&DomTree) -> RetainedStyleMutation| {
             let tree = parse_html(html);
             let mut cache = crate::css::StylesheetCache::default();
-            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
             let mutation = change(&tree);
             assert!(mutation_may_change_stylesheet_sources(&tree, &mutation), "{name}");
             let retained = RetainedStyleMaps {
@@ -21762,7 +22025,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
             let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained), &[mutation],
+                &tree, (360.0, 260.0), &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained), &[mutation],
             );
             let full = layout_dom(&tree, (360.0, 260.0));
             assert_computed_styles_match(name, &incremental, &full);
@@ -21898,7 +22161,7 @@ mod tests {
             let node = tree.get_element_by_id(moved_id).unwrap();
             let parent = tree.get_element_by_id("parent").unwrap();
             let mut cache = crate::css::StylesheetCache::default();
-            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
             tree.remove_child(node);
             finish_retained_tree_case(name, &tree, &mut cache, initial, TreeStyleMutation::Remove { node, old_parent: parent }, Incremental);
         }
@@ -21926,7 +22189,7 @@ mod tests {
             let moved = tree.get_element_by_id("spare").unwrap();
             tree.remove_child(moved);
             let mut cache = crate::css::StylesheetCache::default();
-            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
             let first = tree.with_node(parent, |node| node.first_child).flatten().unwrap();
             if class == "wrap" { tree.append_child(parent, moved) } else { tree.insert_before(first, moved) }
             finish_retained_tree_case(name, &tree, &mut cache, initial, TreeStyleMutation::Insert { node: moved, old_parent: None, new_parent: parent }, Incremental);
@@ -21957,7 +22220,7 @@ mod tests {
         let moved = tree.get_element_by_id("spare").unwrap();
         tree.remove_child(moved);
         let mut cache = crate::css::StylesheetCache::default();
-        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         let aside = tree.with_node(parent, |node| node.last_child).flatten().unwrap();
         tree.insert_before(aside, moved);
         finish_retained_tree_case(
@@ -21976,7 +22239,7 @@ mod tests {
             let next = tree.with_node(node, |n| n.next_sibling).flatten();
             tree.remove_child(node);
             let mut cache = crate::css::StylesheetCache::default();
-            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
             match next {
                 Some(next) => tree.insert_before(next, node),
                 None => tree.append_child(parent, node),
@@ -22010,7 +22273,7 @@ mod tests {
                <main id=parent><section id=box><i id=signal class=signal></i><b id=plain></b></section><aside class=clean></aside></main>"#;
         let tree = parse_html(page);
         let mut cache = crate::css::StylesheetCache::default();
-        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         let section = tree.get_element_by_id("box").unwrap();
         let plain = tree.get_element_by_id("plain").unwrap();
         tree.remove_child(plain);
@@ -22024,7 +22287,7 @@ mod tests {
                <main id=parent><section id=box class=box><i id=signal class=signal></i></section><aside class=clean></aside></main>"#;
         let tree = parse_html(negated);
         let mut cache = crate::css::StylesheetCache::default();
-        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         let section = tree.get_element_by_id("box").unwrap();
         let signal = tree.get_element_by_id("signal").unwrap();
         tree.remove_child(signal);
@@ -22039,7 +22302,7 @@ mod tests {
                <main id=parent><section id=box class=box><div id=holder><i id=signal class=signal></i></div><span class=desc></span></section><aside class=clean></aside></main>"#;
         let tree = parse_html(keyed);
         let mut cache = crate::css::StylesheetCache::default();
-        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         let section = tree.get_element_by_id("holder").unwrap();
         let signal = tree.get_element_by_id("signal").unwrap();
         tree.remove_child(signal);
@@ -22055,7 +22318,7 @@ mod tests {
                <main id=parent><b id=mark class=mark></b><div><section class=subject><span><i class=grand></i></span></section></div><aside class=clean></aside></main>"#,
         );
         let mut cache = crate::css::StylesheetCache::default();
-        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        let initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
         let parent = tree.get_element_by_id("parent").unwrap();
         let mark = tree.get_element_by_id("mark").unwrap();
         tree.remove_child(mark);
@@ -22069,7 +22332,7 @@ mod tests {
         for class_first in [true, false] {
             let tree = parse_html(keyed);
             let mut cache = crate::css::StylesheetCache::default();
-            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+            let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache);
             let section = tree.get_element_by_id("holder").unwrap();
             let signal = tree.get_element_by_id("signal").unwrap();
             let class_change: RetainedStyleMutation = AttributeStyleMutation {
@@ -22094,7 +22357,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
             let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained), &mutations,
+                &tree, (360.0, 260.0), &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained), &mutations,
             );
             let full = layout_dom(&tree, (360.0, 260.0));
             assert_computed_styles_match("key changed around a removal", &incremental, &full);
@@ -22121,7 +22384,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22156,7 +22419,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22189,7 +22452,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22228,7 +22491,7 @@ mod tests {
             let after = tree.get_element_by_id("after").unwrap();
             let mut cache = crate::css::StylesheetCache::default();
             let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
-                &tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache,
+                &tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache,
             );
             assert_eq!(initial.rects[&after].width, 90.0);
             tree.with_node_mut(wrapper, |node| node.set_attribute("style", "opacity:0.5".into()));
@@ -22255,7 +22518,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
             let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
-                &tree, (360.0, 260.0), &HashMap::new(), &[], None,
+                &tree, (360.0, 260.0), &FxHashMap::default(), &[], None,
                 Some(&mut cache), Some(retained), &mutations,
             );
             let full = layout_dom(&tree, (360.0, 260.0));
@@ -22297,7 +22560,7 @@ mod tests {
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (360.0, 260.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22356,7 +22619,7 @@ mod tests {
         }
         let mut cache = crate::css::StylesheetCache::default();
         let initial = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache,
+            &tree, (360.0, 260.0), &FxHashMap::default(), &[], &mut cache,
         );
         for (i, node) in nodes.iter().enumerate() {
             if i % 3 == 0 {
@@ -22391,7 +22654,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22403,7 +22666,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -22440,7 +22703,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22452,7 +22715,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -22495,7 +22758,7 @@ mod tests {
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             &mut cache,
         );
@@ -22507,7 +22770,7 @@ mod tests {
         let (incremental, telemetry) = layout_dom_with_web_fonts_pass_limit(
             &tree,
             (800.0, 600.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[],
             None,
             Some(&mut cache),
@@ -23196,7 +23459,7 @@ mod tests {
         let viewport = (640.0, 480.0);
         let mut cache = crate::css::StylesheetCache::default();
         let mut initial = layout_dom_with_web_fonts_and_stylesheet_cache(
-            &tree, viewport, &HashMap::new(), &[], &mut cache,
+            &tree, viewport, &FxHashMap::default(), &[], &mut cache,
         );
         assert_eq!(initial.styles[&font].font_size, Some(10.0));
         for (old, new, expected) in [(Some("1"), Some("6"), 32.0), (Some("6"), None, 20.0)] {
@@ -23209,7 +23472,7 @@ mod tests {
                 custom_properties: std::mem::take(&mut initial.custom_properties),
             };
             let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
-                &tree, viewport, &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+                &tree, viewport, &FxHashMap::default(), &[], None, Some(&mut cache), Some(retained),
                 &[AttributeStyleMutation { node: font, name: "size".into(),
                     old_value: old.map(str::to_owned), new_value: new.map(str::to_owned) }.into()],
             );
@@ -24516,7 +24779,7 @@ mod tests {
         let loaded = layout_dom_with_web_fonts(
             &tree,
             (500.0, 150.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[crate::inline::WebFont {
                 data: std::sync::Arc::new(
                     include_bytes!("../assets/liberation-serif.ttf").to_vec(),
@@ -24561,7 +24824,7 @@ mod tests {
         let mut cache = crate::css::StylesheetCache::default();
         let mut timeline = crate::AnimationTimelineState::default();
         let (mut previous, _) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
-            &tree, (800.0, 300.0), &HashMap::new(), &[], None, Some(&mut cache), None, &[],
+            &tree, (800.0, 300.0), &FxHashMap::default(), &[], None, Some(&mut cache), None, &[],
             crate::CssMediaType::Screen, crate::AnimationSample::document(0.0), &mut timeline,
         );
         let retained = RetainedStyleMaps {
@@ -24570,11 +24833,11 @@ mod tests {
         };
         let fonts = [font];
         let (incremental, _) = layout_dom_with_web_fonts_pass_limit_at_animation_time(
-            &tree, (800.0, 300.0), &HashMap::new(), &fonts, None, Some(&mut cache), Some(retained),
+            &tree, (800.0, 300.0), &FxHashMap::default(), &fonts, None, Some(&mut cache), Some(retained),
             &[RetainedStyleMutation::Resource], crate::CssMediaType::Screen,
             crate::AnimationSample::document(0.0), &mut timeline,
         );
-        let full = layout_dom_with_web_fonts(&tree, (800.0, 300.0), &HashMap::new(), &fonts);
+        let full = layout_dom_with_web_fonts(&tree, (800.0, 300.0), &FxHashMap::default(), &fonts);
         for id in ["pick", "press"] {
             let node = tree.get_element_by_id(id).unwrap();
             assert_eq!(incremental.rects[&node], full.rects[&node], "{id}");
@@ -24598,7 +24861,7 @@ mod tests {
         let layout = layout_dom_with_web_fonts(
             &tree,
             (800.0, 300.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[crate::inline::WebFont {
                 data: std::sync::Arc::new(
                     include_bytes!("../assets/liberation-mono.ttf").to_vec(),
@@ -24635,7 +24898,7 @@ mod tests {
         let loaded = layout_dom_with_web_fonts(
             &tree,
             (500.0, 150.0),
-            &HashMap::new(),
+            &FxHashMap::default(),
             &[crate::inline::WebFont {
                 data: std::sync::Arc::new(
                     include_bytes!("../assets/liberation-serif.ttf").to_vec(),

@@ -1763,7 +1763,7 @@ impl TextEngine {
         &mut self,
         tree: &DomTree,
         id: NodeId,
-        styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+        styles: &crate::NodeMap<LayoutStyle>,
     ) -> Option<usize> {
         if !is_pure_text_ifc(tree, id, styles) {
             return None;
@@ -1811,7 +1811,7 @@ impl TextEngine {
         tree: &DomTree,
         parent: NodeId,
         run: &[NodeId],
-        styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+        styles: &crate::NodeMap<LayoutStyle>,
     ) -> Option<usize> {
         let mut has_text = false;
         for &cid in run {
@@ -2471,7 +2471,7 @@ impl TextEngine {
     /// DOM resolves percentages against the real containing block. Selecting
     /// the deepest matching range at paint time is therefore sufficient even
     /// for nested relative inlines: its offset already includes its ancestors.
-    pub(crate) fn set_inline_owner_offsets(&mut self, offsets: &HashMap<NodeId, (f32, f32)>) {
+    pub(crate) fn set_inline_owner_offsets(&mut self, offsets: &crate::NodeMap<(f32, f32)>) {
         for item in &mut self.items {
             item.relative_owner_ranges = item
                 .owner_ranges
@@ -2575,7 +2575,7 @@ impl TextEngine {
         index: usize,
         parent: NodeId,
         tree: &DomTree,
-        styles: &HashMap<NodeId, LayoutStyle>,
+        styles: &crate::NodeMap<LayoutStyle>,
     ) -> Option<(String, Vec<CaretBoundary>)> {
         let item = self.items.get(index)?;
         let base = styles.get(&parent)?;
@@ -2622,7 +2622,7 @@ impl TextEngine {
         index: usize,
         parent: NodeId,
         tree: &DomTree,
-        styles: &HashMap<NodeId, LayoutStyle>,
+        styles: &crate::NodeMap<LayoutStyle>,
         x: f32,
         y: f32,
         hit: NodeId,
@@ -2676,7 +2676,7 @@ impl TextEngine {
         index: usize,
         parent: NodeId,
         tree: &DomTree,
-        styles: &HashMap<NodeId, LayoutStyle>,
+        styles: &crate::NodeMap<LayoutStyle>,
         node: NodeId,
         offset: usize,
     ) -> Option<Rect> {
@@ -3028,7 +3028,7 @@ fn base_span_ctx(base: &LayoutStyle, font: ResolvedFont, collector: &mut Collect
 fn collect_spans(
     tree: &DomTree,
     id: NodeId,
-    styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+    styles: &crate::NodeMap<LayoutStyle>,
     ctx: SpanCtx,
     out: &mut Vec<(String, SpanAttrs)>,
     c: &mut Collector,
@@ -3046,7 +3046,7 @@ fn collect_spans(
 fn collect_node_spans(
     tree: &DomTree,
     cid: NodeId,
-    styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+    styles: &crate::NodeMap<LayoutStyle>,
     ctx: SpanCtx,
     out: &mut Vec<(String, SpanAttrs)>,
     c: &mut Collector,
@@ -3771,7 +3771,7 @@ fn balance_wrap_width(
 fn is_pure_text_ifc(
     tree: &DomTree,
     id: NodeId,
-    styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+    styles: &crate::NodeMap<LayoutStyle>,
 ) -> bool {
     let Some(style) = styles.get(&id) else {
         return false;
@@ -3884,7 +3884,7 @@ pub(crate) fn default_replaced_intrinsic_size(
 pub(crate) fn inline_child_ok(
     tree: &DomTree,
     cid: NodeId,
-    styles: &std::collections::HashMap<NodeId, LayoutStyle>,
+    styles: &crate::NodeMap<LayoutStyle>,
     has_text: &mut bool,
 ) -> bool {
     let Some(node) = tree.borrow_node(cid) else {
@@ -4667,7 +4667,7 @@ mod tests {
         };
         let mut engine = TextEngine::new();
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .unwrap();
         engine.finalize(item, (0.0, 10.0), 200.0, None);
         (engine, item)
@@ -4717,7 +4717,7 @@ mod tests {
             line_height: Some(crate::LineHeight::Px(20.0)),
             ..Default::default()
         };
-        let styles = HashMap::from([(first, style.clone()), (second, style)]);
+        let styles = crate::NodeMap::from_iter([(first, style.clone()), (second, style)]);
         let mut engine = TextEngine::new();
         let first_item = engine.try_build(&tree, first, &styles).unwrap();
         let second_item = engine.try_build(&tree, second, &styles).unwrap();
@@ -4752,7 +4752,7 @@ mod tests {
             },
             ..base.clone()
         };
-        let styles = HashMap::from([(copy, base), (inline, child)]);
+        let styles = crate::NodeMap::from_iter([(copy, base), (inline, child)]);
         let mut engine = TextEngine::new();
         let item = engine.try_build(&tree, copy, &styles).unwrap();
 
@@ -4948,7 +4948,7 @@ mod tests {
         style.font_style_italic = Some(true);
         style.font_size = Some(32.0);
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .expect("system-ui italic shapes");
         engine.measure(item, Some(400.0));
         let glyph = engine.items[item]
@@ -5221,7 +5221,7 @@ mod tests {
         style.font_family = Some("test variable".to_string());
         style.font_weight = Some("700".to_string());
         style.font_size = Some(32.0);
-        let styles = HashMap::from([(copy, style)]);
+        let styles = crate::NodeMap::from_iter([(copy, style)]);
 
         let mut engine = TextEngine::new();
         let regular_id = engine
@@ -5311,7 +5311,7 @@ mod tests {
             ..Default::default()
         };
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .unwrap();
         assert_eq!(
             engine.items[item].buffer.lines[0]
@@ -5414,7 +5414,7 @@ mod tests {
             synthetic_italic: false,
         };
         assert!(resolved_font_variations(&style, &static_font).is_none());
-        let styles = HashMap::from([(copy, style)]);
+        let styles = crate::NodeMap::from_iter([(copy, style)]);
         let mut engine = TextEngine::new();
         let item = engine.try_build(&tree, copy, &styles).unwrap();
 
@@ -5500,13 +5500,13 @@ mod tests {
 
         let mut normal_engine = TextEngine::new();
         let normal_item = normal_engine
-            .try_build(&tree, copy, &HashMap::from([(copy, base)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, base)]))
             .unwrap();
         let normal_size = normal_engine.measure(normal_item, None);
 
         let mut keep_engine = TextEngine::new();
         let keep_item = keep_engine
-            .try_build(&tree, copy, &HashMap::from([(copy, keep)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, keep)]))
             .unwrap();
         let keep_size = keep_engine.measure(keep_item, None);
 
@@ -5542,7 +5542,7 @@ mod tests {
         style.font_size = Some(32.0);
         style.font_optical_sizing = Some(crate::FontOpticalSizing::Auto);
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .unwrap();
         engine.finalize(item, (0.0, 0.0), 600.0, None);
         let shaped_text = engine.item_text(item).to_string();
@@ -5614,7 +5614,7 @@ mod tests {
         style.font_size = Some(40.0);
         style.font_optical_sizing = Some(optical_sizing);
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .unwrap();
         engine.measure(item, Some(100.0));
         engine.finalize(item, (0.0, 0.0), 100.0, None);
@@ -5730,7 +5730,7 @@ mod tests {
         style.font_weight = Some(weight.to_string());
         style.font_size = Some(64.0);
         style.line_height = Some(crate::LineHeight::Px(80.0));
-        let styles = HashMap::from([(copy, style)]);
+        let styles = crate::NodeMap::from_iter([(copy, style)]);
         let item = engine.try_build(&tree, copy, &styles).unwrap();
         let geometry = engine.measure(item, Some(600.0));
         engine.finalize(item, (0.0, 0.0), 600.0, None);
@@ -5768,7 +5768,7 @@ mod tests {
             style.line_height = Some(crate::LineHeight::Px(40.0));
             style.color = Some([0, 0, 0, alpha]);
             style.underline = Some(underline);
-            let styles = HashMap::from([(copy, style)]);
+            let styles = crate::NodeMap::from_iter([(copy, style)]);
             let mut engine = TextEngine::new();
             let item = engine.try_build(&tree, copy, &styles).unwrap();
             engine.finalize(item, (0.0, 0.0), 160.0, None);
@@ -5832,7 +5832,7 @@ mod tests {
         regular_style.font_weight = Some("400".to_string());
         let mut black_style = regular_style.clone();
         black_style.font_weight = Some("900".to_string());
-        let styles = HashMap::from([(copy, base), (regular, regular_style), (black, black_style)]);
+        let styles = crate::NodeMap::from_iter([(copy, base), (regular, regular_style), (black, black_style)]);
         let item = engine.try_build(&tree, copy, &styles).unwrap();
         engine.measure(item, Some(200.0));
         engine.finalize(item, (0.0, 0.0), 200.0, None);
@@ -5886,7 +5886,7 @@ mod tests {
                 })
                 .unwrap_or_default(),
         );
-        let styles = HashMap::from([(copy, style)]);
+        let styles = crate::NodeMap::from_iter([(copy, style)]);
         let item = engine.try_build(&tree, copy, &styles).unwrap();
         let geometry = engine.measure(item, Some(width));
         let lines = engine.items[item].buffer.layout_runs().count();
@@ -5944,7 +5944,7 @@ mod tests {
         let mut style = LayoutStyle::default();
         style.display = Display::Inline;
         style.is_inline_block = true;
-        let styles = HashMap::from([(icon, style)]);
+        let styles = crate::NodeMap::from_iter([(icon, style)]);
 
         assert!(
             is_pure_text_ifc(&tree, icon, &styles),
@@ -6061,7 +6061,7 @@ gamma</div>"#,
         };
         let mut engine = TextEngine::new();
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .unwrap();
         engine.finalize(item, (0.0, 0.0), 150.0, None);
 
@@ -6086,7 +6086,7 @@ gamma</div>"#,
             ..Default::default()
         };
         let percent_item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, percentage)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, percentage)]))
             .unwrap();
         engine.finalize(percent_item, (0.0, 0.0), 200.0, None);
         assert_eq!(engine.items[percent_item].first_line_offset, 50.0);
@@ -6105,7 +6105,7 @@ gamma</div>"#,
         };
         let mut engine = TextEngine::new();
         let item = engine
-            .try_build(&tree, hero, &HashMap::from([(hero, style)]))
+            .try_build(&tree, hero, &crate::NodeMap::from_iter([(hero, style)]))
             .unwrap();
         let width = 912.0;
         engine.measure(item, Some(width));
@@ -6242,7 +6242,7 @@ gamma</div>"#,
             ..Default::default()
         };
         let item = engine
-            .try_build(&tree, copy, &HashMap::from([(copy, style)]))
+            .try_build(&tree, copy, &crate::NodeMap::from_iter([(copy, style)]))
             .unwrap();
         engine.finalize(item, (0.0, 0.0), 300.0, None);
         let font_ids: std::collections::HashSet<_> = engine.items[item]
