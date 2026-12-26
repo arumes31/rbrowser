@@ -1518,7 +1518,7 @@ async fn do_navigate(
         });
         // The opener's URL, so the POST is its request (see server.rs take_live_pending_popups).
         let initiator = params.get("__initiator").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok());
-        let result = if nav_method == "POST" && (encoded_body.is_some() || initiator.is_some()) {
+        let result = if initiator.is_some() || (nav_method == "POST" && encoded_body.is_some()) {
             let content_type = params.get("__contentType").and_then(Value::as_str);
             let body = encoded_body.as_deref().unwrap_or(nav_body.as_bytes());
             page.navigate_from_document_request_by(url, nav_method, body, content_type, initiator)

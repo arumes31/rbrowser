@@ -6052,12 +6052,12 @@ class Element extends Node {
     const targetName = target.toLowerCase();
     if (target && targetName !== '_self' && targetName !== '_parent' && targetName !== '_top') {
       if (method !== 'POST') {
-        _openWindow(targetUrl);
+        _openWindow(targetUrl, false, undefined, _relNoReferrer(this));
       } else if (multipart) {
         const post = _formDataToMultipart(new _nativeFormData(this, submitter ?? undefined));
-        _openWindow(targetUrl, false, { body: post.body, type: 'multipart/form-data; boundary=' + post.boundary });
+        _openWindow(targetUrl, false, { body: post.body, type: 'multipart/form-data; boundary=' + post.boundary }, _relNoReferrer(this));
       } else {
-        _openWindow(targetUrl, false, { body: new TextEncoder().encode(encoded), type: '' });
+        _openWindow(targetUrl, false, { body: new TextEncoder().encode(encoded), type: '' }, _relNoReferrer(this));
       }
       return;
     }
@@ -13317,16 +13317,22 @@ globalThis.__obscura_markTrusted = function(ev) {
 // rbrowser: opens a new window for http(s) or about:blank and returns the window this page can
 // reach (null when refused or noopener). Like Chrome's popup blocker it needs transient user
 // activation, 5 s after a click or key press, and consumes it.
-function _openWindow(url, opener, post) {
+// rbrowser: noreferrer (rel=noreferrer, referrerpolicy=no-referrer, the window.open feature) drops
+// the Referer of the new window's request (see server.rs take_live_pending_popups).
+function _relNoReferrer(element) {
+  return /(^|\s)noreferrer(\s|$)/i.test(element.getAttribute('rel') || '')
+    || String(element.getAttribute('referrerpolicy') || '').trim().toLowerCase() === 'no-referrer';
+}
+function _openWindow(url, opener, post, noreferrer) {
   if (!(_activationClock() - _lastActivationAt < 5000)) return null;
   const href = _resolveUrl(url === undefined || url === null || String(url) === '' ? 'about:blank' : url);
   if (!/^(https?:\/\/|about:blank$)/i.test(href)) return null;
   _lastActivationAt = -Infinity;
   if (post) {
-    __obscuraCore.ops.op_open_window_post(href, post.body, post.type);
+    __obscuraCore.ops.op_open_window_post(href, post.body, post.type, !noreferrer);
     return null;
   }
-  const token = __obscuraCore.ops.op_open_window(href, !!opener);
+  const token = __obscuraCore.ops.op_open_window(href, !!opener, !noreferrer);
   return token ? _openedWindow(token, href) : null;
 }
 
@@ -13346,7 +13352,7 @@ globalThis.__obscura_followHyperlink = function(link, href) {
         }
       }
     }
-    _openWindow(href);
+    _openWindow(href, false, undefined, _relNoReferrer(link));
     return;
   }
   location.assign(href);
@@ -20557,12 +20563,13 @@ globalThis.open = function open() {
     return globalThis;
   }
   const features = arguments.length > 2 ? String(arguments[2]).toLowerCase().split(/[\s,]+/) : [];
-  const noopener = features.some(feature => {
+  const enabled = name => features.some(feature => {
     const [key, value = ''] = feature.split(/\s*=\s*/);
-    return (key === 'noopener' || key === 'noreferrer')
+    return key === name
       && (value === '' || value === 'yes' || value === 'true' || (value.trim() !== '' && Number(value) !== 0 && !Number.isNaN(Number(value))));
   });
-  return _openWindow(url, !noopener);
+  const noreferrer = enabled('noreferrer');
+  return _openWindow(url, !(noreferrer || enabled('noopener')), undefined, noreferrer);
 }; _markNative(globalThis.open);
 // rbrowser: only a window a script opened closes itself; the CDP layer checks that.
 globalThis.close = function() { if (_realmFrameId === 0) __obscuraCore.ops.op_close_window(0); };

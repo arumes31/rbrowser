@@ -2024,12 +2024,15 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
         }
         for popup in popups {
             let mut params = json!({ "url": popup.url, "__openerId": page.id, "__openerToken": popup.token });
+            // The window loads as the opener's request (Referer, Sec-Fetch-Site). shortcut: noreferrer
+            // drops the initiator too, so Sec-Fetch-Site says none where Chrome says cross-site or
+            // same-origin; a Referer-only switch needs ResourceRequest::referrer through both clients.
+            if popup.referrer {
+                params["__initiator"] = json!(page.url_string());
+            }
             // A form POST: createTarget submits it, as Page.navigate does for a POST in place.
             if let Some((body, content_type)) = &popup.post {
                 params["__method"] = json!("POST");
-                // shortcut: only a POST carries its opener's URL; a GET window sends no Referer until
-                // popups know about noreferrer.
-                params["__initiator"] = json!(page.url_string());
                 if content_type.is_empty() {
                     params["__body"] = json!(String::from_utf8_lossy(body));
                 } else {
@@ -2439,7 +2442,7 @@ async fn process_with_interception(
         page.set_preload_scripts(preload_scripts);
         let (result, cancelled) = tokio::select! {
             result = async {
-                if nav_method == "POST" && nav_initiator.is_some() {
+                if nav_initiator.is_some() {
                     page.navigate_from_document_request_by(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref(), nav_initiator.clone()).await
                 } else if !send_command_response || nav_content_type.is_some() {
                     page.navigate_from_document_request(&url_owned, &nav_method, &nav_body_bytes, nav_content_type.as_deref()).await

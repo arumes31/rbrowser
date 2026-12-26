@@ -165,8 +165,10 @@ Every change is marked with an `rbrowser:` comment.
   The new window started the request from its own about:blank (`Sec-Fetch-Site: none` or
   `cross-site`, no Referer, `Origin: null`), which CSRF checks reject; the popup now carries the
   opener's URL (`__initiator`), and `Page::navigate_from_document_request_by` sends the request
-  as the opener's. shortcut: a GET window still sends no Referer, until popups know about
-  noreferrer.
+  as the opener's. Links and `window.open` windows load the same way (Referer and
+  Sec-Fetch-Site of the opener; they had none), unless noreferrer (`rel`, `referrerpolicy=no-referrer`
+  or the `window.open` feature), which `PendingPopup::referrer` carries. shortcut: noreferrer drops
+  the initiator too, so Sec-Fetch-Site says none where Chrome says same-origin or cross-site.
   A body over 8 MiB still opens on the opener's thread: as base64 in `Page.windowOpen` it would
   pass the 16 MiB WebSocket frame limit and end the opener's connection.
 - **Form controls by name** (`bootstrap.js`, after `HTMLFormElement`): `form.email`, `form[0]` and

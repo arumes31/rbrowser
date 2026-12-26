@@ -116,7 +116,13 @@ pub async fn handle(
                     page.push_history(page.url_string());
                     None
                 } else {
-                    match page.navigate(url).await {
+                    // rbrowser: a window a page opened loads as that page's request (Referer, Sec-Fetch-Site).
+                    let initiator = params.get("__initiator").and_then(Value::as_str).and_then(|u| url::Url::parse(u).ok());
+                    let navigation = match initiator {
+                        Some(initiator) => page.navigate_from_document_request_by(url, "GET", &[], None, Some(initiator)).await,
+                        None => page.navigate(url).await,
+                    };
+                    match navigation {
                         Ok(()) => Some((page.frame_id.clone(), page.url_string())),
                         Err(error) if page.navigation_was_blocked() => {
                             ctx.remove_page(&page_id);
