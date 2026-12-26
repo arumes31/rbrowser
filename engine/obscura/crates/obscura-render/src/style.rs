@@ -1359,7 +1359,15 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // ordinary source and participates in intrinsic sizing. String-valued
         // generated content is handled separately for pseudo-elements.
         "content" => style.content_image = parse_url(value),
-        "mask-image" | "-webkit-mask-image" => style.mask_image = parse_url(value),
+        "mask-image" | "-webkit-mask-image" => {
+            style.mask_image = parse_url(value);
+            // rbrowser: parse gradient mask-image layers (linear/radial/conic) for subtree alpha masking.
+            style.mask_gradient_layers = if style.mask_image.is_none() {
+                parse_background_gradient_layers(value, style.color_scheme_dark).0
+            } else {
+                Vec::new()
+            };
+        }
         "mask-size" | "-webkit-mask-size" => style.mask_size = parse_background_size(value),
         "mask-repeat" | "-webkit-mask-repeat" => {
             style.mask_repeat = parse_image_repeat(value);

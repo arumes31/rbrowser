@@ -1258,6 +1258,9 @@ pub struct LayoutStyle {
     /// `background-color`/`color` instead of carrying its own colors). Without
     /// this, every such icon paints as a solid filled square.
     pub mask_image: Option<String>,
+    /// rbrowser: gradient `mask-image` / `-webkit-mask-image` layers (linear,
+    /// radial, conic) used for subtree alpha masking.
+    pub mask_gradient_layers: Vec<BackgroundGradientLayer>,
     /// Explicit `mask-size` / `-webkit-mask-size` in CSS px.
     pub mask_size: Option<(f32, f32)>,
     /// Explicit `(repeat-x, repeat-y)` choice. `None` retains the CSS default

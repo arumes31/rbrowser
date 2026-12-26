@@ -956,3 +956,13 @@ Every change is marked with an `rbrowser:` comment.
   onto the `can_escape` wrapper (with `flex_shrink: 0.0`), normalizes each float to `p / max_p`,
   and rescales percentage-width `flow_dom` siblings by `1 / (1 - max_p)`. shortcut: `flow_dom`
   rescaling does not subtract `extra_px` from the remaining row width.
+- **Gradient `mask-image` subtree alpha masking** (`obscura-render/src/lib.rs`, `style.rs`,
+  `paint.rs`): `mask-image` / `-webkit-mask-image` now parses linear, radial, and conic gradient
+  layers into `LayoutStyle::mask_gradient_layers` (cleared by `none` or `url(...)`), isolating
+  the element into a stacking-context group layer and multiplying its premultiplied RGBA pixels
+  by the rasterized mask alpha before `opacity` compositing. Fixes YouTube's `...more` overlap
+  where `#snippet`'s two-layer `linear-gradient` mask hides `#ellipsis` (`w: 0px`) behind
+  `#expand` (`more`). shortcut: assumes CSS Masking 1 defaults (`mask-composite: add`,
+  `mask-mode: alpha`, `mask-clip`/`mask-origin: border-box`); ignores `mask-size`,
+  `mask-repeat`, `mask-position`, `mask-composite`, `mask-mode: luminance`, and clamps negative
+  stops before `0%` to `0%` in `paint_linear_gradient_layer`.

@@ -4433,6 +4433,79 @@ fn composite_group_layer(
     Some(ink)
 }
 
+/// rbrowser: apply gradient `mask-image` layers to an isolated subtree layer
+/// using alpha masking. shortcut: assumes CSS Masking 1 defaults
+/// (`mask-composite: add`, `mask-mode: alpha`, `mask-clip`/`mask-origin:
+/// border-box`); ignores `mask-size`, `mask-repeat`, `mask-position`,
+/// `mask-composite`, `mask-mode: luminance`, and non-monotonic negative stops
+/// before `0%` clamp to `0%` in `paint_linear_gradient_layer`.
+#[allow(clippy::too_many_arguments)]
+fn apply_gradient_mask_to_layer(
+    layer: &mut Pixmap,
+    mask_rect: &crate::Rect,
+    layers: &[crate::BackgroundGradientLayer],
+    em: f32,
+    root_font_size: f32,
+    viewport: (f32, f32),
+    raster_scale: f32,
+) {
+    let Some(ink) = painted_bounds(layer) else {
+        return;
+    };
+    let (w, h) = (layer.width(), layer.height());
+    let Some(mut mask_pixmap) = surface_pixmap(w, h) else {
+        return;
+    };
+    let mut mask_dirty = 0..0;
+    let row_bytes = w as usize * 4;
+    if mask_rect.width > 0.0 && mask_rect.height > 0.0 {
+        if let Some(tiny_rect) =
+            tiny_skia::Rect::from_xywh(mask_rect.x, mask_rect.y, mask_rect.width, mask_rect.height)
+        {
+            let path = tiny_skia::PathBuilder::from_rect(tiny_rect);
+            paint_gradient_layer_stack(
+                &mut mask_pixmap,
+                &path,
+                mask_rect,
+                mask_rect,
+                crate::ResolvedBorderRadii::default(),
+                layers,
+                &[],
+                em,
+                root_font_size,
+                viewport,
+                None,
+                raster_scale,
+            );
+            let y0 = ((mask_rect.y * raster_scale).floor() as i32 - 2).clamp(0, h as i32) as usize;
+            let y1 = (((mask_rect.y + mask_rect.height) * raster_scale).ceil() as i32 + 2)
+                .clamp(0, h as i32) as usize;
+            if y0 < y1 {
+                mask_dirty = y0 * row_bytes..y1 * row_bytes;
+            }
+        }
+    }
+    let mask_data = mask_pixmap.data();
+    let layer_data = layer.data_mut();
+    for y in ink.top() as usize..ink.bottom() as usize {
+        for x in ink.left() as usize..ink.right() as usize {
+            let idx = y * row_bytes + x * 4;
+            let ma = mask_data[idx + 3] as u16;
+            if ma == 255 {
+                continue;
+            }
+            if ma == 0 {
+                layer_data[idx..idx + 4].fill(0);
+            } else {
+                for ch in &mut layer_data[idx..idx + 4] {
+                    *ch = ((*ch as u16 * ma + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+    recycle_surface_buffer(mask_pixmap.take(), mask_dirty);
+}
+
 /// The smallest pixel rectangle holding every non-transparent pixel.
 fn painted_bounds(layer: &Pixmap) -> Option<tiny_skia::IntRect> {
     let width = layer.width() as usize;
@@ -4505,6 +4578,7 @@ fn native_raster_scale_supported(tree: &DomTree, laid: &crate::DomLayout) -> boo
             && style.clip_path.is_none()
             && style.background_image.is_none()
             && style.mask_image.is_none()
+            && style.mask_gradient_layers.is_empty()
             && gradients_supported
             && !style.background_clip_text
             && style.box_shadow.is_none()
@@ -4978,11 +5052,12 @@ fn paint_laid_dom_scrolled(
             continue;
         }
         let is_opacity_root = suppress_opacity_for != Some(nid)
-            && laid
-                .styles
-                .get(&nid)
-                .and_then(|style| style.opacity)
-                .is_some_and(|opacity| opacity.clamp(0.0, 1.0) < 1.0);
+            && laid.styles.get(&nid).is_some_and(|style| {
+                style
+                    .opacity
+                    .is_some_and(|opacity| opacity.clamp(0.0, 1.0) < 1.0)
+                    || !style.mask_gradient_layers.is_empty()
+            });
         let is_transform_root = suppress_transform_for != Some(nid)
             && laid.styles.get(&nid).is_some_and(has_authored_transform);
         let z = (suppress_stacking_for != Some(nid))
@@ -5487,7 +5562,8 @@ fn paint_laid_dom_scrolled(
             .and_then(|style| style.opacity)
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
-        if suppress_opacity_for != Some(nid) && own_opacity < 1.0 {
+        let has_mask_gradient = !style.mask_gradient_layers.is_empty();
+        if suppress_opacity_for != Some(nid) && (own_opacity < 1.0 || has_mask_gradient) {
             opacity_subtree_skip.insert(nid);
             opacity_subtree_skip.extend(crate::dom::rendered_descendants(tree, nid));
             if own_opacity <= 0.0 {
@@ -5497,7 +5573,7 @@ fn paint_laid_dom_scrolled(
             // each primitive. Otherwise two opaque overlapping children at
             // opacity:.5 incorrectly become .75 alpha in their overlap.
             let layer = surface_pixmap(pixmap.width(), pixmap.height())?;
-            let layer = paint_laid_dom_scrolled(
+            let mut layer = paint_laid_dom_scrolled(
                 tree,
                 viewport,
                 base_url,
@@ -5525,6 +5601,26 @@ fn paint_laid_dom_scrolled(
                 print_economy,
                 canvas_background,
             )?;
+            if has_mask_gradient {
+                if let Some(mask_style) = laid.styles.get(&nid) {
+                    let (ox, oy) = scroll_state.translation_for(laid, nid);
+                    let mask_rect = crate::Rect {
+                        x: rect.x + ox,
+                        y: rect.y + oy,
+                        width: rect.width,
+                        height: rect.height,
+                    };
+                    apply_gradient_mask_to_layer(
+                        &mut layer,
+                        &mask_rect,
+                        &mask_style.mask_gradient_layers,
+                        mask_style.font_size.unwrap_or(16.0),
+                        root_font_size,
+                        viewport,
+                        raster_scale,
+                    );
+                }
+            }
             let row = layer.width() as usize * 4;
             let dirty = composite_group_layer(&mut pixmap, &layer, own_opacity)
                 .map_or(0..0, |ink| ink.top() as usize * row..ink.bottom() as usize * row);
@@ -23126,5 +23222,89 @@ mod tests {
                 "{id} glyph coverage diverged from shaped inline span: {font_px} vs {ref_with}"
             );
         }
+    }
+
+    #[test]
+    fn gradient_mask_image_masks_subtree_and_composes_with_opacity() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+            html { font-size: 10px; }
+            body { margin: 0; background: #fff; }
+            #wrap { position: relative; width: 200px; height: 60px; }
+            #snippet {
+                position: relative;
+                width: 200px;
+                height: 60px;
+                mask-image: linear-gradient(
+                    to top,
+                    transparent 0%,
+                    transparent 2rem,
+                    #000 2rem,
+                    #000 100%), linear-gradient(
+                    to right,
+                    #000 0%,
+                    #000 -20px,
+                    transparent 4px,
+                    transparent 100%);
+            }
+            #top-red { position: absolute; left: 0; top: 5px; width: 100px; height: 20px; background: #ff0000; }
+            #bot-red { position: absolute; left: 10px; top: 42px; width: 40px; height: 16px; background: #ff0000; }
+            #expand { position: absolute; left: 10px; top: 42px; width: 30px; height: 16px; background: #0000ff; }
+            #op {
+                position: absolute;
+                left: 0;
+                top: 70px;
+                width: 100px;
+                height: 40px;
+                background: #ff0000;
+                opacity: 0.5;
+                mask-image: linear-gradient(to right, #000 0%, #000 50%, transparent 50%, transparent 100%);
+            }
+            #reset {
+                position: absolute;
+                left: 0;
+                top: 120px;
+                width: 100px;
+                height: 40px;
+                background: #ff0000;
+                mask-image: linear-gradient(to right, transparent 0%, transparent 100%);
+            }
+            #reset { mask-image: none; }
+            </style>
+            <div id="wrap">
+              <div id="snippet">
+                <div id="top-red"></div>
+                <div id="bot-red"></div>
+              </div>
+              <div id="expand"></div>
+            </div>
+            <div id="op"></div>
+            <div id="reset"></div>"#,
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (240.0, 200.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let pixmap = paint_prepared_region_with_scroll(
+            &tree,
+            &mut prepared,
+            &mut resources,
+            &scroll,
+            CaptureRegion::new(0.0, 0.0, 240.0, 200.0, 1.0),
+        )
+        .unwrap();
+        let px = |x: u32, y: u32| {
+            let p = pixmap.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue(), p.alpha()]
+        };
+        assert_eq!(px(20, 15), [255, 0, 0, 255], "top visible part of #snippet stays red");
+        assert_eq!(px(45, 50), [255, 255, 255, 255], "masked bottom region of #snippet is hidden");
+        assert_eq!(px(20, 50), [0, 0, 255, 255], "sibling #expand outside #snippet stays blue");
+        let left_op = px(20, 90);
+        assert!(
+            left_op[0] > 240 && (120..=138).contains(&left_op[1]) && (120..=138).contains(&left_op[2]),
+            "opacity + mask left half should blend red at 0.5 over white: {left_op:?}"
+        );
+        assert_eq!(px(80, 90), [255, 255, 255, 255], "opacity + mask right half is transparent");
+        assert_eq!(px(50, 140), [255, 0, 0, 255], "mask-image: none clears gradient mask");
     }
 }
