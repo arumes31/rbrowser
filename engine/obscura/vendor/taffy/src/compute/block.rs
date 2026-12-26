@@ -243,8 +243,9 @@ struct BlockItem {
     /// Pending layout for in-flow non-floated items. Held back from `set_unrounded_layout` so the
     /// post-loop `align-content` pass in `compute_inner` can shift `location.y` before commit.
     final_layout: Option<Layout>,
-    /// rbrowser: the item's own first baseline, from its border-box top
+    /// rbrowser: the item's own first and last baselines, from its border-box top
     baseline: Option<f32>,
+    last_baseline: Option<f32>,
 }
 
 /// Computes the layout of [`LayoutPartialTree`] according to the block layout algorithm
@@ -573,15 +574,14 @@ fn compute_inner(
             tree.set_unrounded_layout(item.node_id, layout);
         }
     }
-    // rbrowser: a block container's baseline is that of its first in-flow child with one, or of
-    // its last for an inline-block (CSS 2.1); it had none, so baseline alignment used its bottom.
-    let child_baseline =
-        |item: &BlockItem| Some(item.final_layout.as_ref()?.location.y + item.baseline?);
-    let first_baseline = if tree.get_block_container_style(node_id).baseline_from_last() {
-        items.iter().rev().find_map(child_baseline)
-    } else {
-        items.iter().find_map(child_baseline)
-    };
+    // rbrowser: a block container's baselines are those of its first and last in-flow children
+    // that have one; it had none, so baseline alignment used its bottom edge.
+    let first_baseline =
+        items.iter().find_map(|item| Some(item.final_layout.as_ref()?.location.y + item.baseline?));
+    let last_baseline = items
+        .iter()
+        .rev()
+        .find_map(|item| Some(item.final_layout.as_ref()?.location.y + item.last_baseline?));
 
     // 4. Layout absolutely positioned children
     let absolute_position_inset = resolved_border + scrollbar_gutter;
@@ -622,6 +622,7 @@ fn compute_inner(
         #[cfg(feature = "content_size")]
         content_size,
         first_baselines: Point { x: None, y: first_baseline },
+        last_baseline,
         top_margin,
         bottom_margin,
         margins_can_collapse_through: can_be_collapsed_through,
@@ -704,6 +705,7 @@ fn generate_item_list(
                 can_be_collapsed_through: false,
                 final_layout: None,
                 baseline: None,
+                last_baseline: None,
             }
         })
         .collect()
@@ -1135,6 +1137,14 @@ fn perform_final_layout_on_in_flow_children(
             // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
             // `align-content` can shift `location.y` before the layout is committed to the tree.
             item.baseline = item_layout.first_baselines.y;
+            // A scroll container's last line does not count: CSS 2.1 uses its bottom margin edge.
+            item.last_baseline = if matches!(item.overflow.x, Overflow::Hidden | Overflow::Scroll)
+                || matches!(item.overflow.y, Overflow::Hidden | Overflow::Scroll)
+            {
+                Some(item_layout.size.height + resolved_margin.bottom)
+            } else {
+                item_layout.last_baseline
+            };
             item.final_layout = Some(Layout {
                 order: item.order,
                 size: item_layout.size,

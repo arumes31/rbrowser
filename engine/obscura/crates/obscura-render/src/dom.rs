@@ -15066,7 +15066,7 @@ fn build_mixed_block(
                 let mut wrapper_style = run_wrapper_style(style, has_text_strut);
                 // rbrowser: a line with an atomic inline on the baseline aligns its text there too.
                 // shortcut: lines inside inline elements and float bands keep their text at the top;
-                // wrapped text in one leaf reports its first line's baseline, not its last. Upgrade
+                // a float as an inline-block's last child counts as its last line. Upgrade
                 // with a real line box builder.
                 if atoms.iter().any(|&atom| taffy_tree.style(atom)
                     .is_ok_and(|atom| atom.align_self == Some(taffy::AlignSelf::BASELINE)))
@@ -22800,13 +22800,18 @@ mod tests {
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m5></span><span id=i5 style='display:inline-flex;width:20px;overflow:hidden;font:10px/12px sans-serif'>x</span></div>
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m6></span><span id=i6 style='display:inline-block'><div>one</div><div>two</div></span></div>
             <div style='font:16px/20px sans-serif'>Ab<span class=m id=m7></span><span id=i7 style='display:inline-block'><div>one</div><div style='height:30px'></div></span></div>
-            <div style='font:13px/13px sans-serif'><span class=m id=m8></span><div id=i8 style='display:inline-block'><div style='display:flex;padding:16px 0'><h2 style='margin:0;font:18px/20px sans-serif'>Title</h2><p style='margin:0'>a</p></div></div></div>"#);
+            <div style='font:13px/13px sans-serif'><span class=m id=m8></span><div id=i8 style='display:inline-block'><div style='display:flex;padding:16px 0'><h2 style='margin:0;font:18px/20px sans-serif'>Title</h2><p style='margin:0'>a</p></div></div></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m9></span><span id=i9 style='display:inline-block'><div><div>one</div><div>two</div></div></span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m10></span><span id=i10 style='display:inline-block;width:40px'>one two three</span></div>
+            <div style='font:16px/20px sans-serif'>Ab<span class=m id=m11></span><span id=i11 style='display:inline-block'><div><div>one</div><div style='overflow:hidden'>two</div></div></span></div>"#);
         let laid = layout_dom(&tree, (400.0, 400.0));
         let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
         // 4: an inline-block scroll container sits on its bottom margin edge; 5: inline-flex does not.
-        // 6-8: an inline-block of blocks takes its last child's baseline that has one (7 skips an
-        // empty block), and a block reports its first child's.
-        for (i, chrome) in [(1, 26.0), (2, 37.0), (3, 11.0), (4, 15.0), (5, 9.0), (6, 35.0), (7, 15.0), (8, 32.0)] {
+        // 6-11: an inline-block takes the baseline of its last line: through nested blocks (9),
+        // skipping an empty block (7), in wrapped text (10), and a scroll container child's bottom
+        // edge (11). A block's first baseline is its first child's (8).
+        for (i, chrome) in [(1, 26.0), (2, 37.0), (3, 11.0), (4, 15.0), (5, 9.0), (6, 35.0), (7, 15.0), (8, 32.0),
+            (9, 35.0), (10, 55.0), (11, 40.0)] {
             let baseline = rect(&format!("m{i}")).y - rect(&format!("i{i}")).y;
             assert!((baseline - chrome).abs() <= 1.0, "case {i}: {baseline} vs {chrome}");
         }

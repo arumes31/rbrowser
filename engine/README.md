@@ -718,12 +718,14 @@ Every change is marked with an `rbrowser:` comment.
   and the line grows below a tall atom. `vertical-align: baseline` is its own value (it was `top`), and
   `sub`, `super` and lengths keep the top of the line, also for the UA styles of `sub`/`sup` and atoms
   inside them. An inline-block whose overflow is hidden or scroll sits on its bottom margin edge
-  (taffy `Style::baseline_at_bottom`); otherwise it takes the baseline of its last in-flow child that
-  has one (`Style::baseline_from_last`), and a block container reports its first child's (it had none,
-  so it aligned on its bottom edge). Each such line starts with the parent's strut (`Style::line_strut`,
+  (taffy `Style::baseline_at_bottom`); otherwise it takes the baseline of its last line
+  (`Style::baseline_from_last`, `LayoutOutput::last_baseline`): through nested blocks, skipping blocks
+  without lines, using a scroll container child's bottom edge, and in wrapped text the last line, placed
+  from the leaf's final height because its buffer may hold a measure at another width. A block
+  container reports its first child's baseline (it had none, so it aligned on its bottom edge). Each such line starts with the parent's strut (`Style::line_strut`,
   placed like cosmic-text places shaped text), so an image alone on a line has the descent gap below it,
-  except on text-free lines in quirks mode. Shortcuts: wrapped text in one leaf reports its first line,
-  not its last; inline elements with their own row and float bands keep their content at the top.
+  except on text-free lines in quirks mode. Shortcuts: a float as an inline-block's last child counts as
+  a line; inline elements with their own row and float bands keep their content at the top.
 - **Node serialization**: a node's references to other engine objects (tree parent cache, classList, attributes, dataset, handler cache, iframe window) are a symbol key or non-enumerable, so `JSON.stringify(element)` no longer throws a circular-structure error (seen on YouTube's body). Shortcut: primitive fields such as `_nid` stay enumerable, because defining them per node doubled wrapper creation.
 - **Flex and grid container baselines** (taffy): a flex container no longer adds its first item's offset twice to the baseline (an inline-flex icon button sat 5px low, an `align-items:flex-end` box far below itself), and a grid container takes its first item's own baseline instead of that item's bottom edge when no item is baseline aligned.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D

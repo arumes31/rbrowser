@@ -290,8 +290,9 @@ pub trait LeafMeasure<NodeContext> {
         style: &Style,
     ) -> Size<f32>;
 
-    /// rbrowser: the first baseline of a measured leaf, from its content-box top, if it has one.
-    fn first_baseline(&mut self, _node_id: NodeId, _node_context: Option<&mut NodeContext>) -> Option<f32> {
+    /// rbrowser: a measured leaf's first baseline from its content-box top, and its last
+    /// baseline's distance from its content-box bottom.
+    fn baselines(&mut self, _node_id: NodeId, _node_context: Option<&mut NodeContext>) -> Option<(f32, f32)> {
         None
     }
 
@@ -386,6 +387,7 @@ where
 
             // Dispatch to a layout algorithm based on the node's display style and whether the node has children or not.
             let baseline_at_bottom = tree.taffy.nodes[node_id.into()].style.baseline_at_bottom;
+            let baseline_from_last = tree.taffy.nodes[node_id.into()].style.baseline_from_last;
             let mut output = match (display_mode, has_children) {
                 (Display::None, _) => compute_hidden_layout(tree, node_id),
                 #[cfg(feature = "block_layout")]
@@ -421,13 +423,16 @@ where
                     // alignment uses it instead of the leaf's bottom edge.
                     if has_context && inputs.run_mode == RunMode::PerformLayout {
                         let node_context = tree.taffy.node_context_data.get_mut(node_key);
-                        if let Some(baseline) = tree.measure_function.first_baseline(node_id, node_context) {
+                        if let Some((baseline, from_bottom)) = tree.measure_function.baselines(node_id, node_context) {
                             use crate::util::ResolveOrZero;
                             let style = &tree.taffy.nodes[node_key].style;
                             let width = inputs.parent_size.width;
                             let top = style.padding.top.resolve_or_zero(width, |_, _| 0.0)
                                 + style.border.top.resolve_or_zero(width, |_, _| 0.0);
+                            let bottom = style.padding.bottom.resolve_or_zero(width, |_, _| 0.0)
+                                + style.border.bottom.resolve_or_zero(width, |_, _| 0.0);
                             output.first_baselines.y = Some(top + baseline);
+                            output.last_baseline = Some((output.size.height - bottom - from_bottom).max(top + baseline));
                         }
                     }
                     output
@@ -438,6 +443,10 @@ where
                 let margin = tree.taffy.nodes[node_id.into()].style.margin.bottom;
                 output.first_baselines.y =
                     Some(output.size.height + margin.resolve_or_zero(inputs.parent_size.width, |_, _| 0.0));
+                output.last_baseline = output.first_baselines.y;
+            } else if baseline_from_last {
+                // rbrowser: an inline-block aligns on its last line (CSS 2.1).
+                output.first_baselines.y = output.last_baseline;
             }
             output
         };

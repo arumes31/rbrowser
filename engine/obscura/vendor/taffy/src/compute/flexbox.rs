@@ -121,6 +121,8 @@ struct FlexItem {
 
     /// The position of the bottom edge of this item
     baseline: f32,
+    /// rbrowser: the item's last baseline, from the container's border-box top
+    last_baseline: f32,
 
     /// A temporary value for the main offset
     ///
@@ -450,25 +452,32 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
     let first_vertical_baseline = if flex_lines.is_empty() {
         None
     } else {
-        // rbrowser: an inline-block column takes its last item's baseline (CSS 2.1).
-        let last_item = (constants.is_column && tree.get_flexbox_container_style(node).baseline_from_last())
-            .then(|| flex_lines.last().and_then(|line| line.items.last()))
-            .flatten();
-        last_item.or_else(|| flex_lines[0]
+        flex_lines[0]
             .items
             .iter()
-            .find(|item| constants.is_column || item.align_self == AlignSelf::BASELINE))
+            .find(|item| constants.is_column || item.align_self == AlignSelf::BASELINE)
             .or_else(|| flex_lines[0].items.iter().next())
             // rbrowser: calculate_flex_item already stores the baseline from the container's
             // border-box top; adding the item offset again pushed it below the item.
             .map(|child| child.baseline)
     };
 
-    LayoutOutput::from_sizes_and_baselines(
+    // rbrowser: the last baseline is the last item's in a column, the last line's in a row.
+    let last_vertical_baseline = flex_lines.last().and_then(|line| {
+        if constants.is_column {
+            line.items.last().map(|child| child.last_baseline)
+        } else {
+            line.items.iter().find(|item| item.align_self == AlignSelf::BASELINE)
+                .or_else(|| line.items.first()).map(|child| child.baseline)
+        }
+    });
+    let mut output = LayoutOutput::from_sizes_and_baselines(
         constants.container_size,
         inflow_content_size.f32_max(absolute_content_size),
         Point { x: None, y: first_vertical_baseline },
-    )
+    );
+    output.last_baseline = last_vertical_baseline;
+    output
 }
 
 /// Compute constants that can be reused during the flexbox algorithm.
@@ -647,6 +656,7 @@ fn generate_anonymous_flex_items(
                 content_flex_fraction: 0.0,
 
                 baseline: 0.0,
+                last_baseline: 0.0,
 
                 offset_main: 0.0,
                 offset_cross: 0.0,
@@ -2108,10 +2118,12 @@ fn calculate_flex_item(
             total_offset_cross + item.offset_cross + effective_line_offset_cross + item.margin.cross_start(direction);
         let inner_baseline = layout_output.first_baselines.y.unwrap_or(size.height);
         item.baseline = baseline_offset_cross + inner_baseline;
+        item.last_baseline = baseline_offset_cross + layout_output.last_baseline.unwrap_or(size.height);
     } else {
         let baseline_offset_main = *total_offset_main + item.offset_main + item.margin.main_start(direction);
         let inner_baseline = layout_output.first_baselines.y.unwrap_or(size.height);
         item.baseline = baseline_offset_main + inner_baseline;
+        item.last_baseline = baseline_offset_main + layout_output.last_baseline.unwrap_or(size.height);
     }
 
     let location = if direction.is_row() {

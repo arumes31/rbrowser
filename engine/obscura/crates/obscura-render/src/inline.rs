@@ -921,10 +921,15 @@ impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
     }
 
     // rbrowser: shaped text has its first baseline at the first layout run; replaced content has none.
-    fn first_baseline(&mut self, _: taffy::NodeId, context: Option<&mut usize>) -> Option<f32> {
+    fn baselines(&mut self, _: taffy::NodeId, context: Option<&mut usize>) -> Option<(f32, f32)> {
         let idx = *context?;
         if idx & REPLACED_CONTEXT_BIT != 0 { return None; }
-        self.0.items.get(idx)?.buffer.layout_runs().next().map(|run| run.line_y)
+        let buffer = &self.0.items.get(idx)?.buffer;
+        let first = buffer.layout_runs().next()?.line_y;
+        // The buffer may still hold the lines of a measure at another width, so the last line is
+        // given by its baseline's distance to the bottom; taffy places it from the final height.
+        let last = buffer.layout_runs().last()?;
+        Some((first, last.line_top + last.line_height - last.line_y))
     }
 
     fn measure_with_block_context(&mut self, known: taffy::Size<Option<f32>>,
