@@ -671,6 +671,11 @@ Every change is marked with an `rbrowser:` comment.
   theverge.com live: 6 of 9 layouts take one pass, 170-285 instead of 333-620 ms, layout time per
   20 s 4.3-4.5 to 3.2-3.3 s (two interleaved rounds); a full-layout oracle on every retained prepare
   of four sites shows the same differences as the old build.
+- **Retained layout of unlisted elements** (`dom.rs` `layout_dom_once`): an element connected since the
+  last layout without a reported insertion has no retained style and is cascaded fresh, but the
+  post-cascade pass treated it as reused and skipped its inherited direction, font size and other
+  normalizations. Such elements now count as fresh. A full-layout oracle on developer.mozilla.org
+  went from 36 differing boxes to none.
 - **Canvas text** (`paint.rs` `canvas_text`, `ops.rs` `op_canvas_text`, `bootstrap.js`): Canvas2D
   `fillText` drew pseudo-random blocks and `measureText` returned 6 px per character at 10 px,
   whatever the font, so chart labels were unreadable and libraries that size text through a

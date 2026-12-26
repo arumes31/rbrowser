@@ -5944,10 +5944,19 @@ fn layout_dom_once(
     let t1 = std::time::Instant::now();
     crate::css::clear_custom_property_sources(true);
     let mut matcher = tree.matcher();
-    let (mut styles, mut custom_properties, fresh_styles) = match retained {
+    let (mut styles, mut custom_properties, mut fresh_styles) = match retained {
         Some((retained, fresh)) => (retained.styles, retained.custom_properties, Some(fresh)),
         None => (HashMap::new(), HashMap::new(), None),
     };
+    // rbrowser: an element without a retained style (connected since the last layout without a
+    // reported insertion) is cascaded fresh, so the post-cascade pass must normalize it as fresh too.
+    if let Some(fresh) = fresh_styles.as_mut() {
+        for id in rendered_descendants(tree, tree.document()) {
+            if !styles.contains_key(&id) || !custom_properties.contains_key(&id) {
+                fresh.insert(id);
+            }
+        }
+    }
     let root_props = std::rc::Rc::new(HashMap::new());
     let empty_snapshot = crate::css::ContainerSnapshot::default();
     let style_queries = sheet.has_style_container_queries();
@@ -18113,6 +18122,31 @@ mod tests {
         assert_computed_styles_match("seeded pass after resize", &third, &full);
         assert_eq!(third.rects, full.rects);
         assert_eq!(third.styles[&target].width, crate::Dimension::Px(10.0));
+    }
+
+    #[test]
+    fn retained_layout_normalizes_elements_missing_from_the_retained_styles() {
+        // A resource-only flush reuses every retained style; an element connected since the last
+        // layout has none and is cascaded fresh, so it needs the inherited direction and font size too.
+        let tree = parse_html(r#"<html dir=rtl><body><div id=parent style="font-size:20px"><b id=late style="font-size:2em">x</b></div></body></html>"#);
+        let parent = tree.get_element_by_id("parent").unwrap();
+        let late = tree.get_element_by_id("late").unwrap();
+        tree.remove_child(late);
+        let mut cache = crate::css::StylesheetCache::default();
+        let mut previous = layout_dom_with_web_fonts_and_stylesheet_cache(&tree, (360.0, 260.0), &HashMap::new(), &[], &mut cache);
+        tree.append_child(parent, late);
+        let retained = RetainedStyleMaps {
+            styles: std::mem::take(&mut previous.styles),
+            custom_properties: std::mem::take(&mut previous.custom_properties),
+        };
+        let (incremental, _) = layout_dom_with_web_fonts_pass_limit(
+            &tree, (360.0, 260.0), &HashMap::new(), &[], None, Some(&mut cache), Some(retained),
+            &[RetainedStyleMutation::Resource],
+        );
+        let full = layout_dom(&tree, (360.0, 260.0));
+        assert_eq!(incremental.styles[&late].direction, Some(taffy::Direction::Rtl));
+        assert_computed_styles_match("late element", &incremental, &full);
+        assert_eq!(incremental.rects, full.rects);
     }
 
     #[test]
