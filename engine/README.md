@@ -674,7 +674,9 @@ Every change is marked with an `rbrowser:` comment.
   `readyState` "complete" while its parser scripts ran and never fired `readystatechange` at
   "interactive"; it now goes loading, interactive, complete. `<script>` elements had no `async`, `defer`,
   `noModule` or `integrity` properties (scripts that set `async` only made an expando); they now
-  reflect their attributes, and `createElement('script')` reports `async` true until it is assigned.
+  reflect their attributes, and `createElement('script')` reports `async` true until it is assigned
+  or gets an `async` attribute. `crossOrigin` on scripts, links, images and media reflects as the
+  CORS enumeration (missing null, unknown "anonymous"), and scripts and links reflect `charset`.
 - **Seeded container-query pass** (`dom.rs` container loop, `paint.rs` `container_seed`): every
   layout of a page with size container queries ran a query-disabled pass and then a query-enabled
   one, both over the whole document. A retained prepare now starts with the container geometry of

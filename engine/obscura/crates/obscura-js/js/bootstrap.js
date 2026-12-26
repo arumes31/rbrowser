@@ -357,7 +357,16 @@ let __parserBlockingScriptQueue = [];
 let __parserBlockingScriptBusy = false;
 let __parserBlockingScriptPending = 0;
 const __documentWriteScripts = new WeakSet();
-// rbrowser: createElement('script') sets the force-async flag; assigning .async clears it.
+// rbrowser: CORS settings attributes reflect as an enumeration: missing is null, an unknown value
+// is "anonymous".
+function _crossOriginReflection(el) {
+  const value = _attr('getAttribute', el, 'crossorigin');
+  if (value === null) return null;
+  return value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+}
+
+// rbrowser: createElement('script') sets the force-async flag; assigning .async or adding the
+// async attribute clears it.
 const __forceAsyncScripts = new WeakSet();
 const __asyncAssignedScripts = new WeakSet();
 Object.defineProperty(globalThis, '__obscura_hasPendingDynamicScripts', {
@@ -4774,6 +4783,8 @@ class Element extends Node {
   }
   setAttribute(n, v) {
     n = _htmlAttrName(this, n);
+    // rbrowser: adding a script's async attribute clears its force-async flag.
+    if (n === 'async' && this.localName === 'script') __asyncAssignedScripts.add(this);
     const detailsWasOpen = this.localName === 'details' && n === 'open'
       ? _attr('hasAttribute', this, 'open')
       : null;
@@ -5639,7 +5650,6 @@ class Element extends Node {
   get referrerPolicy() { return _attr('getAttribute', this, "referrerpolicy") || ""; }
   set referrerPolicy(v) { _attr('setAttribute', this, "referrerpolicy", v); }
   // rbrowser: HTMLScriptElement reflections (shared Element prototype, so gated on the tag).
-  // shortcut: setAttribute/removeAttribute('async') do not clear the force-async flag.
   get async() {
     if (this.localName !== 'script') return undefined;
     return _attr('hasAttribute', this, 'async')
@@ -5655,6 +5665,10 @@ class Element extends Node {
   get noModule() { return this.localName === 'script' ? _attr('hasAttribute', this, 'nomodule') : undefined; }
   set noModule(v) { if (this.localName === 'script') v ? _attr('setAttribute', this, 'nomodule', '') : _attr('removeAttribute', this, 'nomodule'); }
   get integrity() { return this.localName === 'script' || this.localName === 'link' ? _attr('getAttribute', this, 'integrity') || '' : undefined; }
+  get crossOrigin() { return this.localName === 'script' || this.localName === 'link' ? _crossOriginReflection(this) : undefined; }
+  set crossOrigin(v) { if (this.localName === 'script' || this.localName === 'link') v === null ? _attr('removeAttribute', this, 'crossorigin') : _attr('setAttribute', this, 'crossorigin', v); }
+  get charset() { return this.localName === 'script' || this.localName === 'link' ? _attr('getAttribute', this, 'charset') || '' : undefined; }
+  set charset(v) { if (this.localName === 'script' || this.localName === 'link') _attr('setAttribute', this, 'charset', v); }
   set integrity(v) { if (this.localName === 'script' || this.localName === 'link') _attr('setAttribute', this, 'integrity', v); }
   // HTMLHyperlinkElementUtils URL-decomposition members, live on <a>/<area>.
   get protocol() { const u = (this.localName === 'a' || this.localName === 'area') ? _elemHrefURL(this) : null; return u ? u.protocol : ''; }
@@ -7962,7 +7976,7 @@ class HTMLImageElement extends Element {
   set decoding(value) { _attr('setAttribute', this, "decoding", value); }
   get fetchPriority() { return _attr('getAttribute', this, "fetchpriority") || "auto"; }
   set fetchPriority(value) { _attr('setAttribute', this, "fetchpriority", value); }
-  get crossOrigin() { return _attr('getAttribute', this, "crossorigin"); }
+  get crossOrigin() { return _crossOriginReflection(this); }
   set crossOrigin(value) {
     if (value === null) _attr('removeAttribute', this, "crossorigin");
     else _attr('setAttribute', this, "crossorigin", value);
@@ -8595,7 +8609,7 @@ class HTMLMediaElement extends Element {
   set controls(value) { value ? _attr('setAttribute', this, 'controls', '') : _attr('removeAttribute', this, 'controls'); }
   get preload() { return _attr('getAttribute', this, 'preload') || 'auto'; }
   set preload(value) { _attr('setAttribute', this, 'preload', value); }
-  get crossOrigin() { return _attr('getAttribute', this, 'crossorigin'); }
+  get crossOrigin() { return _crossOriginReflection(this); }
   set crossOrigin(value) { value == null ? _attr('removeAttribute', this, 'crossorigin') : _attr('setAttribute', this, 'crossorigin', value); }
   get buffered() {
     const s = _mediaState(this);

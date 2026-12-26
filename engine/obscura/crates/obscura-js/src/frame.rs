@@ -1369,6 +1369,17 @@ mod tests {
     }
 
     #[test]
+    fn script_attributes_clear_force_async_and_cors_settings_reflect_as_an_enumeration() {
+        let mut parent = page("https://parent.example/", "<html><body><img id=i crossorigin=USE-Credentials><link id=l crossorigin></body></html>");
+        let expr = "(() => { const s = document.createElement('script'); s.setAttribute('async', ''); s.removeAttribute('async'); \
+            const t = document.createElement('script'); t.crossOrigin = 'bogus'; t.charset = 'utf-8'; \
+            return [s.async, t.crossOrigin, t.charset, document.createElement('script').crossOrigin, \
+              document.getElementById('i').crossOrigin, document.getElementById('l').crossOrigin]; })()";
+        assert_eq!(parent.evaluate(expr).unwrap(),
+            serde_json::json!([false, "anonymous", "utf-8", null, "use-credentials", "anonymous"]));
+    }
+
+    #[test]
     fn frame_parser_scripts_see_the_document_loading() {
         let mut parent = page("https://parent.example/", "<html><body></body></html>");
         let frame = FrameRealm::new(&mut parent, 1, 0, "https://parent.example/frame",
