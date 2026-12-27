@@ -50,6 +50,9 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
     if matches!(tag, "sub" | "sup") {
         style.vertical_align = Some(crate::VerticalAlign::Top);
     }
+    if tag == "li" {
+        style.is_list_item = true;
+    }
     if tag == "slot" {
         // HTML's UA sheet makes a slot transparent to box generation; its
         // assigned nodes or fallback children participate at the slot's
@@ -981,6 +984,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     | "grid"
                     | "inline-grid"
                     | "block"
+                    | "list-item"
                     | "flow-root"
                     | "table"
                     | "inline-table"
@@ -1005,6 +1009,7 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 style.is_table_cell_box = false;
                 style.table_row_display = None;
                 style.is_inline_block = false;
+                style.is_list_item = false;
                 style.flow_root = false;
                 style.display_contents = false;
                 style.display_inherit = false;
@@ -1028,6 +1033,10 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                     style.is_inline_block = true;
                 }
                 "block" => style.display = crate::Display::Block,
+                "list-item" => {
+                    style.display = crate::Display::Block;
+                    style.is_list_item = true;
+                }
                 "flow-root" => {
                     style.display = crate::Display::Block;
                     style.flow_root = true;
@@ -2471,6 +2480,7 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
                 | "grid"
                 | "inline-grid"
                 | "block"
+                | "list-item"
                 | "flow-root"
                 | "table"
                 | "inline-table"

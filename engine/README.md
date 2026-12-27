@@ -1055,3 +1055,15 @@ Every change is marked with an `rbrowser:` comment.
   apply `aspect_ratio_adjustment` for `box-sizing: content-box` (also in `leaf.rs`). On
   The Guardian `/europe`, `FIGURE.video-container` is now `620×496`, `DIV.dcr-179wty7`
   `551×496`, and `VIDEO.dcr-9xh1ht` `551×441` (`125/125` imgs, `0` errors).
+- **Column-flex pseudos, `display: list-item` markers, and pseudo `content: url(...)` images**
+  (`obscura-render/src/dom.rs` `build_in_flow_pseudo`, `style.rs`, `lib.rs`, `css.rs`
+  `unescape_css_string`, `paint.rs` `data_url_intrinsic_metadata`/`paint_in_flow_generated_box`):
+  authored `flex-direction: column` containers with inline content or in-flow pseudos are no
+  longer rewritten to wrapping flex rows (only UA `internal_flex_container` stand-ins are),
+  fixing `lobste.rs` single-digit `.upvoter` stacking and `docs.rs` rustdoc toolbar alignment.
+  In-flow pseudos in flex/grid containers now always build a single generated box so multi-word
+  text stays horizontal inside one item. `LayoutStyle::is_list_item` tracks `<li>` /
+  `display: list-item` so overridden `<li style="display: inline-block|block">` suppresses
+  markers (stray `◦` bullets on `lobste.rs`). `unescape_css_string` drops CSS Syntax 3 §4.3.4
+  escaped line continuations, and in-flow generated pseudo boxes now resolve intrinsic `data:`
+  image dimensions and paint `content: url(...)` (fixing `docs.rs` toolbar icons and `Help`).

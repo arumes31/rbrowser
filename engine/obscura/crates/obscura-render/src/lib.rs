@@ -1570,6 +1570,10 @@ pub struct LayoutStyle {
     /// own box (including any `::before`/`::after` content attached to it).
     pub is_inline_block: bool,
 
+    /// rbrowser: whether the element's computed display generates a list-item
+    /// marker (`<li>` by UA default, or `display: list-item`).
+    pub is_list_item: bool,
+
     /// `display: flow-root`: generates a normal block box but establishes a
     /// new block formatting context, containing descendant floats and stopping
     /// their exclusion bands from propagating into outside siblings.

@@ -6184,6 +6184,7 @@ fn layout_dom_once(
             direction: taffy::Direction,
             display_contents: bool,
             is_inline_block: bool,
+            is_list_item: bool,
             flow_root: bool,
             is_table_box: bool,
             is_table_cell_box: bool,
@@ -6248,6 +6249,7 @@ fn layout_dom_once(
                     direction: taffy::Direction::Ltr,
                     display_contents: false,
                     is_inline_block: false,
+                    is_list_item: false,
                     flow_root: false,
                     is_table_box: false,
                     is_table_cell_box: false,
@@ -6435,6 +6437,7 @@ fn layout_dom_once(
                     inh.direction = style.direction.unwrap_or(inh.direction);
                     inh.display_contents = style.display_contents;
                     inh.is_inline_block = style.is_inline_block;
+                    inh.is_list_item = style.is_list_item;
                     inh.flow_root = style.flow_root;
                     inh.is_table_box = style.is_table_box;
                     inh.is_table_cell_box = style.is_table_cell_box;
@@ -6620,6 +6623,7 @@ fn layout_dom_once(
                     style.display = inh.display;
                     style.display_contents = inh.display_contents;
                     style.is_inline_block = inh.is_inline_block;
+                    style.is_list_item = inh.is_list_item;
                     style.flow_root = inh.flow_root;
                     style.is_table_box = inh.is_table_box;
                     style.is_table_cell_box = inh.is_table_cell_box;
@@ -6641,6 +6645,7 @@ fn layout_dom_once(
                 crate::style::resolve_logical_borders(style);
                 inh.display_contents = style.display_contents;
                 inh.is_inline_block = style.is_inline_block;
+                inh.is_list_item = style.is_list_item;
                 inh.flow_root = style.flow_root;
                 inh.is_table_box = style.is_table_box;
                 inh.is_table_cell_box = style.is_table_cell_box;
@@ -7150,6 +7155,7 @@ fn layout_dom_once(
                 let host_direction = style.direction.unwrap_or(taffy::Direction::Ltr);
                 let host_display_contents = style.display_contents;
                 let host_is_inline_block = style.is_inline_block;
+                let host_is_list_item = style.is_list_item;
                 let host_flow_root = style.flow_root;
                 let host_is_table_box = style.is_table_box;
                 let host_is_table_cell_box = style.is_table_cell_box;
@@ -7179,6 +7185,7 @@ fn layout_dom_once(
                         pseudo.display = host_display;
                         pseudo.display_contents = host_display_contents;
                         pseudo.is_inline_block = host_is_inline_block;
+                        pseudo.is_list_item = host_is_list_item;
                         pseudo.flow_root = host_flow_root;
                         pseudo.is_table_box = host_is_table_box;
                         pseudo.is_table_cell_box = host_is_table_cell_box;
@@ -11697,7 +11704,7 @@ fn build_flex_grid_children(
                 EffectiveGridChild::Generated { host, kind } => {
                     let pseudo = effective_grid_child_style(effective_children[index], styles);
                     if let Some((nodes, _)) = build_in_flow_pseudo(
-                        host, kind, pseudo, taffy_tree, words, engine, ifc_items,
+                        host, kind, pseudo, true, taffy_tree, words, engine, ifc_items,
                     ) {
                         children.extend(nodes);
                     }
@@ -12090,6 +12097,7 @@ fn build_in_flow_pseudo(
     host: NodeId,
     kind: GeneratedBoxKind,
     pseudo: Option<&crate::LayoutStyle>,
+    force_generated_box: bool,
     taffy_tree: &mut TaffyTree<usize>,
     words: &mut FxHashMap<taffy::NodeId, (NodeId, String)>,
     engine: &mut crate::inline::TextEngine,
@@ -12111,7 +12119,7 @@ fn build_in_flow_pseudo(
         pseudo
     };
     let content = pseudo.before_content.as_deref();
-    if !pseudo_requires_generated_box(pseudo, content) {
+    if !force_generated_box && !pseudo_requires_generated_box(pseudo, content) {
         let leaves =
             build_pseudo_content(host, content?, pseudo, taffy_tree, words, engine, ifc_items);
         return (!leaves.is_empty()).then_some((leaves, false));
@@ -12130,13 +12138,26 @@ fn build_in_flow_pseudo(
     // text still forms an inline formatting context inside it. Taffy has no
     // split outer/inner display representation, so use a wrapping row for the
     // inner text while the parent block still treats this node as one child.
-    if pseudo.display == crate::Display::Block && !children.is_empty() {
+    if (pseudo.display == crate::Display::Block || force_generated_box) && !children.is_empty() {
         taffy_style.display = taffy::style::Display::Flex;
         taffy_style.flex_direction = taffy::FlexDirection::Row;
         taffy_style.flex_wrap = taffy::FlexWrap::Wrap;
     }
     let node = if children.is_empty() {
-        taffy_tree.new_leaf(taffy_style).ok()?
+        #[cfg(feature = "paint")]
+        let intrinsic = pseudo.content_image.as_deref().and_then(|url| {
+            pseudo
+                .replaced_intrinsic
+                .or_else(|| crate::paint::data_url_intrinsic_metadata(url))
+        });
+        #[cfg(not(feature = "paint"))]
+        let intrinsic: Option<crate::ReplacedIntrinsic> = None;
+        if let Some(intrinsic) = intrinsic {
+            let context = engine.register_replaced_intrinsic(intrinsic, pseudo);
+            taffy_tree.new_leaf_with_context(taffy_style, context).ok()?
+        } else {
+            taffy_tree.new_leaf(taffy_style).ok()?
+        }
     } else {
         taffy_tree.new_with_children(taffy_style, &children).ok()?
     };
@@ -14912,8 +14933,11 @@ fn build(
     // become direct children of a column-direction flex container and each
     // word lands on its own line, one word per row, instead of wrapping
     // several words per line the way inline text actually flows.
+    // rbrowser: only UA flex-column stand-ins (td/th), never authored column flex containers,
+    // should be rewritten to a wrapping inline-formatting flex row.
     let stacks_children_vertically = style.display == crate::Display::Block
         || (style.display == crate::Display::Flex
+            && style.internal_flex_container
             && style.flex_direction == Some(taffy::FlexDirection::Column));
     let has_inline_ish_content = has_inline_content(tree, id, styles)
         || has_in_flow_generated_pseudo(style.before_pseudo.as_deref())
@@ -15202,10 +15226,13 @@ fn finalize_built_taffy_node(
     styles: &FxHashMap<NodeId, crate::LayoutStyle>,
 ) -> Option<taffy::NodeId> {
     if !native_float_band {
+        let force_generated_box = matches!(style.display, crate::Display::Flex | crate::Display::Grid)
+            && !style.internal_flex_container;
         if let Some((mut before, _)) = build_in_flow_pseudo(
             id,
             GeneratedBoxKind::Before,
             style.before_pseudo.as_deref(),
+            force_generated_box,
             taffy_tree,
             words,
             engine,
@@ -15218,6 +15245,7 @@ fn finalize_built_taffy_node(
             id,
             GeneratedBoxKind::After,
             style.after_pseudo.as_deref(),
+            force_generated_box,
             taffy_tree,
             words,
             engine,
@@ -15485,6 +15513,7 @@ fn build_mixed_block(
         id,
         GeneratedBoxKind::Before,
         style.before_pseudo.as_deref(),
+        false,
         taffy_tree,
         words,
         engine,
@@ -15494,6 +15523,7 @@ fn build_mixed_block(
         id,
         GeneratedBoxKind::After,
         style.after_pseudo.as_deref(),
+        false,
         taffy_tree,
         words,
         engine,
@@ -16557,7 +16587,7 @@ fn build_children_with_native_float_band(
             }
         }
         if let Some((nodes, _)) = build_in_flow_pseudo(
-            parent_id, kind, pseudo, taffy_tree, words, engine, ifc_items,
+            parent_id, kind, pseudo, false, taffy_tree, words, engine, ifc_items,
         ) {
             if let Some(style) = pseudo {
                 for node in nodes {
@@ -26912,5 +26942,66 @@ mod tests {
         assert_size("b-pad-bb", 620.0, 310.0);
         assert_size("leaf-pad-cb", 620.0, 330.0);
         assert_size("leaf-pad-bb", 620.0, 310.0);
+    }
+
+    #[test]
+    fn column_flex_container_with_pseudo_keeps_column_direction_and_intrinsic_data_svg() {
+        let tree = parse_html(
+            "<!doctype html><style>\n\
+             body { margin: 0; font-size: 16px; }\n\
+             .upvoter { display: inline-flex; flex-direction: column; align-items: center; width: 30px; }\n\
+             .upvoter::before { content: \"\\25b3\"; font-size: 19px; }\n\
+             .multi { display: flex; flex-direction: column; width: 200px; }\n\
+             .multi::before { content: \"hi there\"; }\n\
+             .btn { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 74px; height: 64px; }\n\
+             .btn::before { content: url('data:image/svg+xml,\\\n\
+               <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" height=\"18\" viewBox=\"0 0 18 18\"><rect width=\"18\" height=\"18\" fill=\"black\"/></svg>'); margin: 8px; }\n\
+             .exp::before { width: 18px; height: 18px; }\n\
+             .label { display: block; }\n\
+             </style>\n\
+             <a id=\"up\" class=\"upvoter\">9</a>\n\
+             <div id=\"multi\" class=\"multi\"><span id=\"after\">ok</span></div>\n\
+             <a id=\"auto-svg\" class=\"btn\"><span id=\"auto-lbl\" class=\"label\">Help</span></a>\n\
+             <a id=\"exp-svg\" class=\"btn exp\"><span id=\"exp-lbl\" class=\"label\">Help</span></a>",
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let up = tree.get_element_by_id("up").unwrap();
+        let up_r = laid.rects[&up];
+        assert!(up_r.height > 30.0, "upvoter should stack triangle over digit: {up_r:?}");
+
+        let multi = tree.get_element_by_id("multi").unwrap();
+        let multi_before: Vec<_> = laid
+            .generated_boxes
+            .iter()
+            .filter(|b| b.host == multi && b.kind == GeneratedBoxKind::Before)
+            .collect();
+        assert_eq!(multi_before.len(), 1, "multi-word ::before in flex must be one item");
+        assert!(
+            multi_before[0].rect.width > 25.0 && multi_before[0].rect.height < 30.0,
+            "multi-word ::before words should stay on one line: {:?}",
+            multi_before[0].rect
+        );
+
+        let auto_btn = tree.get_element_by_id("auto-svg").unwrap();
+        let auto_lbl = laid.rects[&tree.get_element_by_id("auto-lbl").unwrap()];
+        let exp_lbl = laid.rects[&tree.get_element_by_id("exp-lbl").unwrap()];
+        let auto_gen = laid
+            .generated_boxes
+            .iter()
+            .find(|b| b.host == auto_btn && b.kind == GeneratedBoxKind::Before)
+            .expect("auto-svg ::before generated box");
+        assert_eq!(auto_gen.rect.width, 18.0, "auto-svg ::before width: {:?}", auto_gen.rect);
+        assert_eq!(auto_gen.rect.height, 18.0, "auto-svg ::before height: {:?}", auto_gen.rect);
+        assert!(
+            auto_lbl.y >= auto_gen.rect.y + auto_gen.rect.height + 7.5,
+            "label must sit below intrinsic SVG icon: lbl={auto_lbl:?} icon={:?}",
+            auto_gen.rect
+        );
+        let auto_btn_r = laid.rects[&auto_btn];
+        let exp_btn_r = laid.rects[&tree.get_element_by_id("exp-svg").unwrap()];
+        assert!(
+            ((auto_lbl.y - auto_btn_r.y) - (exp_lbl.y - exp_btn_r.y)).abs() < 1.0,
+            "intrinsic SVG label offset must match explicit 18x18 sibling: auto={auto_lbl:?} (btn={auto_btn_r:?}) exp={exp_lbl:?} (btn={exp_btn_r:?})"
+        );
     }
 }

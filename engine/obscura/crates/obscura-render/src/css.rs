@@ -7757,6 +7757,16 @@ pub(crate) fn unescape_css_string(s: &str) -> String {
             out.push(c);
             continue;
         }
+        // rbrowser: CSS Syntax 3 §4.3.4 escaped newlines are line continuations.
+        if let Some(&next) = chars.peek() {
+            if matches!(next, '\n' | '\r' | '\u{000C}') {
+                chars.next();
+                if next == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                continue;
+            }
+        }
         let mut hex = String::new();
         while hex.len() < 6 {
             match chars.peek() {

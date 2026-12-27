@@ -6225,7 +6225,8 @@ fn paint_laid_dom_scrolled(
         // List-item marker (bullet or number), drawn in the indent to the left
         // of the item's content box. `list_style` is inherited and resolved,
         // so `None` (e.g. a nav `<ul style="list-style:none">`) suppresses it.
-        if name.local.as_ref() == "li" {
+        // rbrowser: suppress markers when `<li>` is overridden away from `display: list-item`.
+        if style.is_list_item {
             if let Some(marker) = list_marker_text(tree, nid, style.list_style) {
                 let fsize = style.font_size.unwrap_or(16.0);
                 let color = style.color.unwrap_or([0, 0, 0, 255]);
@@ -10617,6 +10618,19 @@ fn image_metadata_from_bytes(bytes: &[u8]) -> Option<(f32, f32)> {
     image_intrinsic_metadata(bytes)?.natural_size()
 }
 
+pub(crate) fn data_url_intrinsic_metadata(url: &str) -> Option<crate::ReplacedIntrinsic> {
+    let rest = url.strip_prefix("data:")?;
+    let comma_idx = rest.find(',')?;
+    let (meta, data) = (&rest[..comma_idx], &rest[comma_idx + 1..]);
+    let bytes = if meta.contains("base64") {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(data).ok()
+    } else {
+        Some(percent_decode(data))
+    }?;
+    image_intrinsic_metadata(&bytes)
+}
+
 fn image_intrinsic_metadata(bytes: &[u8]) -> Option<crate::ReplacedIntrinsic> {
     let metadata = image_dimensions(bytes)
         .map(|(width, height)| {
@@ -10952,6 +10966,33 @@ fn paint_in_flow_generated_box(
                 background_mask.as_ref(),
             );
         }
+    }
+    // rbrowser: paint CSS `content: url(...)` on in-flow generated pseudo boxes.
+    if let Some(content_url) = &style.content_image {
+        let inset_left = style.border.left + style.padding.left;
+        let inset_top = style.border.top + style.padding.top;
+        let inset_right = style.border.right + style.padding.right;
+        let inset_bottom = style.border.bottom + style.padding.bottom;
+        let content_rect = crate::Rect {
+            x: rect.x + inset_left,
+            y: rect.y + inset_top,
+            width: (rect.width - inset_left - inset_right).max(0.0),
+            height: (rect.height - inset_top - inset_bottom).max(0.0),
+        };
+        paint_image(
+            content_url,
+            base_url,
+            &content_rect,
+            &content_rect,
+            style.object_fit,
+            style.object_position,
+            pixmap,
+            image_cache,
+            None,
+            None,
+            background.clip_radii,
+            element_clip_mask.as_ref(),
+        );
     }
 
     paint_css_border(
@@ -23505,5 +23546,70 @@ mod tests {
             }
         }
         assert!(dark_pixels > 10, "expected masked chevron pixels, got {dark_pixels}");
+    }
+
+    #[test]
+    fn non_list_item_li_omits_marker_and_pseudo_content_image_paints_pixels() {
+        let tree = parse_html(
+            "<!doctype html><style>\n\
+             body { margin: 0; background: #fff; font-size: 16px; }\n\
+             ul { margin: 0; padding: 0; list-style-type: circle; }\n\
+             li, .as-li { padding-left: 24px; height: 24px; color: #000; }\n\
+             #li-ib { display: inline-block; }\n\
+             #li-blk { display: block; }\n\
+             #li-def { display: list-item; }\n\
+             #div-li { display: list-item; }\n\
+             #ico { display: flex; flex-direction: column; align-items: center; justify-content: center; width: 40px; height: 40px; }\n\
+             #ico::before { content: url('data:image/svg+xml,\\\n\
+               <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" height=\"18\" viewBox=\"0 0 18 18\"><rect width=\"18\" height=\"18\" fill=\"rgb(255,0,0)\"/></svg>'); }\n\
+             </style>\n\
+             <ul><li id=\"li-ib\">A</li><li id=\"li-blk\">B</li><li id=\"li-def\">C</li></ul>\n\
+             <div id=\"div-li\" class=\"as-li\">D</div>\n\
+             <div id=\"ico\"></div>",
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (120.0, 160.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let pixmap = paint_prepared_region_with_scroll(
+            &tree,
+            &mut prepared,
+            &mut resources,
+            &scroll,
+            CaptureRegion::new(0.0, 0.0, 120.0, 160.0, 1.0),
+        )
+        .unwrap();
+        let gutter_dark_pixels = |id: &str| {
+            let r = prepared.document_rect(tree.get_element_by_id(id).unwrap()).unwrap();
+            let mut n = 0usize;
+            let x0 = r.x.max(0.0) as u32;
+            let x1 = ((r.x + 22.0).min(120.0)) as u32;
+            let y0 = r.y.max(0.0) as u32;
+            let y1 = ((r.y + r.height).min(160.0)) as u32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = pixmap.pixel(x, y).unwrap();
+                    if p.red() < 200 || p.green() < 200 || p.blue() < 200 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert_eq!(gutter_dark_pixels("li-ib"), 0, "inline-block li must not draw marker");
+        assert_eq!(gutter_dark_pixels("li-blk"), 0, "block li must not draw marker");
+        assert!(gutter_dark_pixels("li-def") > 0, "list-item li must draw marker");
+        assert!(gutter_dark_pixels("div-li") > 0, "display:list-item div must draw marker");
+
+        let ico_r = prepared.document_rect(tree.get_element_by_id("ico").unwrap()).unwrap();
+        let mut red_pixels = 0usize;
+        for y in (ico_r.y as u32)..((ico_r.y + ico_r.height) as u32) {
+            for x in (ico_r.x as u32)..((ico_r.x + ico_r.width) as u32) {
+                let p = pixmap.pixel(x, y).unwrap();
+                if p.red() > 200 && p.green() < 50 && p.blue() < 50 {
+                    red_pixels += 1;
+                }
+            }
+        }
+        assert!(red_pixels >= 100, "expected red content:url() SVG pixels, got {red_pixels}");
     }
 }
