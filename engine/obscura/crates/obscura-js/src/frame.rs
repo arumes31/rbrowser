@@ -296,6 +296,45 @@ impl FrameRealm {
         self.viewport.get()
     }
 
+    /// rbrowser: runs `f` against the frame document's DOM tree.
+    pub fn with_dom<R>(&self, f: impl FnOnce(&obscura_dom::DomTree) -> R) -> Option<R> {
+        let state = self.realms.borrow().by_frame_id(self.frame_id)?;
+        let state = state.borrow();
+        state.dom.as_ref().map(f)
+    }
+
+    /// rbrowser: the frame document's resolved base URL.
+    pub fn document_base_url(&self) -> Option<String> {
+        let state = self.realms.borrow().by_frame_id(self.frame_id)?;
+        let url = crate::ops::document_base_url(&state.borrow());
+        url
+    }
+
+    /// rbrowser: installs host-fetched external stylesheets into the frame DOM and invalidates its
+    /// render state (which also bumps activity so the parent page repaints).
+    pub fn install_external_stylesheets(&self, sheets: &[(obscura_dom::NodeId, String, bool)]) {
+        if sheets.is_empty() {
+            return;
+        }
+        let Some(state) = self.realms.borrow().by_frame_id(self.frame_id) else {
+            return;
+        };
+        let mut state = state.borrow_mut();
+        let installed = state.dom.as_ref().is_some_and(|dom| {
+            let mut any = false;
+            for (owner, css, origin_clean) in sheets {
+                if dom.get_node(*owner).is_some() {
+                    dom.append_external_stylesheet(*owner, css.clone(), *origin_clean);
+                    any = true;
+                }
+            }
+            any
+        });
+        if installed {
+            crate::ops::invalidate_cssom_render(&mut state);
+        }
+    }
+
     pub fn parent_frame_id(&self) -> u32 {
         self.parent_frame_id
     }

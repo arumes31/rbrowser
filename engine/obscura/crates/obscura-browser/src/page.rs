@@ -215,30 +215,70 @@ struct DeviceMetricsBaseline {
     device_scale_factor: f32,
 }
 
-/// rbrowser: a frame script fetch is a task the page owns. A CDP command
-/// (a screencast frame ack) preempts the page turn many times a second; an
-/// awaited fetch was dropped with the turn and started over, so a script that
-/// took longer than the gap between commands never arrived.
-struct FrameScriptFetch {
+type FetchedStylesheets = (
+    Vec<(AuthorStylesheetTarget, String, bool, String)>,
+    Vec<FetchedStylesheetNetworkEvent>,
+);
+
+/// rbrowser: a frame subresource fetch (script or initial stylesheets) is a task
+/// the page owns. A CDP command (a screencast frame ack) preempts the page turn
+/// many times a second; an awaited fetch was dropped with the turn and started
+/// over, so a fetch longer than the gap between commands never arrived.
+struct FrameFetch {
     frame_id: u32,
-    url: String,
-    task: tokio::task::JoinHandle<Result<Response, ObscuraNetError>>,
-    done: Option<Result<Response, String>>,
+    kind: FrameFetchKind,
 }
 
-impl FrameScriptFetch {
+enum FrameFetchKind {
+    Script {
+        url: String,
+        task: tokio::task::JoinHandle<Result<Response, ObscuraNetError>>,
+        done: Option<Result<Response, String>>,
+    },
+    Stylesheets {
+        task: tokio::task::JoinHandle<FetchedStylesheets>,
+        done: Option<FetchedStylesheets>,
+    },
+}
+
+impl FrameFetch {
     fn in_flight(slot: &Option<Self>) -> bool {
-        slot.as_ref().is_some_and(|fetch| fetch.done.is_none())
+        slot.as_ref().is_some_and(|fetch| match &fetch.kind {
+            FrameFetchKind::Script { done, .. } => done.is_none(),
+            FrameFetchKind::Stylesheets { done, .. } => done.is_none(),
+        })
+    }
+
+    fn is_finished(&self) -> bool {
+        match &self.kind {
+            FrameFetchKind::Script { task, .. } => task.is_finished(),
+            FrameFetchKind::Stylesheets { task, .. } => task.is_finished(),
+        }
+    }
+
+    fn abort(self) {
+        match self.kind {
+            FrameFetchKind::Script { task, .. } => task.abort(),
+            FrameFetchKind::Stylesheets { task, .. } => task.abort(),
+        }
     }
 
     /// Waits for the fetch and keeps its result. Cancel-safe: the task runs on.
     async fn finish(slot: &mut Option<Self>) {
-        let Some(fetch) = slot.as_mut().filter(|fetch| fetch.done.is_none()) else { return };
-        let result = (&mut fetch.task).await;
-        fetch.done = Some(match result {
-            Ok(response) => response.map_err(|error| error.to_string()),
-            Err(error) => Err(error.to_string()),
-        });
+        let Some(fetch) = slot.as_mut() else { return };
+        match &mut fetch.kind {
+            FrameFetchKind::Script { task, done, .. } if done.is_none() => {
+                let result = task.await;
+                *done = Some(match result {
+                    Ok(response) => response.map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                });
+            }
+            FrameFetchKind::Stylesheets { task, done } if done.is_none() => {
+                *done = Some(task.await.unwrap_or_default());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -248,6 +288,8 @@ enum PendingFrameWork {
         frame_id: u32,
         parent_frame_id: u32,
         frame_url: String,
+        stylesheet_plan: Option<InitialStylesheetPlan>,
+        stylesheets_pending: bool,
         urls: Vec<String>,
         next_url: usize,
         sources: std::collections::HashMap<String, String>,
@@ -377,7 +419,7 @@ pub struct Page {
     runtime_events_enabled: std::cell::Cell<bool>,
     console_messages_enabled: std::cell::Cell<bool>,
     pending_frame_work: std::collections::VecDeque<PendingFrameWork>,
-    frame_script_fetch: Option<FrameScriptFetch>,
+    frame_fetch: Option<FrameFetch>,
     /// Document-owned HTML script preparation flags saved while the V8 realm
     /// is suspended for CDP/MCP tab switching.  These are restored only when
     /// the same surviving DomTree is resumed; navigation clears them.
@@ -1436,6 +1478,183 @@ fn inline_stylesheet_import_requests(dom: &DomTree) -> Vec<(usize, StylesheetImp
     imports
 }
 
+/// rbrowser: fetches and materializes an initial stylesheet plan using a
+/// caller-owned transport so both main documents and child frames can run it.
+async fn fetch_stylesheets_with_transport(
+    plan: InitialStylesheetPlan,
+    http_client: Arc<ObscuraHttpClient>,
+    #[cfg(feature = "stealth")] stealth_client: Option<Arc<StealthHttpClient>>,
+    callbacks: Arc<CallbackRegistry>,
+    blocked_url_patterns: Vec<String>,
+) -> FetchedStylesheets {
+    let InitialStylesheetPlan {
+        document_url,
+        roots,
+        mut scheduled,
+        mut pending,
+    } = plan;
+    let is_blocked = |url: &str| {
+        blocked_url_patterns
+            .iter()
+            .any(|pattern| url_matches_cdp_pattern(pattern, url))
+    };
+
+    let mut sheets = std::collections::HashMap::new();
+    let mut aliases = std::collections::HashMap::new();
+    let mut recorded_events = Vec::new();
+    while !pending.is_empty() {
+        let batch = std::mem::take(&mut pending);
+        let client = http_client.clone();
+        #[cfg(feature = "stealth")]
+        let stealth_client = stealth_client.clone();
+        let callbacks = callbacks.clone();
+        let initiator = document_url.clone();
+        use futures::StreamExt as _;
+        let results: Vec<_> =
+            futures::stream::iter(batch.into_iter().map(|(key, requested_url, depth)| {
+                let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
+                let callbacks = callbacks.clone();
+                let initiator = initiator.clone();
+                async move {
+                    let request =
+                        ResourceRequest::subresource(ResourceType::Stylesheet, &initiator);
+                    #[cfg(feature = "stealth")]
+                    let result = if let Some(stealth_client) = stealth_client {
+                        stealth_client
+                            .fetch_resource_with_callbacks(
+                                &requested_url,
+                                request,
+                                Some(&callbacks),
+                            )
+                            .await
+                    } else {
+                        client
+                            .fetch_resource_with_callbacks(
+                                &requested_url,
+                                request,
+                                Some(&callbacks),
+                            )
+                            .await
+                    };
+                    #[cfg(not(feature = "stealth"))]
+                    let result = client
+                        .fetch_resource_with_callbacks(
+                            &requested_url,
+                            request,
+                            Some(&callbacks),
+                        )
+                        .await;
+                    (key, requested_url, depth, result)
+                }
+            }))
+            .buffered(16)
+            .collect()
+            .await;
+
+        for (key, requested_url, depth, result) in results {
+            let response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    tracing::debug!("Failed to fetch stylesheet {}: {}", requested_url, error);
+                    continue;
+                }
+            };
+            let response_url = response.url.clone();
+            let (response_key, response_url) = canonical_stylesheet_url(response_url);
+            let content_type = response.content_type().map(str::to_owned);
+            recorded_events.push(FetchedStylesheetNetworkEvent {
+                url: response.url.to_string(),
+                status: response.status,
+                headers: response.headers,
+                body: response.body,
+            });
+            if let Some(existing) = aliases.get(&response_key).cloned() {
+                aliases.insert(key, existing);
+                continue;
+            }
+            let css = obscura_net::decode_non_html(
+                &recorded_events.last().unwrap().body,
+                content_type.as_deref(),
+            );
+            let (imports, rules) = split_css_imports(&css);
+            let imports = if depth < MAX_STYLESHEET_IMPORT_DEPTH {
+                imports
+            } else {
+                Vec::new()
+            };
+            aliases.insert(key.clone(), key.clone());
+            aliases.insert(response_key, key.clone());
+            sheets.insert(
+                key,
+                LoadedStylesheet {
+                    response_url: response_url.clone(),
+                    imports: imports.clone(),
+                    rules,
+                },
+            );
+
+            if depth >= MAX_STYLESHEET_IMPORT_DEPTH {
+                continue;
+            }
+            for import in imports {
+                let Ok(import_url) = response_url.join(&import.url) else {
+                    continue;
+                };
+                let (import_key, import_url) = canonical_stylesheet_url(import_url);
+                if aliases.contains_key(&import_key) || scheduled.contains(&import_key) {
+                    continue;
+                }
+                if scheduled.len() >= MAX_STYLESHEET_RESOURCES {
+                    tracing::warn!(
+                        "stylesheet resource cap reached at {} resources",
+                        MAX_STYLESHEET_RESOURCES
+                    );
+                    continue;
+                }
+                if !subresource_allowed(Some(&document_url), import_url.as_str())
+                    || is_blocked(import_url.as_str())
+                {
+                    tracing::info!("Blocked stylesheet import: {}", import_url);
+                    continue;
+                }
+                scheduled.insert(import_key.clone());
+                pending.push((import_key, import_url, depth + 1));
+            }
+        }
+    }
+
+    let materialized = roots
+        .into_iter()
+        .filter_map(|(target, key, media)| {
+            let actual_key = aliases.get(&key).map(String::as_str).unwrap_or(&key);
+            let response_url = sheets.get(actual_key)?.response_url.to_string();
+            let origin_clean = stylesheet_graph_is_origin_clean(
+                &key,
+                &sheets,
+                &aliases,
+                &mut std::collections::HashSet::new(),
+                &document_url,
+            );
+            materialize_stylesheet_graph(
+                &key,
+                &sheets,
+                &aliases,
+                &mut std::collections::HashSet::new(),
+            )
+            .map(|css| {
+                let css = match media {
+                    Some(media) => format!("@media {media} {{\n{css}\n}}\n"),
+                    None => css,
+                };
+                (target, css, origin_clean, response_url)
+            })
+        })
+        .collect();
+    (materialized, recorded_events)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ScriptKind {
     Classic,
@@ -1562,7 +1781,7 @@ impl Page {
             runtime_events_enabled: std::cell::Cell::new(false),
             console_messages_enabled: std::cell::Cell::new(false),
             pending_frame_work: std::collections::VecDeque::new(),
-            frame_script_fetch: None,
+            frame_fetch: None,
             suspended_started_script_ids: Vec::new(),
             suspended_cdp_object_state: obscura_js::runtime::CdpObjectState::default(),
             suspended_console_messages: Vec::new(),
@@ -1663,12 +1882,14 @@ impl Page {
                     return true;
                 }
             };
-            // Discover author scripts before preload code can mutate the frame
-            // DOM, preserving the existing preparation order.
+            // Discover author scripts and stylesheets before preload code can
+            // mutate the frame DOM, preserving the existing preparation order.
             let urls = match self.js.as_mut() {
                 Some(js) => realm.external_script_urls(js),
                 None => Vec::new(),
             };
+            let stylesheet_plan = self.plan_frame_stylesheets(&realm);
+            let stylesheets_pending = frame.url != "about:blank";
 
             if let Some(js) = self.js.as_mut() {
                 if let Err(error) = realm.set_viewport(
@@ -1703,10 +1924,116 @@ impl Page {
                 frame_id,
                 parent_frame_id,
                 frame_url,
+                stylesheet_plan,
+                stylesheets_pending,
                 urls,
                 next_url: 0,
                 sources: std::collections::HashMap::new(),
             });
+        }
+
+        // rbrowser: fetch, install and register initial frame stylesheets before
+        // running the frame's scripts, matching the main document pipeline.
+        let pending_sheets = match self.pending_frame_work.front_mut() {
+            Some(PendingFrameWork::Attached {
+                frame_id,
+                stylesheet_plan,
+                stylesheets_pending,
+                ..
+            }) if *stylesheets_pending => Some((*frame_id, stylesheet_plan.take())),
+            _ => None,
+        };
+        if let Some((frame_id, plan)) = pending_sheets {
+            let resuming_sheets = self.frame_fetch.as_ref().is_some_and(|fetch| {
+                fetch.frame_id == frame_id
+                    && matches!(fetch.kind, FrameFetchKind::Stylesheets { .. })
+            });
+            if plan.is_some() || resuming_sheets {
+                let Some((author_stylesheets, stylesheet_events)) =
+                    self.frame_stylesheets(frame_id, plan, wait).await
+                else {
+                    return false;
+                };
+                if !matches!(
+                    self.pending_frame_work.front(),
+                    Some(PendingFrameWork::Attached { frame_id: front_id, .. })
+                        if *front_id == frame_id
+                ) {
+                    return false;
+                }
+                for event in stylesheet_events {
+                    self.record_network_event_with_body(
+                        &event.url,
+                        "GET",
+                        "Stylesheet",
+                        event.status,
+                        &event.headers,
+                        &event.body,
+                        false,
+                    );
+                }
+                if let Some(index) = self
+                    .frames
+                    .iter()
+                    .position(|frame| frame.frame_id() == frame_id)
+                {
+                    let resolved: Vec<(obscura_dom::NodeId, String, bool)> = self.frames[index]
+                        .with_dom(|dom| {
+                            let styles = dom.query_selector_all("style").unwrap_or_default();
+                            author_stylesheets
+                                .iter()
+                                .filter_map(|(target, css, origin_clean, _)| {
+                                    let owner = match target {
+                                        AuthorStylesheetTarget::Linked(nid) => {
+                                            let id = obscura_dom::NodeId::new(*nid as u32);
+                                            dom.get_node(id).map(|_| id)
+                                        }
+                                        AuthorStylesheetTarget::InlineImport(idx) => {
+                                            styles.get(*idx).copied()
+                                        }
+                                    };
+                                    owner.map(|owner| (owner, css.clone(), *origin_clean))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.frames[index].install_external_stylesheets(&resolved);
+                    if let Some(js) = self.js.as_mut() {
+                        for (target, _, _, response_url) in &author_stylesheets {
+                            if let AuthorStylesheetTarget::Linked(link_nid) = target {
+                                let _ = self.frames[index].execute_script(
+                                    js,
+                                    &register_linked_stylesheet_script(*link_nid, response_url),
+                                );
+                            }
+                        }
+                        let _ = self.frames[index].execute_script(
+                            js,
+                            "delete globalThis.__obscura_registerLinkedStylesheet",
+                        );
+                    }
+                }
+            } else if let (Some(index), Some(js)) = (
+                self.frames
+                    .iter()
+                    .position(|frame| frame.frame_id() == frame_id),
+                self.js.as_mut(),
+            ) {
+                let _ = self.frames[index].execute_script(
+                    js,
+                    "delete globalThis.__obscura_registerLinkedStylesheet",
+                );
+            }
+            if let Some(PendingFrameWork::Attached {
+                frame_id: front_id,
+                stylesheets_pending,
+                ..
+            }) = self.pending_frame_work.front_mut()
+            {
+                if *front_id == frame_id {
+                    *stylesheets_pending = false;
+                }
+            }
         }
 
         while let Some((frame_id, url)) = self.pending_frame_work.front().and_then(|pending| {
@@ -1996,8 +2323,8 @@ impl Page {
         if discarded_ids.is_empty() {
             return;
         }
-        if self.frame_script_fetch.as_ref().is_some_and(|fetch| discarded_ids.contains(&fetch.frame_id)) {
-            if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
+        if self.frame_fetch.as_ref().is_some_and(|fetch| discarded_ids.contains(&fetch.frame_id)) {
+            if let Some(fetch) = self.frame_fetch.take() { fetch.abort(); }
         }
 
         let discarded: Vec<(u32, u32)> = self
@@ -2424,8 +2751,11 @@ impl Page {
     async fn frame_script(&mut self, frame_id: u32, url: &str, parsed: Url, wait: bool)
         -> Option<Result<Response, String>>
     {
-        if !self.frame_script_fetch.as_ref().is_some_and(|fetch| fetch.frame_id == frame_id && fetch.url == url) {
-            if let Some(stale) = self.frame_script_fetch.take() { stale.task.abort(); }
+        if !self.frame_fetch.as_ref().is_some_and(|fetch| {
+            fetch.frame_id == frame_id
+                && matches!(&fetch.kind, FrameFetchKind::Script { url: current, .. } if current == url)
+        }) {
+            if let Some(stale) = self.frame_fetch.take() { stale.abort(); }
             let client = self.http_client.clone();
             let callbacks = self.callbacks.clone();
             #[cfg(feature = "stealth")]
@@ -2445,15 +2775,72 @@ impl Page {
                 }
                 client.fetch_resource_with_callbacks(&parsed, request, Some(&callbacks)).await
             });
-            self.frame_script_fetch = Some(FrameScriptFetch { frame_id, url: url.to_string(), task, done: None });
+            self.frame_fetch = Some(FrameFetch {
+                frame_id,
+                kind: FrameFetchKind::Script { url: url.to_string(), task, done: None },
+            });
         }
-        if !wait && FrameScriptFetch::in_flight(&self.frame_script_fetch)
-            && !self.frame_script_fetch.as_ref().is_some_and(|fetch| fetch.task.is_finished())
+        if !wait && FrameFetch::in_flight(&self.frame_fetch)
+            && !self.frame_fetch.as_ref().is_some_and(FrameFetch::is_finished)
         {
             return None;
         }
-        FrameScriptFetch::finish(&mut self.frame_script_fetch).await;
-        self.frame_script_fetch.take().and_then(|fetch| fetch.done)
+        FrameFetch::finish(&mut self.frame_fetch).await;
+        match self.frame_fetch.take().map(|fetch| fetch.kind) {
+            Some(FrameFetchKind::Script { done, .. }) => done,
+            _ => None,
+        }
+    }
+
+    /// rbrowser: initial stylesheets of a frame, fetched by a task that outlives this turn.
+    /// Without `wait` it returns None while the fetch is still running.
+    async fn frame_stylesheets(
+        &mut self,
+        frame_id: u32,
+        plan: Option<InitialStylesheetPlan>,
+        wait: bool,
+    ) -> Option<FetchedStylesheets> {
+        if !self.frame_fetch.as_ref().is_some_and(|fetch| {
+            fetch.frame_id == frame_id && matches!(fetch.kind, FrameFetchKind::Stylesheets { .. })
+        }) {
+            if let Some(stale) = self.frame_fetch.take() {
+                stale.abort();
+            }
+            let Some(plan) = plan else {
+                return Some((Vec::new(), Vec::new()));
+            };
+            let client = self.http_client.clone();
+            #[cfg(feature = "stealth")]
+            let stealth = self.stealth_client.clone();
+            let callbacks = self.callbacks.clone();
+            let blocked_url_patterns = self.blocked_url_patterns.clone();
+            let task = tokio::spawn(async move {
+                fetch_stylesheets_with_transport(
+                    plan,
+                    client,
+                    #[cfg(feature = "stealth")]
+                    stealth,
+                    callbacks,
+                    blocked_url_patterns,
+                )
+                .await
+            });
+            self.frame_fetch = Some(FrameFetch {
+                frame_id,
+                kind: FrameFetchKind::Stylesheets { task, done: None },
+            });
+        }
+        if !wait
+            && FrameFetch::in_flight(&self.frame_fetch)
+            && !self.frame_fetch.as_ref().is_some_and(FrameFetch::is_finished)
+        {
+            return None;
+        }
+        FrameFetch::finish(&mut self.frame_fetch).await;
+        match self.frame_fetch.take().map(|fetch| fetch.kind) {
+            Some(FrameFetchKind::Stylesheets { done, .. }) => done,
+            _ => None,
+        }
     }
 
     fn init_js(&mut self) {
@@ -2472,7 +2859,7 @@ impl Page {
         // attacker-controlled state, trigger a navigation, and then
         // run code in the next document's context.
         self.pending_frame_work.clear();
-        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
+        if let Some(fetch) = self.frame_fetch.take() { fetch.abort(); }
         if self.js.is_some() {
             // Every frame realm holds a V8 handle into this isolate, so the
             // frames of the outgoing document must go before the runtime does.
@@ -2614,21 +3001,14 @@ impl Page {
         }
     }
 
-    fn plan_initial_stylesheets(&self) -> Option<InitialStylesheetPlan> {
-        let (all_links, inline_imports) = match &self.js {
-            Some(js) => js
-                .with_dom(|dom| {
-                    (
-                        linked_stylesheet_requests(dom),
-                        inline_stylesheet_import_requests(dom),
-                    )
-                })
-                .unwrap_or_default(),
-            None => {
-                tracing::info!("fetch_stylesheets: no js runtime");
-                return None;
-            }
-        };
+    fn plan_stylesheets_for_dom(
+        &self,
+        dom: &DomTree,
+        document_url: Url,
+        document_base: Url,
+    ) -> InitialStylesheetPlan {
+        let all_links = linked_stylesheet_requests(dom);
+        let inline_imports = inline_stylesheet_import_requests(dom);
 
         tracing::info!(
             "fetch_stylesheets: found {} stylesheet links and {} inline imports",
@@ -2636,10 +3016,6 @@ impl Page {
             inline_imports.len()
         );
 
-        let document_url = self.url.clone()?;
-        let document_base = self
-            .resolve_base_url()
-            .unwrap_or_else(|| document_url.clone());
         let mut roots = Vec::new();
         let mut scheduled = std::collections::HashSet::new();
         let mut pending = Vec::new();
@@ -2651,7 +3027,7 @@ impl Page {
             if !subresource_allowed(Some(&document_url), resolved.as_str()) {
                 tracing::warn!(
                     "blocking cross-scheme <link rel=stylesheet href>: page={} href={}",
-                    self.url_string(),
+                    document_url,
                     resolved,
                 );
                 continue;
@@ -2688,185 +3064,64 @@ impl Page {
             }
         }
 
-        Some(InitialStylesheetPlan {
+        InitialStylesheetPlan {
             document_url,
             roots,
             scheduled,
             pending,
-        })
+        }
+    }
+
+    fn plan_initial_stylesheets(&self) -> Option<InitialStylesheetPlan> {
+        let document_url = self.url.clone()?;
+        let document_base = self
+            .resolve_base_url()
+            .unwrap_or_else(|| document_url.clone());
+        let Some(js) = &self.js else {
+            tracing::info!("fetch_stylesheets: no js runtime");
+            return None;
+        };
+        js.with_dom(|dom| self.plan_stylesheets_for_dom(dom, document_url, document_base))
+    }
+
+    /// rbrowser: plans initial linked and imported stylesheets for a child frame.
+    fn plan_frame_stylesheets(&self, frame: &FrameRealm) -> Option<InitialStylesheetPlan> {
+        if frame.url() == "about:blank" {
+            return None;
+        }
+        let document_base = frame
+            .document_base_url()
+            .and_then(|base| Url::parse(&base).ok());
+        let document_url = if frame.url() == "about:srcdoc" {
+            document_base
+                .clone()
+                .filter(|_| frame.origin() != "null")
+                .or_else(|| Url::parse("about:srcdoc").ok())?
+        } else {
+            Url::parse(frame.url()).ok()?
+        };
+        let document_base = document_base.unwrap_or_else(|| document_url.clone());
+        frame
+            .with_dom(|dom| self.plan_stylesheets_for_dom(dom, document_url, document_base))
+            .filter(|plan| !plan.pending.is_empty())
     }
 
     async fn fetch_stylesheets_from_plan(
         &self,
         plan: Option<InitialStylesheetPlan>,
-    ) -> (
-        Vec<(AuthorStylesheetTarget, String, bool, String)>,
-        Vec<FetchedStylesheetNetworkEvent>,
-    ) {
-        let Some(InitialStylesheetPlan {
-            document_url,
-            roots,
-            mut scheduled,
-            mut pending,
-        }) = plan
-        else {
+    ) -> FetchedStylesheets {
+        let Some(plan) = plan else {
             return (Vec::new(), Vec::new());
         };
-
-        let mut sheets = std::collections::HashMap::new();
-        let mut aliases = std::collections::HashMap::new();
-        let mut recorded_events = Vec::new();
-        while !pending.is_empty() {
-            let batch = std::mem::take(&mut pending);
-            let client = self.http_client.clone();
+        fetch_stylesheets_with_transport(
+            plan,
+            self.http_client.clone(),
             #[cfg(feature = "stealth")]
-            let stealth_client = self.stealth_client.clone();
-            let callbacks = self.callbacks.clone();
-            let initiator = document_url.clone();
-            use futures::StreamExt as _;
-            let results: Vec<_> =
-                futures::stream::iter(batch.into_iter().map(|(key, requested_url, depth)| {
-                    let client = client.clone();
-                    #[cfg(feature = "stealth")]
-                    let stealth_client = stealth_client.clone();
-                    let callbacks = callbacks.clone();
-                    let initiator = initiator.clone();
-                    async move {
-                        let request =
-                            ResourceRequest::subresource(ResourceType::Stylesheet, &initiator);
-                        #[cfg(feature = "stealth")]
-                        let result = if let Some(stealth_client) = stealth_client {
-                            stealth_client
-                                .fetch_resource_with_callbacks(
-                                    &requested_url,
-                                    request,
-                                    Some(&callbacks),
-                                )
-                                .await
-                        } else {
-                            client
-                                .fetch_resource_with_callbacks(
-                                    &requested_url,
-                                    request,
-                                    Some(&callbacks),
-                                )
-                                .await
-                        };
-                        #[cfg(not(feature = "stealth"))]
-                        let result = client
-                            .fetch_resource_with_callbacks(
-                                &requested_url,
-                                request,
-                                Some(&callbacks),
-                            )
-                            .await;
-                        (key, requested_url, depth, result)
-                    }
-                }))
-                .buffered(16)
-                .collect()
-                .await;
-
-            for (key, requested_url, depth, result) in results {
-                let response = match result {
-                    Ok(response) => response,
-                    Err(error) => {
-                        tracing::debug!("Failed to fetch stylesheet {}: {}", requested_url, error);
-                        continue;
-                    }
-                };
-                let response_url = response.url.clone();
-                let (response_key, response_url) = canonical_stylesheet_url(response_url);
-                let content_type = response.content_type().map(str::to_owned);
-                recorded_events.push(FetchedStylesheetNetworkEvent {
-                    url: response.url.to_string(),
-                    status: response.status,
-                    headers: response.headers,
-                    body: response.body,
-                });
-                if let Some(existing) = aliases.get(&response_key).cloned() {
-                    aliases.insert(key, existing);
-                    continue;
-                }
-                let css = obscura_net::decode_non_html(
-                    &recorded_events.last().unwrap().body,
-                    content_type.as_deref(),
-                );
-                let (imports, rules) = split_css_imports(&css);
-                let imports = if depth < MAX_STYLESHEET_IMPORT_DEPTH {
-                    imports
-                } else {
-                    Vec::new()
-                };
-                aliases.insert(key.clone(), key.clone());
-                aliases.insert(response_key, key.clone());
-                sheets.insert(
-                    key,
-                    LoadedStylesheet {
-                        response_url: response_url.clone(),
-                        imports: imports.clone(),
-                        rules,
-                    },
-                );
-
-                if depth >= MAX_STYLESHEET_IMPORT_DEPTH {
-                    continue;
-                }
-                for import in imports {
-                    let Ok(import_url) = response_url.join(&import.url) else {
-                        continue;
-                    };
-                    let (import_key, import_url) = canonical_stylesheet_url(import_url);
-                    if aliases.contains_key(&import_key) || scheduled.contains(&import_key) {
-                        continue;
-                    }
-                    if scheduled.len() >= MAX_STYLESHEET_RESOURCES {
-                        tracing::warn!(
-                            "stylesheet resource cap reached at {} resources",
-                            MAX_STYLESHEET_RESOURCES
-                        );
-                        continue;
-                    }
-                    if !subresource_allowed(Some(&document_url), import_url.as_str())
-                        || self.should_block_url(import_url.as_str())
-                    {
-                        tracing::info!("Blocked stylesheet import: {}", import_url);
-                        continue;
-                    }
-                    scheduled.insert(import_key.clone());
-                    pending.push((import_key, import_url, depth + 1));
-                }
-            }
-        }
-
-        let materialized = roots
-            .into_iter()
-            .filter_map(|(target, key, media)| {
-                let actual_key = aliases.get(&key).map(String::as_str).unwrap_or(&key);
-                let response_url = sheets.get(actual_key)?.response_url.to_string();
-                let origin_clean = stylesheet_graph_is_origin_clean(
-                    &key,
-                    &sheets,
-                    &aliases,
-                    &mut std::collections::HashSet::new(),
-                    &document_url,
-                );
-                materialize_stylesheet_graph(
-                    &key,
-                    &sheets,
-                    &aliases,
-                    &mut std::collections::HashSet::new(),
-                )
-                .map(|css| {
-                    let css = match media {
-                        Some(media) => format!("@media {media} {{\n{css}\n}}\n"),
-                        None => css,
-                    };
-                    (target, css, origin_clean, response_url)
-                })
-            })
-            .collect();
-        (materialized, recorded_events)
+            self.stealth_client.clone(),
+            self.callbacks.clone(),
+            self.blocked_url_patterns.clone(),
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -4184,7 +4439,7 @@ impl Page {
         // frame handles before their isolate and create fresh globals lazily.
         self.retire_render_resources();
         self.pending_frame_work.clear();
-        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
+        if let Some(fetch) = self.frame_fetch.take() { fetch.abort(); }
         self.frames.clear();
         self.js = None;
         self.suspended_started_script_ids.clear();
@@ -4328,7 +4583,7 @@ impl Page {
         if self.finish_deferred_load_if_ready().await {
             return Ok(false);
         }
-        let fetching = FrameScriptFetch::in_flight(&self.frame_script_fetch);
+        let fetching = FrameFetch::in_flight(&self.frame_fetch);
         let reached_idle = match self.js.as_mut() {
             Some(js) => {
                 #[cfg(feature = "render")]
@@ -4352,7 +4607,7 @@ impl Page {
                             else { js.run_autonomous_event_loop_turn().await }
                         } => turn?,
                         _ = &mut notified, if loads_pending => false,
-                        _ = FrameScriptFetch::finish(&mut self.frame_script_fetch), if fetching => false,
+                        _ = FrameFetch::finish(&mut self.frame_fetch), if fetching => false,
                     }
                 }
                 #[cfg(not(feature = "render"))]
@@ -4362,22 +4617,22 @@ impl Page {
                         if fetching { js.run_autonomous_event_loop_turn_while_frames_load().await }
                         else { js.run_autonomous_event_loop_turn().await }
                     } => turn?,
-                    _ = FrameScriptFetch::finish(&mut self.frame_script_fetch), if fetching => false,
+                    _ = FrameFetch::finish(&mut self.frame_fetch), if fetching => false,
                 }
             }
             None => true,
         };
         // rbrowser: an idle runtime ends its turn at once; wait for the frame
-        // script here instead of spinning the pump.
+        // fetch here instead of spinning the pump.
         if reached_idle && fetching {
-            FrameScriptFetch::finish(&mut self.frame_script_fetch).await;
+            FrameFetch::finish(&mut self.frame_fetch).await;
         }
         // Dynamic iframe fetches finish on the page event loop, but their
         // realms must be built by Page between turns. Keep the autonomous CDP
         // pump on the same generic frame path as settle(), so a client that
         // stays attached can observe and run child documents as they arrive.
         let frame_work = self.advance_frames_with(false).await
-            || FrameScriptFetch::in_flight(&self.frame_script_fetch);
+            || FrameFetch::in_flight(&self.frame_fetch);
         #[cfg(feature = "render")]
         {
             if reached_idle && !frame_work && self.js.is_some() {
@@ -5173,7 +5428,7 @@ impl Page {
         self.pending_load_deadline = None;
         self.retire_render_resources();
         self.pending_frame_work.clear();
-        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
+        if let Some(fetch) = self.frame_fetch.take() { fetch.abort(); }
         self.frames.clear();
         self.js = None;
         self.url = Some(Url::parse("about:blank").unwrap());
@@ -6339,7 +6594,7 @@ impl Page {
         // and a realm cannot be suspended and resumed the way the page's DOM
         // can, so they are rebuilt when the page next loads a document.
         self.pending_frame_work.clear();
-        if let Some(fetch) = self.frame_script_fetch.take() { fetch.task.abort(); }
+        if let Some(fetch) = self.frame_fetch.take() { fetch.abort(); }
         self.frames.clear();
         self.suspended_console_messages.extend(pending_console);
         self.js = None;
@@ -10400,6 +10655,83 @@ mod tests {
             ["/first.js", "/slow.js", "/first.js", "/slow.js"],
             "rbrowser: the cancelled fetch resumes instead of starting again",
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn child_frame_loads_initial_linked_and_imported_stylesheets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 2048];
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..read]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_ascii_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (content_type, body) = match path {
+                        "/frame.css" => (
+                            "text/css",
+                            "html, body { margin: 0; background: rgb(10, 120, 230); } #box { width: 123px; }",
+                        ),
+                        "/imp.css" => ("text/css", "#box { height: 77px; }"),
+                        _ => (
+                            "text/html",
+                            r#"<!doctype html><html><head><link id="l" rel="stylesheet" href="/frame.css" onload="globalThis.__linkLoaded = true"><style>@import "/imp.css";</style></head><body><div id="box">hi</div></body></html>"#,
+                        ),
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        let base = format!("http://{addr}");
+        let mut page = import_map_test_page(
+            "child-frame-initial-stylesheets",
+            &base,
+            r#"<body style="margin:0"><iframe src="/frame.html" style="display:block;width:200px;height:120px;border:0"></iframe></body>"#,
+        );
+        page.set_viewport((400.0, 300.0));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            page.js.as_mut().unwrap().run_event_loop(),
+        )
+        .await
+        .expect("frame document fetch timed out")
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), page.advance_frames())
+            .await
+            .expect("frame advancement timed out");
+        assert_eq!(page.frames.len(), 1);
+        let state = page
+            .evaluate_in_frame(
+                0,
+                "(() => { const cs = getComputedStyle(document.getElementById('box')); return { w: cs.width, h: cs.height, hasSheet: document.getElementById('l').sheet !== null, loaded: globalThis.__linkLoaded === true, helperType: typeof globalThis.__obscura_registerLinkedStylesheet }; })()",
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            serde_json::json!({
+                "w": "123px",
+                "h": "77px",
+                "hasSheet": true,
+                "loaded": true,
+                "helperType": "undefined",
+            }),
+        );
+        #[cfg(feature = "render")]
+        {
+            let png = page.screenshot(page.viewport).expect("screenshot");
+            let bitmap = image::load_from_memory(&png).unwrap().to_rgb8();
+            assert_eq!(bitmap.get_pixel(50, 50).0, [10, 120, 230]);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

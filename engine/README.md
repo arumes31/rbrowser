@@ -1024,3 +1024,11 @@ Every change is marked with an `rbrowser:` comment.
   `parse_url` skipped `\"` while scanning for the closing parenthesis but left the backslash
   escapes intact, breaking SVG XML parsing in `resvg::usvg` (Wikipedia's TOC expand chevrons
   disappeared). Quoted `url("...")`/`url('...')` values now pass through `unescape_css_string`.
+- **Child frames load initial linked and imported stylesheets**
+  (`obscura-js/src/frame.rs` `with_dom`/`document_base_url`/`install_external_stylesheets`,
+  `obscura-browser/src/page.rs` `FrameFetch`/`plan_frame_stylesheets`/`frame_stylesheets`):
+  `run_next_pending_frame` previously fetched only a frame's external `<script>` tags and skipped
+  initial `<link rel="stylesheet">` and inline `@import` stylesheets (BBC News' Sourcepoint consent
+  iframe never loaded `Notice.9cce2.css`, leaving the modal unstyled on the left half). Frame
+  initial stylesheets now fetch on the page-owned `FrameFetch` task, install into native DOM state,
+  register CSSOM sheets, and delete `__obscura_registerLinkedStylesheet` before frame scripts run.
