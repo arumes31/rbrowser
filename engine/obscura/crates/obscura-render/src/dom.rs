@@ -26801,4 +26801,116 @@ mod tests {
         assert_eq!(sec.height, 366.0, "sec={sec:?}");
         assert_eq!(treats.y, 308.0, "treats={treats:?} cont={cont:?}");
     }
+
+    #[test]
+    fn aspect_ratio_transfers_from_stretched_width_in_flex_grid_and_block() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               * { margin: 0; padding: 0; }
+               .wrap { width: 620px; }
+               .g-outer { display: flex; position: relative; align-items: center; justify-content: space-around; aspect-ratio: 1.25; }
+               .g-mid { height: 100%; aspect-ratio: 1.25; max-width: 100%; }
+               .g-vid { width: 100%; aspect-ratio: 1.25; display: block; }
+               .f-col-pct { display: flex; flex-direction: column; aspect-ratio: 1.25; }
+               .f-col-pct > div { height: 100%; width: 50px; }
+               .f-col-vis { display: flex; flex-direction: column; aspect-ratio: 1.25; }
+               .f-col-vis > div { height: 700px; }
+               .f-col-hid { display: flex; flex-direction: column; aspect-ratio: 1.25; overflow: hidden; }
+               .f-col-hid > div { height: 700px; }
+               .f-row-vis { display: flex; aspect-ratio: 1.25; }
+               .f-row-vis > .a { height: 700px; width: 20px; }
+               .f-row-vis > .b { height: 100%; width: 20px; }
+               .f-row-hid { display: flex; aspect-ratio: 1.25; overflow: hidden; }
+               .f-row-hid > div { height: 700px; width: 20px; }
+               .f-row-min0 { display: flex; aspect-ratio: 1.25; min-height: 0; }
+               .f-row-min0 > div { height: 700px; width: 20px; }
+               .g-small { display: grid; aspect-ratio: 1.25; }
+               .g-small > div { height: 10px; width: 10px; }
+               .g-vis { display: grid; aspect-ratio: 1.25; }
+               .g-vis > div { height: 700px; }
+               .g-hid { display: grid; aspect-ratio: 1.25; overflow: hidden; }
+               .g-hid > div { height: 700px; }
+               .b-vis { display: block; aspect-ratio: 1.25; }
+               .b-vis > .a { height: 700px; }
+               .b-vis > .b { height: 100%; }
+               .b-hid { display: block; aspect-ratio: 1.25; overflow: hidden; }
+               .b-hid > div { height: 700px; }
+               .b-min0 { display: block; aspect-ratio: 1.25; min-height: 0; }
+               .b-min0 > div { height: 700px; }
+               .f-pad-cb { display: flex; aspect-ratio: 2; padding: 20px; box-sizing: content-box; }
+               .f-pad-cb > div { width: 10px; height: 10px; }
+               .f-pad-bb { display: flex; aspect-ratio: 2; padding: 20px; box-sizing: border-box; }
+               .f-pad-bb > div { width: 10px; height: 10px; }
+               .g-pad-cb { display: grid; aspect-ratio: 2; padding: 20px; box-sizing: content-box; }
+               .g-pad-cb > div { width: 10px; height: 10px; }
+               .g-pad-bb { display: grid; aspect-ratio: 2; padding: 20px; box-sizing: border-box; }
+               .g-pad-bb > div { width: 10px; height: 10px; }
+               .b-pad-cb { display: block; aspect-ratio: 2; padding: 20px; box-sizing: content-box; }
+               .b-pad-cb > div { width: 10px; height: 10px; }
+               .b-pad-bb { display: block; aspect-ratio: 2; padding: 20px; box-sizing: border-box; }
+               .b-pad-bb > div { width: 10px; height: 10px; }
+               .leaf-pad-cb { display: flex; aspect-ratio: 2; padding: 20px; box-sizing: content-box; }
+               .leaf-pad-bb { display: flex; aspect-ratio: 2; padding: 20px; box-sizing: border-box; }
+               </style>
+               <div class="wrap">
+                 <div id="g-outer" class="g-outer"><div id="g-mid" class="g-mid"><div id="g-vid" class="g-vid"></div></div></div>
+                 <div id="f-col-pct" class="f-col-pct"><div id="f-col-pct-ch"></div></div>
+                 <div id="f-col-vis" class="f-col-vis"><div></div></div>
+                 <div id="f-col-hid" class="f-col-hid"><div></div></div>
+                 <div id="f-row-vis" class="f-row-vis"><div class="a"></div><div id="f-row-pct" class="b"></div></div>
+                 <div id="f-row-hid" class="f-row-hid"><div></div></div>
+                 <div id="f-row-min0" class="f-row-min0"><div></div></div>
+                 <div id="g-small" class="g-small"><div></div></div>
+                 <div id="g-vis" class="g-vis"><div></div></div>
+                 <div id="g-hid" class="g-hid"><div></div></div>
+                 <div id="b-vis" class="b-vis"><div class="a"></div><div id="b-pct" class="b"></div></div>
+                 <div id="b-hid" class="b-hid"><div></div></div>
+                 <div id="b-min0" class="b-min0"><div></div></div>
+                 <div id="f-pad-cb" class="f-pad-cb"><div></div></div>
+                 <div id="f-pad-bb" class="f-pad-bb"><div></div></div>
+                 <div id="g-pad-cb" class="g-pad-cb"><div></div></div>
+                 <div id="g-pad-bb" class="g-pad-bb"><div></div></div>
+                 <div id="b-pad-cb" class="b-pad-cb"><div></div></div>
+                 <div id="b-pad-bb" class="b-pad-bb"><div></div></div>
+                 <div id="leaf-pad-cb" class="leaf-pad-cb"></div>
+                 <div id="leaf-pad-bb" class="leaf-pad-bb"></div>
+               </div>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let assert_size = |id: &str, expected_w: f32, expected_h: f32| {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            assert!(
+                (r.width - expected_w).abs() < 0.5 && (r.height - expected_h).abs() < 0.5,
+                "{id}: got ({}, {}), expected ({expected_w}, {expected_h})",
+                r.width,
+                r.height
+            );
+        };
+        assert_size("g-outer", 620.0, 496.0);
+        assert_size("g-mid", 620.0, 496.0);
+        assert_size("g-vid", 620.0, 496.0);
+        assert_size("f-col-pct", 620.0, 496.0);
+        assert_size("f-col-pct-ch", 50.0, 496.0);
+        assert_size("f-col-vis", 620.0, 700.0);
+        assert_size("f-col-hid", 620.0, 496.0);
+        assert_size("f-row-vis", 620.0, 700.0);
+        assert_size("f-row-pct", 20.0, 496.0);
+        assert_size("f-row-hid", 620.0, 496.0);
+        assert_size("f-row-min0", 620.0, 496.0);
+        assert_size("g-small", 620.0, 496.0);
+        assert_size("g-vis", 620.0, 700.0);
+        assert_size("g-hid", 620.0, 496.0);
+        assert_size("b-vis", 620.0, 1196.0);
+        assert_size("b-pct", 620.0, 496.0);
+        assert_size("b-hid", 620.0, 496.0);
+        assert_size("b-min0", 620.0, 496.0);
+        assert_size("f-pad-cb", 620.0, 330.0);
+        assert_size("f-pad-bb", 620.0, 310.0);
+        assert_size("g-pad-cb", 620.0, 330.0);
+        assert_size("g-pad-bb", 620.0, 310.0);
+        assert_size("b-pad-cb", 620.0, 330.0);
+        assert_size("b-pad-bb", 620.0, 310.0);
+        assert_size("leaf-pad-cb", 620.0, 330.0);
+        assert_size("leaf-pad-bb", 620.0, 310.0);
+    }
 }

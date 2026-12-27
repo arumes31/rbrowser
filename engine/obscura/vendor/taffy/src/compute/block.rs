@@ -1,4 +1,5 @@
 //! Computes the CSS block layout algorithm in the case that the block container being laid out contains only block-level boxes
+use crate::compute::common::apply_preferred_aspect_ratio;
 use crate::geometry::{Line, Point, Rect, Size};
 use crate::style::{AvailableSpace, CoreStyle, LengthPercentageAuto, Overflow, Position};
 use crate::style_helpers::TaffyMaxContent;
@@ -262,6 +263,8 @@ pub fn compute_block_layout(
     let overflow = style.overflow();
     let is_scroll_container = overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
     let aspect_ratio = style.aspect_ratio();
+    let raw_size = style.size();
+    let raw_min_size = style.min_size();
     let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border_size = (padding + border).sum_axes();
@@ -299,16 +302,36 @@ pub fn compute_block_layout(
 
     let styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size).or(clamped_style_size).maybe_max(padding_border_size);
+    // rbrowser: under CSS Sizing 4, a ratio-transferred axis with `overflow: visible`
+    // and automatic `min-*` lets overflowing content expand the container.
+    let aspect_ratio_auto_min = Size {
+        width: inputs.sizing_mode == SizingMode::InherentSize
+            && aspect_ratio.is_some()
+            && known_dimensions.width.is_none()
+            && min_max_definite_size.width.is_none()
+            && raw_size.width.is_auto()
+            && raw_min_size.width.is_auto()
+            && overflow.x == Overflow::Visible,
+        height: inputs.sizing_mode == SizingMode::InherentSize
+            && aspect_ratio.is_some()
+            && known_dimensions.height.is_none()
+            && min_max_definite_size.height.is_none()
+            && raw_size.height.is_auto()
+            && raw_min_size.height.is_auto()
+            && overflow.y == Overflow::Visible,
+    };
 
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
     if run_mode == RunMode::ComputeSize {
         if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
-            return LayoutOutput::from_outer_size(Size { width, height });
+            if !aspect_ratio_auto_min.width && !aspect_ratio_auto_min.height {
+                return LayoutOutput::from_outer_size(Size { width, height });
+            }
         }
 
         // We can also short-circuit if the width is known and only the width has been requested.
-        if inputs.axis == RequestedAxis::Horizontal {
+        if inputs.axis == RequestedAxis::Horizontal && !aspect_ratio_auto_min.width {
             if let Some(width) = styled_based_known_dimensions.width {
                 return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
             }
@@ -323,6 +346,7 @@ pub fn compute_block_layout(
             node_id,
             LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
             inherited_bfc,
+            aspect_ratio_auto_min.height,
         ),
         _ => {
             let mut root_bfc = BlockFormattingContext::new();
@@ -332,6 +356,7 @@ pub fn compute_block_layout(
                 node_id,
                 LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
                 &mut root_ctx,
+                aspect_ratio_auto_min.height,
             )
         }
     }
@@ -343,6 +368,7 @@ fn compute_inner(
     node_id: NodeId,
     inputs: LayoutInput,
     #[allow(unused_mut)] mut block_ctx: &mut BlockContext<'_>,
+    aspect_ratio_auto_min_height: bool,
 ) -> LayoutOutput {
     let LayoutInput {
         known_dimensions, parent_size, available_space, run_mode, vertical_margins_are_collapsible, ..
@@ -380,6 +406,8 @@ fn compute_inner(
 
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment };
     let size = style
         .size()
         .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
@@ -403,9 +431,12 @@ fn compute_inner(
     // while probing intrinsic sizes, so measure passes stay content-based. Only a
     // newly-filled axis is adopted (and clamped); an incoming known size is left
     // as the parent resolved it (re-clamping would undo padding/border overrides).
-    let known_dimensions = {
-        let derived = known_dimensions.maybe_apply_aspect_ratio(aspect_ratio).maybe_clamp(min_size, max_size);
+    let known_dimensions = if inputs.sizing_mode == SizingMode::InherentSize {
+        let derived = apply_preferred_aspect_ratio(known_dimensions, aspect_ratio, aspect_ratio_adjustment)
+            .maybe_clamp(min_size, max_size);
         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
+    } else {
+        known_dimensions
     };
     let container_content_box_size = known_dimensions.maybe_sub(content_box_inset.sum_axes());
 
@@ -435,7 +466,8 @@ fn compute_inner(
         || border.top > 0.0
         || border.bottom > 0.0
         || matches!(size.height, Some(h) if h > 0.0)
-        || matches!(min_size.height, Some(h) if h > 0.0);
+        || matches!(min_size.height, Some(h) if h > 0.0)
+        || matches!(known_dimensions.height, Some(h) if h > 0.0);
 
     let text_align = style.text_align();
     let align_content = style.align_content();
@@ -462,7 +494,9 @@ fn compute_inner(
 
     // Short-circuit if computing size and both dimensions known
     if let (RunMode::ComputeSize, Some(container_outer_height)) = (run_mode, known_dimensions.height) {
-        return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
+        if !aspect_ratio_auto_min_height {
+            return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
+        }
     }
 
     // We can also short-circuit if the width is known and only the width has been requested.
@@ -499,10 +533,14 @@ fn compute_inner(
         intrinsic_outer_height = intrinsic_outer_height.max(block_ctx.floated_content_height_contribution());
     }
 
-    let container_outer_height = known_dimensions
-        .height
-        .unwrap_or(intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height))
-        .maybe_max(Some(padding_border_size.height));
+    let container_outer_height = match known_dimensions.height {
+        Some(h) if aspect_ratio_auto_min_height => {
+            f32_max(h, intrinsic_outer_height).maybe_clamp(min_size.height, max_size.height)
+        }
+        Some(h) => h,
+        None => intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height),
+    }
+    .maybe_max(Some(padding_border_size.height));
     let final_outer_size = Size { width: container_outer_width, height: container_outer_height };
 
     // Apply `align-content` to in-flow non-floated items if requested. The per-item layouts were

@@ -195,7 +195,7 @@ pub(super) fn align_and_position_item(
     // one. If only one axis is definite, it supplies the other through the
     // ratio. This matches replaced grid sizing in Blink and Gecko.
     let Size { width, height } =
-        super::apply_preferred_aspect_ratio(Size { width, height }, aspect_ratio, aspect_ratio_adjustment);
+        crate::compute::common::apply_preferred_aspect_ratio(Size { width, height }, aspect_ratio, aspect_ratio_adjustment);
 
     // Clamp size by min and max width/height
     let Size { width, height } = Size { width, height }.maybe_clamp(min_size, max_size);

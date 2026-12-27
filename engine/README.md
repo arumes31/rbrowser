@@ -1041,3 +1041,17 @@ Every change is marked with an `rbrowser:` comment.
   zero-height `Horizontal` entry and collapsed sections on top of each other (The Guardian's
   `bodyH` collapsed from `21360px` to `6075px` and `#more-top-stories` from `653px` to `40px`).
   `Cache::get` now requires the cached entry's axis bits to cover the requested axis.
+- **Taffy `aspect-ratio` transfer from parent-supplied `known_dimensions`**
+  (`vendor/taffy/src/compute/common/mod.rs` `apply_preferred_aspect_ratio`, `flexbox.rs`,
+  `grid/mod.rs`, `grid/alignment.rs`, `block.rs`, `leaf.rs`):
+  `flexbox.rs` and `grid/mod.rs` previously applied `aspect-ratio` only to `style.size()`,
+  ignoring parent-supplied definite axes (such as a block container's stretched width on
+  `display: flex; width: auto; aspect-ratio: 1.25`), which collapsed containers like The
+  Guardian's `DIV.dcr-l97w7y`/`FIGURE.video-container` to `0px` height (`sw: 1670px`).
+  All container algorithms now share `apply_preferred_aspect_ratio` on `known_dimensions`,
+  treat ratio-derived axes with `overflow: visible` and `min-*: auto` as CSS Sizing 4
+  automatic minimum floors (`aspect_ratio_auto_min`, including `ComputeSize` short-circuit
+  guards and main-axis `node_inner_size` updates so overflowing items do not shrink), and
+  apply `aspect_ratio_adjustment` for `box-sizing: content-box` (also in `leaf.rs`). On
+  The Guardian `/europe`, `FIGURE.video-container` is now `620×496`, `DIV.dcr-179wty7`
+  `551×496`, and `VIDEO.dcr-9xh1ht` `551×441` (`125/125` imgs, `0` errors).

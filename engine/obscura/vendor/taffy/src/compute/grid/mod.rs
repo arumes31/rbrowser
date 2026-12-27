@@ -82,31 +82,7 @@ fn resolve_item_alignment(
     }
 }
 
-#[inline]
-fn apply_preferred_aspect_ratio(
-    size: Size<Option<f32>>,
-    aspect_ratio: Option<f32>,
-    box_sizing_adjustment: Size<f32>,
-) -> Size<Option<f32>> {
-    let Some(aspect_ratio) = aspect_ratio else { return size };
-    match size {
-        Size { width: Some(width), height: None } => Size {
-            width: Some(width),
-            height: Some(
-                f32_max(width - box_sizing_adjustment.width, 0.0) / aspect_ratio
-                    + box_sizing_adjustment.height,
-            ),
-        },
-        Size { width: None, height: Some(height) } => Size {
-            width: Some(
-                f32_max(height - box_sizing_adjustment.height, 0.0) * aspect_ratio
-                    + box_sizing_adjustment.width,
-            ),
-            height: Some(height),
-        },
-        _ => size,
-    }
-}
+use crate::compute::common::apply_preferred_aspect_ratio;
 
 /// Grid layout algorithm
 /// This consists of a few phases:
@@ -133,6 +109,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let padding_border_size = padding_border.sum_axes();
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { padding_border_size } else { box_sizing_adjustment };
+    let raw_size = style.size();
+    let raw_min_size = style.min_size();
+    let overflow = style.overflow();
 
     let min_size = style
         .min_size()
@@ -181,8 +162,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let grid_auto_columns = style.grid_auto_columns();
     let grid_auto_rows = style.grid_auto_rows();
 
+    let base_outer_node_size =
+        known_dimensions.or(preferred_size).maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+    // rbrowser: transfer a parent-supplied definite axis through `aspect-ratio`
+    // without overwriting already definite axes.
+    let ratio_derived = if inputs.sizing_mode == SizingMode::InherentSize {
+        let derived = apply_preferred_aspect_ratio(base_outer_node_size, aspect_ratio, aspect_ratio_adjustment)
+            .maybe_clamp(min_size, max_size)
+            .maybe_max(padding_border_size);
+        Size {
+            width: if base_outer_node_size.width.is_none() { derived.width } else { None },
+            height: if base_outer_node_size.height.is_none() { derived.height } else { None },
+        }
+    } else {
+        Size::NONE
+    };
     let constrained_available_space = known_dimensions
         .or(preferred_size)
+        .or(ratio_derived)
         .map(|size| size.map(AvailableSpace::Definite))
         .unwrap_or(available_space)
         .maybe_clamp(min_size, max_size)
@@ -197,8 +194,25 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             .map_definite_value(|space| space - content_box_inset.vertical_axis_sum()),
     };
 
-    let outer_node_size =
-        known_dimensions.or(preferred_size).maybe_clamp(min_size, max_size).maybe_max(padding_border_size);
+    let outer_node_size = base_outer_node_size.or(ratio_derived);
+    // rbrowser: under CSS Sizing 4, a ratio-transferred axis with `overflow: visible`
+    // and automatic `min-*` lets overflowing track sums expand the container.
+    let aspect_ratio_auto_min = Size {
+        width: inputs.sizing_mode == SizingMode::InherentSize
+            && aspect_ratio.is_some()
+            && outer_node_size.width.is_some()
+            && known_dimensions.width.is_none()
+            && raw_size.width.is_auto()
+            && raw_min_size.width.is_auto()
+            && overflow.x == Overflow::Visible,
+        height: inputs.sizing_mode == SizingMode::InherentSize
+            && aspect_ratio.is_some()
+            && outer_node_size.height.is_some()
+            && known_dimensions.height.is_none()
+            && raw_size.height.is_auto()
+            && raw_min_size.height.is_auto()
+            && overflow.y == Overflow::Visible,
+    };
     let mut inner_node_size = Size {
         width: outer_node_size.width.map(|space| space - content_box_inset.horizontal_axis_sum()),
         height: outer_node_size.height.map(|space| space - content_box_inset.vertical_axis_sum()),
@@ -212,11 +226,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // is ComputeSize (and thus the container's size is all that we're interested in)
     if run_mode == RunMode::ComputeSize {
         if let Size { width: Some(width), height: Some(height) } = outer_node_size {
-            return LayoutOutput::from_outer_size(Size { width, height });
+            if !aspect_ratio_auto_min.width && !aspect_ratio_auto_min.height {
+                return LayoutOutput::from_outer_size(Size { width, height });
+            }
         }
 
         // We can also short-circuit if the width is known and only the width has been requested.
-        if inputs.axis == RequestedAxis::Horizontal {
+        if inputs.axis == RequestedAxis::Horizontal && !aspect_ratio_auto_min.width {
             if let Some(width) = outer_node_size.width {
                 return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
             }
@@ -406,18 +422,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     debug_log!(dbg: rows.iter().map(|track| track.base_size).collect::<Vec<_>>());
 
     // 6. Compute container size
-    let resolved_style_size = known_dimensions.or(preferred_size);
+    let resolved_style_size = known_dimensions.or(preferred_size).or(ratio_derived);
+    let initial_column_outer = initial_column_sum + content_box_inset.horizontal_axis_sum();
+    let initial_row_outer = initial_row_sum + content_box_inset.vertical_axis_sum();
     let mut container_border_box = Size {
-        width: resolved_style_size
-            .get(AbstractAxis::Inline)
-            .unwrap_or_else(|| initial_column_sum + content_box_inset.horizontal_axis_sum())
-            .maybe_clamp(min_size.width, max_size.width)
-            .max(padding_border_size.width),
-        height: resolved_style_size
-            .get(AbstractAxis::Block)
-            .unwrap_or_else(|| initial_row_sum + content_box_inset.vertical_axis_sum())
-            .maybe_clamp(min_size.height, max_size.height)
-            .max(padding_border_size.height),
+        width: match resolved_style_size.get(AbstractAxis::Inline) {
+            Some(size) if aspect_ratio_auto_min.width => f32_max(size, initial_column_outer),
+            Some(size) => size,
+            None => initial_column_outer,
+        }
+        .maybe_clamp(min_size.width, max_size.width)
+        .max(padding_border_size.width),
+        height: match resolved_style_size.get(AbstractAxis::Block) {
+            Some(size) if aspect_ratio_auto_min.height => f32_max(size, initial_row_outer),
+            Some(size) => size,
+            None => initial_row_outer,
+        }
+        .maybe_clamp(min_size.height, max_size.height)
+        .max(padding_border_size.height),
     };
     let mut container_content_box = Size {
         width: f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum()),
@@ -593,21 +615,27 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         let final_row_sum = rows.iter().map(|track| track.base_size).sum::<f32>();
 
         if intrinsic_column_contribution_changed && !has_percentage_column {
-            container_border_box.width = resolved_style_size
-                .get(AbstractAxis::Inline)
-                .unwrap_or_else(|| final_column_sum + content_box_inset.horizontal_axis_sum())
-                .maybe_clamp(min_size.width, max_size.width)
-                .max(padding_border_size.width);
+            let final_column_outer = final_column_sum + content_box_inset.horizontal_axis_sum();
+            container_border_box.width = match resolved_style_size.get(AbstractAxis::Inline) {
+                Some(size) if aspect_ratio_auto_min.width => f32_max(size, final_column_outer),
+                Some(size) => size,
+                None => final_column_outer,
+            }
+            .maybe_clamp(min_size.width, max_size.width)
+            .max(padding_border_size.width);
             container_content_box.width =
                 f32_max(0.0, container_border_box.width - content_box_inset.horizontal_axis_sum());
         }
 
         if intrinsic_row_contribution_changed && !has_percentage_row {
-            container_border_box.height = resolved_style_size
-                .get(AbstractAxis::Block)
-                .unwrap_or_else(|| final_row_sum + content_box_inset.vertical_axis_sum())
-                .maybe_clamp(min_size.height, max_size.height)
-                .max(padding_border_size.height);
+            let final_row_outer = final_row_sum + content_box_inset.vertical_axis_sum();
+            container_border_box.height = match resolved_style_size.get(AbstractAxis::Block) {
+                Some(size) if aspect_ratio_auto_min.height => f32_max(size, final_row_outer),
+                Some(size) => size,
+                None => final_row_outer,
+            }
+            .maybe_clamp(min_size.height, max_size.height)
+            .max(padding_border_size.height);
             container_content_box.height =
                 f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
         }

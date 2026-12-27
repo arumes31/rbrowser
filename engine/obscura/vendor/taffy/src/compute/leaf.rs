@@ -156,9 +156,16 @@ where
         .or(node_size)
         .unwrap_or(measured_size + content_box_inset.sum_axes())
         .maybe_clamp(node_min_size, node_max_size);
+    let aspect_ratio_adjustment =
+        if style.aspect_ratio_uses_content_box() { pb_sum } else { box_sizing_adjustment };
+    let ratio_height = aspect_ratio
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| f32_max(clamped_size.width - aspect_ratio_adjustment.width, 0.0) / r + aspect_ratio_adjustment.height)
+        .maybe_clamp(node_min_size.height, node_max_size.height)
+        .unwrap_or(0.0);
     let size = Size {
         width: clamped_size.width,
-        height: f32_max(clamped_size.height, aspect_ratio.map(|ratio| clamped_size.width / ratio).unwrap_or(0.0)),
+        height: f32_max(clamped_size.height, ratio_height),
     };
     let size = size.maybe_max(padding_border.sum_axes().map(Some));
 
