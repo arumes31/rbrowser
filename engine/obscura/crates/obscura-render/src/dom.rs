@@ -14047,8 +14047,14 @@ fn defer_cyclic_flex_inline_sizes(
 
     for (id, slot, source) in candidates {
         // rbrowser: a cell's percentage is a column width of its table, not a size cyclic on the
-        // flex item; deferring it dropped GitHub's 40% file-name column.
-        if styles.get(&id).is_some_and(|style| style.is_table_cell_box) {
+        // flex item; deferring it dropped GitHub's 40% file-name column. Out-of-flow (absolute or
+        // fixed) and display:none nodes do not contribute to an outer flex item's intrinsic width
+        // and must not lift it via `natural_floor`.
+        if styles.get(&id).is_some_and(|style| {
+            style.is_table_cell_box
+                || style.display == crate::Display::None
+                || matches!(style.position, Some(taffy::Position::Absolute))
+        }) {
             continue;
         }
         // Start at the expression's containing-box chain, not the sized
@@ -14058,6 +14064,16 @@ fn defer_cyclic_flex_inline_sizes(
         let mut candidate = rendered_parent(tree, id);
         let mut flex_item = None;
         while let Some(item) = candidate {
+            // rbrowser: descendants inside an out-of-flow (absolute/fixed) or display:none
+            // subtree (such as GitHub's hidden navbar dropdowns holding width:100% images) do not
+            // participate in an outer flex item's intrinsic sizing, while a flex row inside that
+            // subtree still matches before reaching `item`.
+            if styles.get(&item).is_some_and(|style| {
+                style.display == crate::Display::None
+                    || matches!(style.position, Some(taffy::Position::Absolute))
+            }) {
+                break;
+            }
             // rbrowser: a definite pixel-width ancestor breaks the cyclic flex walk; otherwise
             // <svg style="width:100%"> inside <div style="width:24px"> under an outer auto-width
             // flex row gets deferred to Px(0.0), clearing zero_inline_min_content and blocking
@@ -26491,6 +26507,70 @@ mod tests {
         assert!(
             (bar.x - (foo.x + foo.width)).abs() < 1.0,
             "duplicate inter-element space was not collapsed: foo={foo:?} bar={bar:?}"
+        );
+    }
+
+    #[test]
+    fn out_of_flow_and_hidden_percent_images_do_not_widen_outer_flex_item() {
+        let tree = parse_html(
+            r#"<style>
+               html, body { margin: 0; }
+               * { box-sizing: border-box; }
+               #nav { display: flex; width: 1280px; }
+               .btn { width: 110px; height: 28px; }
+               .abs-dd { position: absolute; left: 0; right: 0; top: 60px; }
+               .none-dd { display: none; }
+               #direct_abs_wrap { position: relative; }
+               #direct_abs_img { position: absolute; top: 0; left: 0; width: 100%; height: auto; }
+               #abs_img, #none_img, #inner_img { display: block; width: 100%; height: auto; }
+               #inner_abs_row { position: absolute; left: 0; top: 100px; width: 400px; }
+               #inner_flex { display: flex; }
+               </style>
+               <ul id="nav">
+                 <li id="abs_wrap">
+                   <div class="btn"></div>
+                   <div class="abs-dd"><img id="abs_img" src="a.png"></div>
+                 </li>
+                 <li id="none_wrap">
+                   <div class="btn"></div>
+                   <div class="none-dd"><img id="none_img" src="b.png"></div>
+                 </li>
+                 <li id="direct_abs_wrap">
+                   <div class="btn"></div>
+                   <img id="direct_abs_img" src="c.png">
+                 </li>
+               </ul>
+               <div id="inner_abs_row">
+                 <div id="inner_flex">
+                   <div id="inner_item"><img id="inner_img" src="d.png"></div>
+                 </div>
+               </div>"#,
+        );
+        let node = |id: &str| tree.get_element_by_id(id).unwrap();
+        let mut intrinsic = HashMap::new();
+        intrinsic.insert(node("abs_img"), (480.0, 240.0));
+        intrinsic.insert(node("none_img"), (480.0, 240.0));
+        intrinsic.insert(node("direct_abs_img"), (480.0, 240.0));
+        intrinsic.insert(node("inner_img"), (200.0, 100.0));
+        let laid = layout_dom_with_images(&tree, (1280.0, 400.0), &intrinsic);
+        let rect = |id: &str| laid.rects[&node(id)];
+
+        for id in ["abs_wrap", "none_wrap", "direct_abs_wrap"] {
+            assert!(
+                (rect(id).width - 110.0).abs() < 0.5,
+                "{id} widened unexpectedly: {:?}",
+                rect(id)
+            );
+        }
+        assert!(
+            (rect("inner_item").width - 200.0).abs() < 0.5,
+            "inner flex item inside abspos collapsed: {:?}",
+            rect("inner_item")
+        );
+        assert!(
+            (rect("inner_img").width - 200.0).abs() < 0.5,
+            "inner pct image inside abspos collapsed: {:?}",
+            rect("inner_img")
         );
     }
 }

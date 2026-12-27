@@ -990,3 +990,11 @@ Every change is marked with an `rbrowser:` comment.
   `TextEngine::measure_space_width` (without leaking a retained item), while `Seg::Run`
   collapses leading/duplicate/trailing ASCII whitespace and preserves non-breaking spaces
   (`\u{00a0}`).
+- **Cyclic flex deferral stops at out-of-flow and `display: none` boundaries**
+  (`obscura-render/src/dom.rs` `defer_cyclic_flex_inline_sizes`): the candidate filter and
+  ancestor walk previously traversed `position: absolute`/`fixed` and `display: none` nodes,
+  letting `width: 100%` images inside hidden dropdowns lift outer auto-width flex items via
+  `natural_floor`. On GitHub, `Developers` and `Resources` widened to `480px` each, pushing
+  `Search / Sign in / Sign up` off-screen (`hdrW: [1280, 1705]`). Skipping those nodes and
+  stopping the ancestor walk there keeps outer flex items unaffected while still deferring
+  flex rows inside an abspos subtree.
