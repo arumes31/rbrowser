@@ -1019,3 +1019,8 @@ Every change is marked with an `rbrowser:` comment.
   `--calc-margin-right`). It now cascades matched pseudo custom properties and resolves chained
   `var()` values before applying declarations, and `settle_pseudo` now resolves
   `padding_expressions` and `margin_expressions` like normal elements.
+- **Unescape CSS string escapes inside quoted `url(...)` values**
+  (`obscura-render/src/css.rs:7752` `unescape_css_string`, `style.rs:8593` `parse_url`):
+  `parse_url` skipped `\"` while scanning for the closing parenthesis but left the backslash
+  escapes intact, breaking SVG XML parsing in `resvg::usvg` (Wikipedia's TOC expand chevrons
+  disappeared). Quoted `url("...")`/`url('...')` values now pass through `unescape_css_string`.

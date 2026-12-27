@@ -7749,7 +7749,7 @@ fn roman_counter(value: i32, uppercase: bool) -> String {
 /// terminator per the CSS spec rather than treated as literal content;
 /// anything else after a backslash (`\"`, `\\`) is a literal escaped
 /// character. Without this, a hex escape prints as its own literal digits.
-fn unescape_css_string(s: &str) -> String {
+pub(crate) fn unescape_css_string(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

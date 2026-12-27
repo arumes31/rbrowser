@@ -23468,4 +23468,42 @@ mod tests {
             re.y
         );
     }
+
+    #[test]
+    fn escaped_svg_data_uri_mask_paints_pixels() {
+        let tree = parse_html(
+            r##"<!doctype html><style>
+            body { margin: 0; background: #fff; }
+            #icon {
+              display: block;
+              width: 20px;
+              height: 20px;
+              background-color: #202122;
+              mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"%23000\"><path d=\"m16.7 8-6 6H9.3l-6-6 1.4-1.4 5.3 5.3 5.3-5.3z\"/></svg>");
+            }
+            </style>
+            <span id="icon"></span>"##,
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (40.0, 40.0), None, &mut resources).unwrap();
+        let scroll = prepared.resolve_scroll_state(&tree, (0.0, 0.0), &HashMap::new());
+        let pixmap = paint_prepared_region_with_scroll(
+            &tree,
+            &mut prepared,
+            &mut resources,
+            &scroll,
+            CaptureRegion::new(0.0, 0.0, 40.0, 40.0, 1.0),
+        )
+        .unwrap();
+        let mut dark_pixels = 0usize;
+        for y in 0..20u32 {
+            for x in 0..20u32 {
+                let p = pixmap.pixel(x, y).unwrap();
+                if p.red() < 60 && p.green() < 60 && p.blue() < 60 {
+                    dark_pixels += 1;
+                }
+            }
+        }
+        assert!(dark_pixels > 10, "expected masked chevron pixels, got {dark_pixels}");
+    }
 }

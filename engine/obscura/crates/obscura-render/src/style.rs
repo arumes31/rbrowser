@@ -8591,11 +8591,19 @@ fn parse_url(value: &str) -> Option<String> {
         }
     }
     let inner = value[start..end?].trim();
-    let unquoted = inner.trim_matches(|c| c == '"' || c == '\'');
+    // rbrowser: unescape CSS string escapes (e.g. `\"` in Wikipedia inline SVG data URIs)
+    // inside quoted `url("...")` / `url('...')` values.
+    let unquoted = if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+        || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+    {
+        crate::css::unescape_css_string(&inner[1..inner.len() - 1])
+    } else {
+        inner.to_string()
+    };
     if unquoted.is_empty() {
         None
     } else {
-        Some(unquoted.to_string())
+        Some(unquoted)
     }
 }
 
@@ -11189,6 +11197,20 @@ mod tests {
         let mask = style.mask_image.expect("data SVG mask should parse");
         assert!(mask.ends_with("</svg>"));
         assert!(mask.contains("rotate(-60)"));
+    }
+
+    #[test]
+    fn parse_url_unescapes_quoted_svg_data_uri() {
+        let style = compute_style(
+            "span",
+            Some(
+                r#"mask-image: url("data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\"><path d=\"M0 0\"/></svg>")"#,
+            ),
+        );
+        assert_eq!(
+            style.mask_image.as_deref(),
+            Some(r#"data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0"/></svg>"#)
+        );
     }
 
     #[test]
