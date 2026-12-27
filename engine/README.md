@@ -1032,3 +1032,12 @@ Every change is marked with an `rbrowser:` comment.
   iframe never loaded `Notice.9cce2.css`, leaving the modal unstyled on the left half). Frame
   initial stylesheets now fetch on the page-owned `FrameFetch` task, install into native DOM state,
   register CSSOM sheets, and delete `__obscura_registerLinkedStylesheet` before frame scripts run.
+- **Taffy `ComputeSize` cache checks `RequestedAxis`**
+  (`vendor/taffy/src/tree/cache.rs:115,270` `CacheKey::axis_bits`, `Cache::get`):
+  `block.rs`/`flexbox.rs`/`grid/mod.rs` short-circuit `RunMode::ComputeSize` with
+  `RequestedAxis::Horizontal` to `height: 0.0`, while `Cache::get` compared only
+  `x_axis_parent_size()` (which masks out the packed `RequestedAxis` bits). In grids with
+  `fr`/`minmax(0, 1fr)` columns, row track sizing (`RequestedAxis::Vertical`) hit the cached
+  zero-height `Horizontal` entry and collapsed sections on top of each other (The Guardian's
+  `bodyH` collapsed from `21360px` to `6075px` and `#more-top-stories` from `653px` to `40px`).
+  `Cache::get` now requires the cached entry's axis bits to cover the requested axis.

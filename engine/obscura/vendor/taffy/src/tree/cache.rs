@@ -110,6 +110,12 @@ impl CacheKey {
     fn x_axis_parent_size(&self) -> u64 {
         self.parent_size & (X_AXIS_VALUE_MASK & NON_SIGN_BITS_MASK)
     }
+
+    /// rbrowser: extract the packed RequestedAxis bits from parent_size.
+    #[inline(always)]
+    fn axis_bits(&self) -> u64 {
+        self.parent_size & BOTH_SIGN_BITS_MASK
+    }
 }
 
 impl From<&LayoutInput> for CacheKey {
@@ -267,9 +273,12 @@ impl Cache {
         match input.run_mode {
             RunMode::PerformLayout => self.final_layout_entry.filter(|entry| entry.key == key).map(|e| e.content),
             RunMode::ComputeSize => {
+                let needed_axis = key.axis_bits();
                 for entry in self.measure_entries.iter().flatten() {
                     if entry.key.kd_available_space == key.kd_available_space
-                        && (entry.key.x_axis_parent_size() == key.x_axis_parent_size())
+                        && entry.key.x_axis_parent_size() == key.x_axis_parent_size()
+                        // rbrowser: Horizontal ComputeSize short-circuits height to 0.0; never reuse it for Vertical/Both.
+                        && (entry.key.axis_bits() & needed_axis) == needed_axis
                         && entry.content.vertical_margins_are_collapsible
                             == vertical_margin_context_key(input)
                     {

@@ -26762,4 +26762,43 @@ mod tests {
         let lr = laid.rects[&lbl];
         assert!(lr.x >= 15.0, "label was not shifted by ::before: {lr:?}");
     }
+
+    #[test]
+    fn grid_with_fr_column_does_not_reuse_horizontal_zero_height_cache_for_row_sizing() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body { margin: 0; }
+               #sec {
+                 display: grid;
+                 width: 600px;
+                 grid-template-columns: minmax(0, 1fr) 400px minmax(0, 1fr);
+                 grid-template-rows: auto auto auto auto;
+               }
+               #hdr { display: flex; flex-direction: column; grid-row: 1 / 3; grid-column: 1; }
+               #ctrl { grid-row: 1 / 2; grid-column: 3; padding-top: 8px; }
+               #cont { display: block; grid-row: 2 / 4; grid-column: 2; padding-top: 8px; }
+               #treats { grid-row: 3 / 4; grid-column: 1; padding-top: 8px; }
+               #nested { display: grid; grid-row: 4 / 5; grid-column: 2; }
+               </style>
+               <section id="sec">
+                 <div id="hdr"><div style="height:60px"></div></div>
+                 <div id="ctrl"></div>
+                 <div id="cont"><div style="height:300px"></div></div>
+                 <div id="treats"></div>
+                 <div id="nested"><div style="height:50px"></div></div>
+               </section>"#,
+        );
+        let laid = layout_dom(&tree, (800.0, 600.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let sec = rect("sec");
+        let hdr = rect("hdr");
+        let cont = rect("cont");
+        let treats = rect("treats");
+        let nested = rect("nested");
+        assert_eq!(cont.height, 308.0, "cont={cont:?} sec={sec:?}");
+        assert!(hdr.height >= 60.0 && hdr.height == 308.0, "hdr={hdr:?}");
+        assert_eq!(nested.height, 50.0, "nested={nested:?}");
+        assert_eq!(sec.height, 366.0, "sec={sec:?}");
+        assert_eq!(treats.y, 308.0, "treats={treats:?} cont={cont:?}");
+    }
 }
