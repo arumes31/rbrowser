@@ -32634,4 +32634,71 @@ mod tests {
             "label association must follow the HTML labelable-element rules"
         );
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn about_blank_iframe_resolves_protocol_relative_dynamic_script_against_parent_base() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer);
+            let body = "window.__loadedFromBase = true;";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+
+        let origin = format!("http://{address}");
+        let mut rt = redirect_runtime_for_origin(&origin);
+        let result = rt
+            .call_function_on_for_cdp(
+                &format!(
+                    r#"async () => {{
+                        const errors = [];
+                        const frame = document.createElement('iframe');
+                        document.body.appendChild(frame);
+                        const childWin = frame.contentWindow;
+                        const childDoc = frame.contentDocument;
+                        const origError = childWin.console.error;
+                        try {{
+                            childWin.console.error = (...args) => errors.push(args.join(' '));
+                            const s = childDoc.createElement('script');
+                            s.src = '//{address}/a.js';
+                            const outcome = await new Promise((resolve) => {{
+                                s.onload = () => resolve('load');
+                                s.onerror = () => resolve('error');
+                                childDoc.head.appendChild(s);
+                            }});
+                            return {{
+                                baseURI: s.baseURI,
+                                outcome,
+                                errors,
+                                loaded: childWin.__loadedFromBase === true,
+                            }};
+                        }} finally {{
+                            childWin.console.error = origError;
+                        }}
+                    }}"#
+                ),
+                None,
+                &[],
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.value.unwrap(),
+            serde_json::json!({
+                "baseURI": format!("{origin}/page"),
+                "outcome": "load",
+                "errors": [],
+                "loaded": true,
+            })
+        );
+    }
 }

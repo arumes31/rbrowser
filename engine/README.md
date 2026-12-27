@@ -1085,3 +1085,10 @@ Every change is marked with an `rbrowser:` comment.
   `<input>` / `<textarea>` labels so negative sprite-replacement indents (Amazon's
   `#nav-search-submit-button` `"Go"` with `text-indent: -1000px`) clip cleanly outside
   the control instead of painting over background icons.
+- **Dynamic `<script src>` and form submission base URL in `about:blank`/`srcdoc` frames**
+  (`obscura-js/js/bootstrap.js` `__prepareInsertedScript`, `HTMLFormElement.prototype.submit`):
+  script URL resolution and form submission now resolve relative and protocol-relative URLs
+  against `script.baseURI` / `this.baseURI` (falling back to `_documentBase()`, then
+  `globalThis.location?.href`) instead of reading only `location.href`, so `about:blank`
+  and `srcdoc` child frames inherit their creator's base URL (fixing NYTimes
+  `Dynamic script URL resolve failed (//rumcdn.geoedge.be/.../grumi.js)`).

@@ -2511,18 +2511,16 @@ function __prepareInsertedScript(script) {
     && !isModule
     && (!src || (!script.hasAttribute('async') && !script.hasAttribute('defer')));
   if (src) {
-    let baseHref;
-    try {
-      const baseEl = globalThis.document?.querySelector('base[href]');
-      baseHref = baseEl ? baseEl.getAttribute('href') : null;
-    } catch(e) { baseHref = null; }
-    const docUrl = globalThis.location?.href || 'http://localhost/';
-    let baseUrl;
-    try { baseUrl = baseHref ? new URL(baseHref, docUrl).href : docUrl; }
-    catch(e) { baseUrl = docUrl; }
+    // rbrowser: resolve against script.baseURI / _documentBase() so about:blank
+    // and srcdoc child frames inherit their creator's base URL and resolve
+    // protocol-relative/relative script URLs per HTML spec.
+    const baseUrl = script.baseURI
+      || _documentBase()
+      || globalThis.location?.href
+      || 'http://localhost/';
     let fullUrl;
     try {
-      fullUrl = src.startsWith('http') || src.startsWith('data:')
+      fullUrl = /^https?:\/\//i.test(src) || src.startsWith('data:')
         ? src
         : new URL(src, baseUrl).href;
     } catch(e) {
@@ -6111,7 +6109,7 @@ class Element extends Node {
 
     const action = _attr('getAttribute', this, 'action') || '';
     const method = (submitter?.getAttribute('formmethod') || _attr('getAttribute', this, 'method') || 'GET').toUpperCase();
-    const baseUrl = globalThis.location?.href || 'about:blank';
+    const baseUrl = this.baseURI || _documentBase() || globalThis.location?.href || 'about:blank';
     let targetUrl;
     try { targetUrl = new URL(action, baseUrl).href; } catch(e) { targetUrl = action; }
 
