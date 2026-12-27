@@ -13141,6 +13141,49 @@ mod tests {
     }
 
     #[test]
+    fn iframe_reflects_width_height_and_legacy_string_attributes() {
+        let mut rt = setup_runtime(r#"<html><body><iframe id="f"></iframe><div id="d"></div></body></html>"#);
+        let result = rt.evaluate(r#"
+            const f = document.getElementById('f');
+            const d = document.getElementById('d');
+            const init = [f.width, f.height, f.frameBorder, f.width.includes('970'), d.width === undefined];
+            f.width = '970';
+            f.height = 250;
+            f.frameBorder = '0';
+            f.marginWidth = '4';
+            f.marginHeight = '8';
+            f.allow = 'autoplay';
+            f.loading = 'lazy';
+            f.scrolling = 'no';
+            f.align = 'left';
+            f.longDesc = 'https://example.test/desc';
+            return {
+                init,
+                after: [f.width, f.height, f.frameBorder, f.width.includes('970')],
+                attrs: [
+                    f.getAttribute('width'),
+                    f.getAttribute('height'),
+                    f.getAttribute('frameborder'),
+                    f.getAttribute('marginwidth'),
+                    f.getAttribute('marginheight'),
+                    f.getAttribute('allow'),
+                    f.getAttribute('loading'),
+                    f.getAttribute('scrolling'),
+                    f.getAttribute('align'),
+                    f.getAttribute('longdesc'),
+                ],
+                divWidthUndef: d.width === undefined
+            };
+        "#).unwrap();
+        assert_eq!(result, serde_json::json!({
+            "init": ["", "", "", false, true],
+            "after": ["970", "250", "0", true],
+            "attrs": ["970", "250", "0", "4", "8", "autoplay", "lazy", "no", "left", "https://example.test/desc"],
+            "divWidthUndef": true
+        }));
+    }
+
+    #[test]
     fn list_element_brands_survive_parsing_creation_and_cloning() {
         let mut rt = setup_runtime("<html><body><ol><li>item</li></ol></body></html>");
         let result = rt.evaluate(r#"

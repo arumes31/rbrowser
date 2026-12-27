@@ -1067,3 +1067,9 @@ Every change is marked with an `rbrowser:` comment.
   markers (stray `◦` bullets on `lobste.rs`). `unescape_css_string` drops CSS Syntax 3 §4.3.4
   escaped line continuations, and in-flow generated pseudo boxes now resolve intrinsic `data:`
   image dimensions and paint `content: url(...)` (fixing `docs.rs` toolbar icons and `Help`).
+- **Reflected `HTMLIFrameElement` string attributes**
+  (`obscura-js/js/bootstrap.js` `HTMLIFrameElement`):
+  added reflected string getters/setters for `width`, `height`, `allow`, `frameBorder`,
+  `loading`, `scrolling`, `marginWidth`, `marginHeight`, `align`, and `longDesc` (fixing
+  IMDb's `TypeError: Cannot read properties of undefined (reading 'includes')` in
+  `rsbm2A7Ftq8Ff7t.js`).

@@ -16598,6 +16598,27 @@ globalThis.HTMLIFrameElement = class HTMLIFrameElement extends Element {
   }
   get srcdoc() { return _attr('getAttribute', this, 'srcdoc') || ''; }
   set srcdoc(value) { _attr('setAttribute', this, 'srcdoc', value); }
+  // rbrowser: reflect HTMLIFrameElement string dimensions and legacy attributes (fixes IMDb `e.width.includes(...)`).
+  get width() { return _attr('getAttribute', this, 'width') || ''; }
+  set width(value) { _attr('setAttribute', this, 'width', String(value)); }
+  get height() { return _attr('getAttribute', this, 'height') || ''; }
+  set height(value) { _attr('setAttribute', this, 'height', String(value)); }
+  get allow() { return _attr('getAttribute', this, 'allow') || ''; }
+  set allow(value) { _attr('setAttribute', this, 'allow', String(value)); }
+  get frameBorder() { return _attr('getAttribute', this, 'frameborder') || ''; }
+  set frameBorder(value) { _attr('setAttribute', this, 'frameborder', String(value)); }
+  get loading() { return _attr('getAttribute', this, 'loading') || ''; }
+  set loading(value) { _attr('setAttribute', this, 'loading', String(value)); }
+  get scrolling() { return _attr('getAttribute', this, 'scrolling') || ''; }
+  set scrolling(value) { _attr('setAttribute', this, 'scrolling', String(value)); }
+  get marginWidth() { return _attr('getAttribute', this, 'marginwidth') || ''; }
+  set marginWidth(value) { _attr('setAttribute', this, 'marginwidth', String(value)); }
+  get marginHeight() { return _attr('getAttribute', this, 'marginheight') || ''; }
+  set marginHeight(value) { _attr('setAttribute', this, 'marginheight', String(value)); }
+  get align() { return _attr('getAttribute', this, 'align') || ''; }
+  set align(value) { _attr('setAttribute', this, 'align', String(value)); }
+  get longDesc() { return _attr('getAttribute', this, 'longdesc') || ''; }
+  set longDesc(value) { _attr('setAttribute', this, 'longdesc', String(value)); }
 };
 globalThis.HTMLCanvasElement = Element;
 // HTMLVideoElement and HTMLAudioElement are defined above with canPlayType support.
