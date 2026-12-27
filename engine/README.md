@@ -1003,3 +1003,11 @@ Every change is marked with an `rbrowser:` comment.
   children, so grids inside shadow roots never resolved `grid-template-areas` or named grid
   lines (on MDN's top ad banner, `mdn-placement-no` fell into row 2 column 1 at `x=48` instead
   of column 3 under `AD`). Using `rendered_children(tree, id)` fixes shadow grids.
+- **No double-subtracted horizontal margin in block and grid intrinsic sizing**
+  (`vendor/taffy/src/compute/block.rs:449,749`, `grid/alignment.rs:233`): `compute_leaf_layout`
+  and `determine_available_space` subtract their own horizontal margin when `known_dimensions`
+  is `None`, so `determine_content_based_container_width` and `align_and_position_item` passing
+  margin-reduced `available_space` subtracted child horizontal margins twice. On MDN's top
+  ad banner, `a.placement-note` shrank from `12px` content to `8px` (`18×32`), wrapping `"AD"`
+  vertically as `"A\nD"`. `compute_block_layout` now subtracts its own `raw_margin_x` once,
+  matching `leaf` and `flexbox`.

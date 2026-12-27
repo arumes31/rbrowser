@@ -446,7 +446,15 @@ fn compute_inner(
 
     // 2. Compute container width
     let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
-        let available_width = available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum());
+        // rbrowser: match leaf/flexbox convention where available_space includes the node's own
+        // margin and the callee subtracts it once (prevents double-subtracting leaf margins).
+        let raw_margin_x = raw_margin
+            .resolve_or_zero(parent_size.width.or(available_space.width.into_option()), |val, basis| {
+                tree.calc(val, basis)
+            })
+            .horizontal_axis_sum();
+        let available_width =
+            available_space.width.maybe_sub(raw_margin_x).maybe_sub(content_box_inset.horizontal_axis_sum());
         let intrinsic_width = determine_content_based_container_width(tree, &items, available_width)
             + content_box_inset.horizontal_axis_sum();
         intrinsic_width.maybe_clamp(min_size.width, max_size.width).maybe_max(Some(padding_border_size.width))
@@ -742,11 +750,12 @@ fn determine_content_based_container_width(
             .resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis))
             .horizontal_axis_sum();
         let width = known_dimensions.width.unwrap_or_else(|| {
+            // rbrowser: compute_block/leaf/flexbox_layout each subtract their own margin once.
             tree.measure_child_size(
                 item.node_id,
                 known_dimensions,
                 Size::NONE,
-                available_space.map_width(|w| w.maybe_sub(item_x_margin_sum)),
+                available_space,
                 SizingMode::InherentSize,
                 crate::AbsoluteAxis::Horizontal,
                 Line::TRUE,

@@ -26618,4 +26618,75 @@ mod tests {
         assert!(nor.x >= 199.5, "no not in col 2: no={nor:?}");
         assert!(nor.y >= nr.y + nr.height - 0.5, "no not below note: note={nr:?} no={nor:?}");
     }
+
+    #[test]
+    fn block_in_fit_content_grid_does_not_double_subtract_leaf_margin() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body { margin: 0; font-family: Arial, sans-serif; }
+               .grid1 {
+                 display: grid;
+                 grid-template-columns: fit-content(100%) auto fit-content(100%);
+                 width: 600px;
+               }
+               #note { margin: 4px 0 auto auto; }
+               #badge {
+                 display: block;
+                 margin: 4px;
+                 padding: 0 4px;
+                 border: 1px solid #000;
+                 font-size: 10px;
+                 text-transform: uppercase;
+                 overflow-wrap: break-word;
+               }
+               .grid2 {
+                 display: grid;
+                 grid-template-columns: fit-content(100%);
+                 width: 600px;
+               }
+               #direct_badge {
+                 justify-self: start;
+                 margin: 4px;
+                 padding: 0 4px;
+                 border: 1px solid #000;
+                 font-size: 10px;
+                 text-transform: uppercase;
+                 overflow-wrap: break-word;
+               }
+               .grid3 {
+                 display: grid;
+                 grid-template-columns: 100px;
+                 width: 100px;
+               }
+               #outer3 { justify-self: start; }
+               #inner3 { margin: 0 20px; }
+               #leaf3 { font-size: 20px; }
+               </style>
+               <div class="grid1">
+                 <div>pong</div>
+                 <div>cta</div>
+                 <div id="note"><a id="badge">Ad</a></div>
+               </div>
+               <div class="grid2">
+                 <a id="direct_badge">Ad</a>
+               </div>
+               <div class="grid3">
+                 <div id="outer3"><div id="inner3"><div id="leaf3">AAA BBB</div></div></div>
+               </div>"#,
+        );
+        let laid = layout_dom(&tree, (640.0, 300.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+
+        let badge = rect("badge");
+        let note = rect("note");
+        assert!(badge.height < 24.0, "badge wrapped unexpectedly: badge={badge:?} note={note:?}");
+        assert!(note.width >= badge.width + 7.5, "note did not include badge margin: badge={badge:?} note={note:?}");
+
+        let direct = rect("direct_badge");
+        assert!(direct.height < 24.0, "direct_badge wrapped unexpectedly: direct={direct:?}");
+
+        let outer3 = rect("outer3");
+        let inner3 = rect("inner3");
+        assert!(outer3.width < 95.0, "outer3 did not wrap inner3 using margin-adjusted width: outer3={outer3:?} inner3={inner3:?}");
+    }
 }

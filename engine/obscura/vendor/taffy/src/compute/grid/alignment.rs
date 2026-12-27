@@ -232,7 +232,11 @@ pub(super) fn align_and_position_item(
         node,
         size,
         grid_area_size.map(Option::Some),
-        grid_area_minus_item_margins_size.map(AvailableSpace::Definite),
+        // rbrowser: block/leaf/flexbox subtract their own horizontal margin when width is None.
+        Size {
+            width: AvailableSpace::Definite(grid_area_size.width),
+            height: AvailableSpace::Definite(grid_area_minus_item_margins_size.height),
+        },
         SizingMode::InherentSize,
         Line::FALSE,
     );
