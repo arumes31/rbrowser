@@ -107,6 +107,7 @@ pub enum PseudoClass {
     Enabled,
     Disabled,
     Checked,
+    PopoverOpen,
     /// `:link` / `:any-link`: an `<a>`/`<area>` with an `href`. Extremely
     /// common (`a:link { color: ... }` is the standard way sites set their
     /// base link color), so treating it as unsupported silently drops the
@@ -155,6 +156,7 @@ impl ToCss for PseudoClass {
             PseudoClass::Enabled => dest.write_str(":enabled"),
             PseudoClass::Disabled => dest.write_str(":disabled"),
             PseudoClass::Checked => dest.write_str(":checked"),
+            PseudoClass::PopoverOpen => dest.write_str(":popover-open"),
             PseudoClass::Link => dest.write_str(":link"),
             PseudoClass::Visited => dest.write_str(":visited"),
         }
@@ -239,6 +241,7 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
             "enabled" => Ok(PseudoClass::Enabled),
             "disabled" => Ok(PseudoClass::Disabled),
             "checked" => Ok(PseudoClass::Checked),
+            "popover-open" => Ok(PseudoClass::PopoverOpen),
             "link" | "any-link" => Ok(PseudoClass::Link),
             "visited" => Ok(PseudoClass::Visited),
             _ => Err(cssparser::ParseError {
@@ -510,6 +513,7 @@ impl<'a> Element for DomElement<'a> {
                     .form_control_checked(self.node_id)
                     .unwrap_or_else(|| self.has_boolean_attr("checked") || self.has_boolean_attr("selected"))
             }
+            PseudoClass::PopoverOpen => self.tree.popover_open(self.node_id),
             PseudoClass::Hover => self.tree.is_hovered(self.node_id),
             PseudoClass::Focus => self.tree.is_focused(self.node_id),
             // These dynamic states are not tracked yet.
@@ -1723,6 +1727,17 @@ mod tests {
     fn test_checked_matches_checked_attribute() {
         let tree = parse_html(r#"<input type="checkbox" checked><input type="checkbox">"#);
         assert_eq!(tree.query_selector_all("input:checked").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_popover_open_matches_live_state() {
+        let tree = parse_html(r#"<div id="p" popover="manual"></div><div id="q"></div>"#);
+        let p = tree.get_element_by_id("p").unwrap();
+        assert_eq!(tree.query_selector_all(":popover-open").unwrap().len(), 0);
+        tree.update_form_control_state(p, |c| c.popover_open = true);
+        assert_eq!(tree.query_selector_all(":popover-open").unwrap(), vec![p]);
+        tree.update_form_control_state(p, |c| c.popover_open = false);
+        assert_eq!(tree.query_selector_all(":popover-open").unwrap().len(), 0);
     }
 
     #[test]

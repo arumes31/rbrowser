@@ -285,6 +285,7 @@ pub fn ua_style(tag: &str) -> LayoutStyle {
         style.border_model.colors = crate::Sides::all(Some([118, 118, 118, 255]));
         style.border_color = Some([118, 118, 118, 255]);
         style.background_color = Some([255, 255, 255, 255]);
+        apply_inline(&mut style, "overflow: auto");
     } else if matches!(tag, "table" | "tbody" | "thead" | "tfoot") {
         style.display = Display::Flex;
         style.internal_flex_container = true;
@@ -4193,10 +4194,19 @@ pub(crate) struct GridCalcExpression {
     vw: std::sync::atomic::AtomicU32,
     vh: std::sync::atomic::AtomicU32,
     context_initialized: std::sync::atomic::AtomicBool,
+    allow_negative: bool,
 }
 
 impl GridCalcExpression {
     pub(crate) fn parse(value: &str) -> Option<Self> {
+        Self::parse_inner(value, false)
+    }
+
+    pub(crate) fn parse_signed(value: &str) -> Option<Self> {
+        Self::parse_inner(value, true)
+    }
+
+    fn parse_inner(value: &str, allow_negative: bool) -> Option<Self> {
         let value = value.trim().to_ascii_lowercase();
         if !(value.starts_with("calc(")
             || value.starts_with("min(")
@@ -4261,6 +4271,7 @@ impl GridCalcExpression {
             vw: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
             vh: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
             context_initialized: std::sync::atomic::AtomicBool::new(false),
+            allow_negative,
         })
     }
 
@@ -4281,9 +4292,9 @@ impl GridCalcExpression {
         self.context_initialized.store(true, Ordering::Release);
     }
 
-    fn resolve(&self, basis: f32) -> f32 {
+    pub(crate) fn resolve(&self, basis: f32) -> f32 {
         use std::sync::atomic::Ordering;
-        resolve_contextual_length(
+        let resolved = resolve_contextual_length(
             &self.expression,
             f32::from_bits(self.em_px.load(Ordering::Relaxed)),
             f32::from_bits(self.rem_px.load(Ordering::Relaxed)),
@@ -4291,9 +4302,9 @@ impl GridCalcExpression {
             f32::from_bits(self.vh.load(Ordering::Relaxed)),
             basis,
         )
-            .filter(|value| value.is_finite())
-            .unwrap_or(0.0)
-            .max(0.0)
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+        if self.allow_negative { resolved } else { resolved.max(0.0) }
     }
 
     pub(crate) fn fixed_flex_basis(&self) -> Option<f32> {
@@ -4306,6 +4317,16 @@ impl GridCalcExpression {
         } else {
             // The owner is retained in the input style map, as for grid handles.
             taffy::Dimension::calc(std::sync::Arc::as_ptr(self).cast())
+        }
+    }
+
+    pub(crate) fn length_percentage_auto(
+        self: &std::sync::Arc<Self>,
+    ) -> taffy::style::LengthPercentageAuto {
+        if let Some(length) = self.fixed_flex_basis() {
+            taffy::style::LengthPercentageAuto::length(length)
+        } else {
+            taffy::style::LengthPercentageAuto::calc(std::sync::Arc::as_ptr(self).cast())
         }
     }
 }
@@ -4323,6 +4344,7 @@ pub(crate) fn set_grid_calc_context(
         .flatten()
         .chain(style.flex_basis_calc.iter())
         .chain(style.abs_height_calc.iter().flatten())
+        .chain(style.inset_calc.iter().flatten())
     {
         expression.set_context(em_px, rem_px, vw, vh);
     }

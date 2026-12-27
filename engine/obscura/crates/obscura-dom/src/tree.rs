@@ -311,6 +311,7 @@ pub struct FormControlState {
     pub value: Option<String>,
     pub checked: Option<bool>,
     pub indeterminate: bool,
+    pub popover_open: bool,
 }
 
 #[derive(Default)]
@@ -600,6 +601,14 @@ impl DomTree {
             .form_controls
             .get(&node)
             .is_some_and(|control| control.indeterminate)
+    }
+
+    pub fn popover_open(&self, node: NodeId) -> bool {
+        self.inner
+            .borrow()
+            .form_controls
+            .get(&node)
+            .is_some_and(|control| control.popover_open)
     }
 
     pub fn set_hovered(&self, node: Option<NodeId>) -> bool {

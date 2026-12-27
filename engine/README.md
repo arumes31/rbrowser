@@ -1092,3 +1092,30 @@ Every change is marked with an `rbrowser:` comment.
   `globalThis.location?.href`) instead of reading only `location.href`, so `about:blank`
   and `srcdoc` child frames inherit their creator's base URL (fixing NYTimes
   `Dynamic script URL resolve failed (//rumcdn.geoedge.be/.../grumi.js)`).
+- **Deferred signed `calc()` insets for absolute and relative boxes**
+  (`obscura-render/src/lib.rs` `LayoutStyle::inset_calc`, `style.rs`
+  `GridCalcExpression::parse_signed`/`length_percentage_auto`, `dom.rs`, `paint.rs`):
+  percentage-bearing `calc()` insets on non-sticky `position: absolute`/`relative` elements
+  and pseudos now defer to Taffy (and `paint.rs` absolute pseudo resolution) instead of
+  resolving vertical percentages against `viewport.1`, and `parse_signed` preserves negative
+  results (fixing The Guardian `BUTTON.play-pause-icon` `top/left: calc(50% - 28px)`).
+- **Text baseline for single-line `<input>` / `<select>` and `<textarea>` `overflow: auto`**
+  (`vendor/taffy/src/tree/taffy_tree.rs` `MeasureFunction::baselines`, `obscura-render/src/inline.rs`
+  `ReplacedItem::control_text_metrics`, `dom.rs` `is_native_text_baseline_control`, `style.rs`):
+  single-line text-bearing native controls register a text-baseline measure context (even when
+  sized by `Px`), opt out of `baseline_at_bottom`, and return `last_baseline = first_baseline`
+  via `f32::INFINITY`; `<textarea>` gets UA `overflow: auto` so it aligns on its bottom edge
+  (fixing `docs.rs` top-bar magnifier icon sitting at `y=20` instead of `y=9`).
+- **HTML `[popover]` UA rule and `:popover-open` pseudo-class**
+  (`obscura-dom/src/tree.rs` `FormControlState::popover_open`, `selector.rs`
+  `PseudoClass::PopoverOpen`, `obscura-js/src/ops.rs` `set_popover_open`, `js/bootstrap.js`
+  `_DOM_MUTATION_COMMANDS`, `obscura-render/src/dom.rs`):
+  wired live `showPopover()`/`hidePopover()` state into native DOM and `:popover-open`, and
+  added the UA rule `[popover]:not(:popover-open):not(dialog[open]) { display: none; }`
+  (fixing YouTube home's stray `16x16` grey `<yt-popover popover="manual">` box at `(0, 302)`).
+- **Exact `extra_px` compensation for `stacked_pct` flow siblings**
+  (`obscura-render/src/inline.rs` `TextEngine::retain_calc`, `dom.rs`
+  `build_children_with_float_zone`):
+  when clearing percentage floats lift an `extra_px` margin onto their wrapper, flow siblings
+  now use `calc((fp/rem)*100% + (fp*extra_px/rem)px)` capped at `max-width: 100%` so they keep
+  their exact parent-relative percentage width (fixing The Verge `.ot-dpd-container` `410 -> 424 px`).

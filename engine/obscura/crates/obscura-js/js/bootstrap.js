@@ -163,6 +163,7 @@ const _DOM_MUTATION_COMMANDS = new Set([
   "set_attribute", "remove_attribute", "set_attribute_ns", "remove_attribute_ns",
   "set_text_content", "set_inner_html", "set_inner_html_context",
   "set_fragment_html_executable", "document_write", "document_write_close",
+  "set_popover_open",
 ]);
 const _DOM_TREE_MUTATION_COMMANDS = new Set([
   "append_child", "insert_before", "remove_child",
@@ -5301,6 +5302,7 @@ class Element extends Node {
     // The beforetoggle handler may have changed our type or shown us; re-check.
     if (!this._checkPopoverValidity(/*expectedToBeShowing*/false)) return;
     this._popoverState = "showing";
+    _dom("set_popover_open", this._nid, "true");
     const target = this;
     setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); } catch (e) {} }, 0);
   }
@@ -5308,6 +5310,7 @@ class Element extends Node {
     if (!this._checkPopoverValidity(/*expectedToBeShowing*/true)) return;
     this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
     this._popoverState = "hidden";
+    _dom("set_popover_open", this._nid, "false");
     const target = this;
     setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
   }
@@ -5333,6 +5336,7 @@ class Element extends Node {
       // throw NotSupportedError. This mirrors the spec hide with throw=false.
       this.dispatchEvent(new ToggleEvent("beforetoggle", { oldState: "open", newState: "closed" }));
       this._popoverState = "hidden";
+      _dom("set_popover_open", this._nid, "false");
       const target = this;
       setTimeout(() => { try { target.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); } catch (e) {} }, 0);
     }

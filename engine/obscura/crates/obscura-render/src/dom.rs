@@ -572,6 +572,7 @@ pub fn retained_attribute_mutation_kind(
             | "color"
             | "height"
             | "hidden"
+            | "popover"
             | "valign"
             | "viewbox"
             | "width"
@@ -2949,6 +2950,15 @@ fn cascade_node_style(
         }
         if elem.local.as_ref() == "dialog" && elem.ns.as_ref() == "http://www.w3.org/1999/xhtml"
             && node.get_attribute("open").is_none()
+        {
+            style.display = crate::Display::None;
+        }
+        // rbrowser: HTML UA rule `[popover]:not(:popover-open):not(dialog[open]) { display: none; }`
+        if node.get_attribute("popover").is_some()
+            && !tree.popover_open(id)
+            && !(elem.local.as_ref() == "dialog"
+                && elem.ns.as_ref() == "http://www.w3.org/1999/xhtml"
+                && node.get_attribute("open").is_some())
         {
             style.display = crate::Display::None;
         }
@@ -6875,12 +6885,34 @@ fn layout_dom_once(
                 if child_cb_height_definite {
                     definite_height_nodes.insert(id);
                 }
+                style.inset_calc = [None, None, None, None];
                 for index in 0..4 {
                     let Some(expression) = style.inset_expressions[index].as_deref() else {
                         continue;
                     };
+                    // rbrowser: defer percentage-bearing calc() insets on absolute/relative
+                    // boxes so Taffy resolves them against the final containing block instead
+                    // of viewport.1 (e.g. Guardian play-pause top/left: calc(50% - 28px)).
+                    if !style.position_sticky
+                        && matches!(
+                            style.position,
+                            Some(taffy::Position::Absolute | taffy::Position::Relative)
+                        )
+                        && expression.contains('%')
+                    {
+                        if let Some(calc) = crate::style::GridCalcExpression::parse_signed(expression)
+                        {
+                            let calc = std::sync::Arc::new(calc);
+                            calc.set_context(em_px, root_fs, vw, vh);
+                            style.inset_calc[index] = Some(calc);
+                            style.inset[index] = None;
+                            continue;
+                        }
+                    }
                     let percent_base = if matches!(index, 1 | 3) {
                         cb_w
+                    } else if inh.cb_height_definite {
+                        inh.cb_height
                     } else {
                         viewport.1
                     };
@@ -7304,6 +7336,7 @@ fn layout_dom_once(
                     pseudo.min_height = pseudo.min_height.resolve(pseudo_em, root_fs, vw, vh);
                     pseudo.max_width = pseudo.max_width.resolve(pseudo_em, root_fs, vw, vh);
                     pseudo.max_height = pseudo.max_height.resolve(pseudo_em, root_fs, vw, vh);
+                    pseudo.inset_calc = [None, None, None, None];
                     for index in 0..4 {
                         // rbrowser: resolve functional padding/margin calc() expressions on pseudo-elements
                         // (e.g. MDN sidebar summary::before margin-left: var(--ml)), mirroring normal elements.
@@ -7368,7 +7401,44 @@ fn layout_dom_once(
                                 _ => pseudo.margin.left = px,
                             }
                         }
-                        if let Some(inset) = pseudo.inset[index] {
+                        if let Some(expression) = pseudo.inset_expressions[index].as_deref() {
+                            if !pseudo.position_sticky
+                                && matches!(
+                                    pseudo.position,
+                                    Some(taffy::Position::Absolute | taffy::Position::Relative)
+                                )
+                                && expression.contains('%')
+                            {
+                                if let Some(calc) =
+                                    crate::style::GridCalcExpression::parse_signed(expression)
+                                {
+                                    let calc = std::sync::Arc::new(calc);
+                                    calc.set_context(pseudo_em, root_fs, vw, vh);
+                                    pseudo.inset_calc[index] = Some(calc);
+                                    pseudo.inset[index] = None;
+                                    continue;
+                                }
+                            }
+                            let percent_base = if matches!(index, 1 | 3) {
+                                cb_w
+                            } else if child_cb_height_definite {
+                                match style.height {
+                                    crate::Dimension::Px(px) => px,
+                                    _ => viewport.1,
+                                }
+                            } else {
+                                viewport.1
+                            };
+                            pseudo.inset[index] = crate::style::resolve_contextual_length(
+                                expression,
+                                pseudo_em,
+                                root_fs,
+                                vw,
+                                vh,
+                                percent_base,
+                            )
+                            .map(crate::Dimension::Px);
+                        } else if let Some(inset) = pseudo.inset[index] {
                             pseudo.inset[index] = Some(inset.resolve(pseudo_em, root_fs, vw, vh));
                         }
                     }
@@ -11614,8 +11684,9 @@ fn finalize_inline_taffy_node(
                 let inline_block = align_self == taffy::AlignSelf::BASELINE
                     && styles.get(&id).is_some_and(|style| style.is_inline_block
                         && !matches!(style.display, crate::Display::Flex | crate::Display::Grid));
-                adjusted.baseline_at_bottom =
-                    inline_block && (scrolls(current.overflow.x) || scrolls(current.overflow.y));
+                adjusted.baseline_at_bottom = inline_block
+                    && !is_native_text_baseline_control(tree, id)
+                    && (scrolls(current.overflow.x) || scrolls(current.overflow.y));
                 adjusted.baseline_from_last = inline_block;
                 let _ = taffy_tree.set_style(inner, adjusted);
             }
@@ -13733,6 +13804,25 @@ enum ContainerAutoBlockSize {
     StretchedGridItem,
 }
 
+fn is_native_text_baseline_control(tree: &DomTree, id: NodeId) -> bool {
+    tree.borrow_node(id).is_some_and(|node| {
+        let Some(elem) = node.as_element() else {
+            return false;
+        };
+        match elem.local.as_ref() {
+            "select" => true,
+            "input" => {
+                let kind = node.get_attribute("type").unwrap_or("text");
+                !matches!(
+                    kind.to_ascii_lowercase().as_str(),
+                    "checkbox" | "radio" | "range" | "color" | "image" | "hidden" | "file"
+                )
+            }
+            _ => false,
+        }
+    })
+}
+
 fn native_control_percentage_uses_intrinsic(node: &obscura_dom::tree::Node) -> bool {
     let Some(name) = node.as_element() else { return false; };
     match name.local.as_ref() {
@@ -14725,8 +14815,17 @@ fn build(
     }
 
     if matches!(_name.local.as_ref(), "input" | "select" | "textarea") {
+        let has_text_baseline = is_native_text_baseline_control(tree, id);
         if let Some((width, height)) = style.intrinsic_size {
-            let context = engine.register_native_control(width, height, style);
+            let context = engine.register_native_control(width, height, style, has_text_baseline);
+            let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
+            id_map.insert(leaf, id);
+            return Some(leaf);
+        }
+        // rbrowser: single-line text-bearing native controls (<input>, <select>)
+        // align on their centered text baseline even when sized directly by Px.
+        if has_text_baseline {
+            let context = engine.register_native_control(0.0, 0.0, style, true);
             let leaf = taffy_tree.new_leaf_with_context(taffy_style, context).ok()?;
             id_map.insert(leaf, id);
             return Some(leaf);
@@ -17403,7 +17502,7 @@ fn build_children_with_float_zone(
                 if let Some(column_id) = column {
                     id_map.remove(&column_id);
                 }
-                if let Some((max_p, _)) = stacked_pct {
+                if let Some((max_p, extra_px)) = stacked_pct {
                     let rem = 1.0 - max_p;
                     for &cid in flow_dom {
                         let Some(crate::Dimension::Percent(fp)) =
@@ -17415,7 +17514,29 @@ fn build_children_with_float_zone(
                             if let Some((&taffy_id, _)) = id_map.iter().find(|(_, &dom)| dom == cid) {
                                 if let Ok(cur) = taffy_tree.style(taffy_id) {
                                     let mut st = cur.clone();
-                                    st.size.width = taffy::Dimension::percent((fp / rem).min(1.0));
+                                    // rbrowser: compensate the float column's fixed extra_px margin so
+                                    // flow siblings keep their exact parent-relative percentage width.
+                                    let ratio = fp / rem;
+                                    let calc_expr = (extra_px > 0.0).then(|| {
+                                        format!(
+                                            "calc({:.6}% + {:.6}px)",
+                                            ratio * 100.0,
+                                            ratio * extra_px
+                                        )
+                                    });
+                                    if let Some(calc) = calc_expr
+                                        .as_deref()
+                                        .and_then(crate::style::GridCalcExpression::parse)
+                                    {
+                                        let calc = std::sync::Arc::new(calc);
+                                        calc.set_context(16.0, 16.0, 0.0, 0.0);
+                                        st.size.width = engine.retain_calc(calc);
+                                        if st.max_size.width.is_auto() {
+                                            st.max_size.width = taffy::Dimension::percent(1.0);
+                                        }
+                                    } else {
+                                        st.size.width = taffy::Dimension::percent(ratio.min(1.0));
+                                    }
                                     let _ = taffy_tree.set_style(taffy_id, st);
                                 }
                             }
@@ -27062,5 +27183,110 @@ mod tests {
         assert_eq!(size("d1"), (56.0, 28.0), "block div 2:1 ratio-only svg");
         assert_eq!(size("f1"), (56.0, 56.0), "flex div ratio-only svg");
         assert_eq!(size("h1"), (80.0, 40.0), "height:100% auto-width ratio-only svg");
+    }
+
+    #[test]
+    fn abspos_calc_inset_resolves_against_containing_block() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; }
+                .cb { position: relative; width: 432px; height: 368px; }
+                #b { position: absolute; top: calc(50% - 28px); left: calc(50% - 28px); width: 56px; height: 56px; }
+                #rb { position: absolute; right: calc(25% - 10px); bottom: calc(25% - 10px); width: 20px; height: 20px; }
+                .small { position: relative; width: 40px; height: 40px; }
+                #neg { position: absolute; top: calc(50% - 28px); left: calc(50% - 28px); width: 56px; height: 56px; }
+                #pa { position: relative; width: 200px; height: 100px; }
+                #pa::after { content: ""; position: absolute; top: calc(50% - 10px); left: calc(50% - 10px); width: 20px; height: 20px; }
+            </style>
+            <div class="cb"><button id="b"></button><div id="rb"></div></div>
+            <div class="small"><div id="neg"></div></div>
+            <div id="pa"></div>"#,
+        );
+        let laid = layout_dom(&tree, (1280.0, 800.0));
+        let rect = |id: &str| laid.rects[&tree.get_element_by_id(id).unwrap()];
+        let b = rect("b");
+        assert_eq!((b.x, b.y, b.width, b.height), (188.0, 156.0, 56.0, 56.0), "b={b:?}");
+        let rb = rect("rb");
+        assert_eq!((rb.x, rb.y), (314.0, 266.0), "rb={rb:?}");
+        let neg = rect("neg");
+        assert_eq!((neg.x, neg.y - 368.0), (-8.0, -8.0), "negative calc inset must not clamp to 0: {neg:?}");
+    }
+
+    #[test]
+    fn native_input_and_select_use_text_baseline_while_checkbox_and_textarea_use_bottom() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; font: 12.8px/14.72px sans-serif; }
+                .row { height: 40px; }
+                .ic { display: inline-block; width: 16px; height: 13px; font-size: 12.8px; line-height: 12.8px; }
+                input.txt { display: inline-block; width: 100px; height: 31px; padding: 0; border: 0; font: 12.8px/14.72px sans-serif; box-sizing: border-box; }
+                input.pad { display: inline-block; width: 100px; height: 31px; padding: 4px 0 8px 0; border: 2px solid #000; font: 12.8px/14.72px sans-serif; box-sizing: border-box; }
+                input.sub { display: inline-block; width: 60px; height: 31px; padding: 0; border: 0; font: 12.8px/14.72px sans-serif; }
+                input.chk { width: 20px; height: 20px; margin: 0; }
+                select.sel { height: 31px; font: 12.8px/14.72px sans-serif; }
+                textarea.ta { height: 40px; font: 12.8px/14.72px sans-serif; padding: 0; border: 0; }
+            </style>
+            <div class="row"><span id="c1" class="ic">x</span><input class="txt" value="Hi"></div>
+            <div class="row"><span id="c2" class="ic">x</span><input class="pad" value="Hi"></div>
+            <div class="row"><span id="c3" class="ic">x</span><input class="sub" type="submit" value="Go"></div>
+            <div class="row"><span id="c4" class="ic">x</span><input class="chk" type="checkbox"></div>
+            <div class="row"><span id="c5" class="ic">x</span><select class="sel"><option>Opt</option></select></div>
+            <div class="row"><span id="c6" class="ic">x</span><textarea class="ta">Hi</textarea></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 300.0));
+        let rel_y = |id: &str, row: f32| laid.rects[&tree.get_element_by_id(id).unwrap()].y - row;
+        for (id, expected, row) in [("c1", 9.0, 0.0), ("c2", 7.0, 40.0), ("c3", 9.1, 80.0), ("c5", 9.5, 160.0)] {
+            let y = rel_y(id, row);
+            assert!(
+                (y - expected).abs() <= 2.5,
+                "{id} icon y={y} expected ~{expected} (Chrome baseline)"
+            );
+        }
+        let chk_y = rel_y("c4", 120.0);
+        let ta_y = rel_y("c6", 200.0);
+        assert!(ta_y > 20.0, "textarea keeps bottom-edge baseline: {ta_y}");
+        assert!(chk_y >= 6.0 && chk_y <= 14.0, "checkbox keeps bottom-edge baseline: {chk_y}");
+    }
+
+    #[test]
+    fn popover_ua_hides_closed_popover_and_shows_when_open_or_overridden() {
+        let tree = parse_html(
+            r#"<!doctype html><style>body { margin: 0; }</style>
+            <div id="p1" popover="manual" style="width:20px;height:20px"></div>
+            <div id="p2" popover="manual" style="display:block;width:20px;height:20px"></div>
+            <dialog id="d1" popover open style="width:20px;height:20px"></dialog>"#,
+        );
+        let laid = layout_dom(&tree, (200.0, 200.0));
+        let p1 = tree.get_element_by_id("p1").unwrap();
+        let p2 = tree.get_element_by_id("p2").unwrap();
+        let d1 = tree.get_element_by_id("d1").unwrap();
+        assert!(!laid.rects.contains_key(&p1) || laid.rects[&p1].width == 0.0, "closed popover hidden");
+        assert_eq!(laid.rects[&p2].width, 20.0, "author display overrides popover UA rule");
+        assert_eq!(laid.rects[&d1].width, 20.0, "open dialog[popover] stays visible");
+
+        tree.update_form_control_state(p1, |c| c.popover_open = true);
+        let laid2 = layout_dom(&tree, (200.0, 200.0));
+        assert_eq!(laid2.rects[&p1].width, 20.0, "open popover becomes visible");
+        assert_eq!(tree.query_selector_all(":popover-open").unwrap(), vec![p1]);
+    }
+
+    #[test]
+    fn stacked_clearing_floats_preserve_exact_flow_percent_with_extra_px() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; }
+                .wrap { width: 907px; }
+                .f { float: left; clear: left; width: 50%; margin-right: 30px; height: 20px; }
+                #dpd { display: inline-block; width: 45%; height: 20px; }
+            </style>
+            <div class="wrap"><div class="f"></div><div class="f"></div><div id="dpd"></div></div>"#,
+        );
+        let laid = layout_dom(&tree, (1000.0, 200.0));
+        let dpd = laid.rects[&tree.get_element_by_id("dpd").unwrap()];
+        assert!(
+            (dpd.width - 907.0 * 0.45).abs() < 1.0,
+            "dpd width should compensate extra_px (expected ~408.15, got {})",
+            dpd.width
+        );
     }
 }

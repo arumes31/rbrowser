@@ -292,7 +292,12 @@ pub trait LeafMeasure<NodeContext> {
 
     /// rbrowser: a measured leaf's first baseline from its content-box top, and its last
     /// baseline's distance from the bottom of its measured text.
-    fn baselines(&mut self, _node_id: NodeId, _node_context: Option<&mut NodeContext>) -> Option<(f32, f32)> {
+    fn baselines(
+        &mut self,
+        _node_id: NodeId,
+        _node_context: Option<&mut NodeContext>,
+        _inner_height: f32,
+    ) -> Option<(f32, f32)> {
         None
     }
 
@@ -422,20 +427,30 @@ where
                     // rbrowser: a measured leaf (shaped text) reports its first baseline, so baseline
                     // alignment uses it instead of the leaf's bottom edge.
                     if has_context && inputs.run_mode == RunMode::PerformLayout {
+                        use crate::util::ResolveOrZero;
+                        let style = &tree.taffy.nodes[node_key].style;
+                        let width = inputs.parent_size.width;
+                        let pad_top = style.padding.top.resolve_or_zero(width, |_, _| 0.0);
+                        let pad_bottom = style.padding.bottom.resolve_or_zero(width, |_, _| 0.0);
+                        let border_top = style.border.top.resolve_or_zero(width, |_, _| 0.0);
+                        let border_bottom = style.border.bottom.resolve_or_zero(width, |_, _| 0.0);
+                        let top = pad_top + border_top;
+                        let inner_height =
+                            (output.size.height - border_top - border_bottom - pad_top - pad_bottom)
+                                .max(0.0);
                         let node_context = tree.taffy.node_context_data.get_mut(node_key);
-                        if let Some((baseline, from_bottom)) = tree.measure_function.baselines(node_id, node_context) {
-                            use crate::util::ResolveOrZero;
-                            let style = &tree.taffy.nodes[node_key].style;
-                            let width = inputs.parent_size.width;
-                            let top = style.padding.top.resolve_or_zero(width, |_, _| 0.0)
-                                + style.border.top.resolve_or_zero(width, |_, _| 0.0);
+                        if let Some((baseline, from_bottom)) =
+                            tree.measure_function.baselines(node_id, node_context, inner_height)
+                        {
                             // The measured text ends at content_size minus the padding, not at the box
                             // bottom: a leaf with a fixed or minimum height keeps its last line at the top.
-                            let text_height = output.content_size.height
-                                - style.padding.top.resolve_or_zero(width, |_, _| 0.0)
-                                - style.padding.bottom.resolve_or_zero(width, |_, _| 0.0);
+                            let text_height = output.content_size.height - pad_top - pad_bottom;
                             output.first_baselines.y = Some(top + baseline);
-                            output.last_baseline = Some((top + text_height - from_bottom).max(top + baseline));
+                            output.last_baseline = Some(if from_bottom.is_finite() {
+                                (top + text_height - from_bottom).max(top + baseline)
+                            } else {
+                                top + baseline
+                            });
                         }
                     }
                     output

@@ -167,6 +167,7 @@ pub mod inline {
     #[derive(Default)]
     pub struct TextEngine {
         controls: Vec<(taffy::Size<f32>, bool)>,
+        extra_calcs: Vec<std::sync::Arc<crate::style::GridCalcExpression>>,
     }
 
     pub(crate) fn text_may_need_emoji_font(_text: &str) -> bool {
@@ -187,7 +188,11 @@ pub mod inline {
         }
 
         pub(crate) fn register_native_control(
-            &mut self, width: f32, height: f32, style: &crate::LayoutStyle,
+            &mut self,
+            width: f32,
+            height: f32,
+            style: &crate::LayoutStyle,
+            _has_text_baseline: bool,
         ) -> usize {
             let index = self.controls.len();
             let zero_min_content = matches!(style.width, crate::Dimension::Percent(_))
@@ -230,6 +235,15 @@ pub mod inline {
             _style: &crate::LayoutStyle,
         ) -> usize {
             0
+        }
+
+        pub(crate) fn retain_calc(
+            &mut self,
+            calc: std::sync::Arc<crate::style::GridCalcExpression>,
+        ) -> taffy::Dimension {
+            let dim = calc.flex_basis_dimension();
+            self.extra_calcs.push(calc);
+            dim
         }
         /// Layout-only builds have no shaper, so no container is ever treated
         /// as a cosmic-text inline formatting context: the word-split path
@@ -1446,6 +1460,9 @@ pub struct LayoutStyle {
     pub inset: [Option<Dimension>; 4], // top, right, bottom, left
     /// Deferred functional inset expressions in top/right/bottom/left order.
     pub inset_expressions: [Option<String>; 4],
+    /// rbrowser: deferred percentage-bearing calc() insets for abspos/relative boxes,
+    /// resolved by Taffy against the final containing block.
+    pub(crate) inset_calc: [Option<std::sync::Arc<crate::style::GridCalcExpression>>; 4],
 
     /// `overflow`/-x/-y other than `visible`: clips this element's descendants
     /// to its border box during paint. This is what makes the ubiquitous
@@ -2806,11 +2823,17 @@ pub(crate) fn to_taffy_style(style: &LayoutStyle) -> Style {
     if let Some(pos) = style.position {
         s.position = pos;
         if !style.position_sticky {
+            let resolve_inset = |i: usize| {
+                style.inset_calc[i]
+                    .as_ref()
+                    .map(|calc| calc.length_percentage_auto())
+                    .unwrap_or_else(|| inset_lpa(style.inset[i]))
+            };
             s.inset = taffy::Rect {
-                top: inset_lpa(style.inset[0]),
-                right: inset_lpa(style.inset[1]),
-                bottom: inset_lpa(style.inset[2]),
-                left: inset_lpa(style.inset[3]),
+                top: resolve_inset(0),
+                right: resolve_inset(1),
+                bottom: resolve_inset(2),
+                left: resolve_inset(3),
             };
         }
     }

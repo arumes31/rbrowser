@@ -32701,4 +32701,39 @@ mod tests {
             })
         );
     }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn popover_show_and_hide_sync_native_popover_open_state() {
+        let mut rt = setup_runtime(
+            r#"<html><body style="margin:0"><div id="p" popover="manual" style="width:20px;height:20px"></div></body></html>"#,
+        );
+        let result = rt
+            .evaluate(
+                r#"(() => {
+                    const p = document.getElementById('p');
+                    const closedDisplay = getComputedStyle(p).display;
+                    const closedMatch = document.querySelector(':popover-open') === null;
+                    p.showPopover();
+                    const openDisplay = getComputedStyle(p).display;
+                    const openMatch = document.querySelector(':popover-open') === p;
+                    p.hidePopover();
+                    const hiddenDisplay = getComputedStyle(p).display;
+                    const hiddenMatch = document.querySelector(':popover-open') === null;
+                    return { closedDisplay, closedMatch, openDisplay, openMatch, hiddenDisplay, hiddenMatch };
+                })()"#,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "closedDisplay": "none",
+                "closedMatch": true,
+                "openDisplay": "block",
+                "openMatch": true,
+                "hiddenDisplay": "none",
+                "hiddenMatch": true,
+            })
+        );
+    }
 }

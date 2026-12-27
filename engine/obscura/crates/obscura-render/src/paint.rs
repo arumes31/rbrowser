@@ -11147,10 +11147,16 @@ fn paint_positioned_pseudo(
         crate::Dimension::Percent(value) => Some(value * basis),
         _ => None,
     };
-    let top = style.inset[0].and_then(|value| resolve(value, containing_block.height));
-    let right = style.inset[1].and_then(|value| resolve(value, containing_block.width));
-    let bottom = style.inset[2].and_then(|value| resolve(value, containing_block.height));
-    let left = style.inset[3].and_then(|value| resolve(value, containing_block.width));
+    let resolve_inset = |index: usize, basis: f32| {
+        if let Some(calc) = &style.inset_calc[index] {
+            return Some(calc.resolve(basis));
+        }
+        style.inset[index].and_then(|value| resolve(value, basis))
+    };
+    let top = resolve_inset(0, containing_block.height);
+    let right = resolve_inset(1, containing_block.width);
+    let bottom = resolve_inset(2, containing_block.height);
+    let left = resolve_inset(3, containing_block.width);
     // Generated text supplies the shrink-to-fit dimensions of an absolutely
     // positioned pseudo whose width and/or height is auto. Tailwind's code
     // gutters use exactly this shape (`width` plus auto height); requiring two
@@ -23660,5 +23666,21 @@ mod tests {
         assert!(bg.red() > 240 && bg.green() > 170 && bg.blue() < 120, "background must remain: {bg:?}");
         assert_eq!(dark_pixels(0, 28, 40, 70), 0, "positive text-indent must leave leading region blank");
         assert!(dark_pixels(30, 80, 40, 70) > 5, "positive text-indent text must paint past indent");
+    }
+
+    #[test]
+    fn abspos_after_pseudo_calc_inset_paints_at_containing_block_center() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; background: #fff; }
+                #pa { position: relative; width: 200px; height: 100px; background: #eee; }
+                #pa::after { content: ""; position: absolute; top: calc(50% - 10px); left: calc(50% - 10px); width: 20px; height: 20px; background: #ff0000; }
+            </style><div id="pa"></div>"#,
+        );
+        let pixmap = paint_dom(&tree, (600.0, 400.0), None).expect("pixmap");
+        let center = pixmap.pixel(100, 50).expect("center");
+        assert!(center.red() > 200 && center.green() < 40 && center.blue() < 40, "expected red ::after at (100,50), got {center:?}");
+        let corner = pixmap.pixel(85, 50).expect("outside left");
+        assert!(corner.green() > 200, "expected grey background outside ::after at (85,50), got {corner:?}");
     }
 }

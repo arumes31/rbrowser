@@ -920,10 +920,21 @@ impl taffy::tree::LeafMeasure<usize> for &mut TextMeasure<'_> {
         context.map_or(taffy::Size::ZERO, |idx| self.0.measure_taffy(*idx, known, available))
     }
 
-    // rbrowser: shaped text has its first baseline at the first layout run; replaced content has none.
-    fn baselines(&mut self, _: taffy::NodeId, context: Option<&mut usize>) -> Option<(f32, f32)> {
+    // rbrowser: shaped text reports its first/last layout run; single-line text native
+    // controls synthesize their baseline from the control's centered font box metrics.
+    fn baselines(
+        &mut self,
+        _: taffy::NodeId,
+        context: Option<&mut usize>,
+        inner_height: f32,
+    ) -> Option<(f32, f32)> {
         let idx = *context?;
-        if idx & REPLACED_CONTEXT_BIT != 0 { return None; }
+        if idx & REPLACED_CONTEXT_BIT != 0 {
+            let replaced = self.0.replaced.get(idx & !REPLACED_CONTEXT_BIT)?;
+            let (ascent, box_height) = replaced.control_text_metrics?;
+            let baseline = ((inner_height - box_height) / 2.0 + ascent).max(0.0);
+            return Some((baseline, f32::INFINITY));
+        }
         let buffer = &self.0.items.get(idx)?.buffer;
         let first = buffer.layout_runs().next()?.line_y;
         // The buffer may still hold the lines of a measure at another width, so the last line is
@@ -1070,6 +1081,7 @@ pub struct TextEngine {
     shape_template_hits: usize,
     items: Vec<InlineItem>,
     replaced: Vec<ReplacedItem>,
+    extra_calcs: Vec<Arc<crate::style::GridCalcExpression>>,
 }
 
 // Repeated labels, table cells, and list/card rows are common, and building
@@ -1289,6 +1301,8 @@ struct ReplacedItem {
     /// inline size contains a percentage. The natural size still participates
     /// in max-content sizing and in the final definite layout.
     zero_inline_min_content: bool,
+    /// (ascent, box_height) for single-line text native controls (`<input>`/`<select>`).
+    control_text_metrics: Option<(f32, f32)>,
 }
 
 impl ReplacedItem {
@@ -1346,6 +1360,7 @@ impl ReplacedItem {
                 || matches!(style.max_width, Dimension::Percent(_))
                 || expression_has_percentage(0)
                 || expression_has_percentage(4),
+            control_text_metrics: None,
         }
     }
 
@@ -1535,6 +1550,7 @@ impl TextEngine {
             shape_template_hits: 0,
             items: Vec::new(),
             replaced: Vec::new(),
+            extra_calcs: Vec::new(),
         }
     }
 
@@ -2306,13 +2322,30 @@ impl TextEngine {
     }
 
     pub(crate) fn register_native_control(
-        &mut self, width: f32, height: f32, style: &LayoutStyle,
+        &mut self,
+        width: f32,
+        height: f32,
+        style: &LayoutStyle,
+        has_text_baseline: bool,
     ) -> usize {
         let mut item = ReplacedItem::from_style(width, height, style);
         item.independent_axes = true;
+        if has_text_baseline {
+            let (ascent, descent) = self.inline_font_box_metrics(style);
+            item.control_text_metrics = Some((ascent, ascent + descent));
+        }
         let index = self.replaced.len();
         self.replaced.push(item);
         REPLACED_CONTEXT_BIT | index
+    }
+
+    pub(crate) fn retain_calc(
+        &mut self,
+        calc: Arc<crate::style::GridCalcExpression>,
+    ) -> taffy::Dimension {
+        let dim = calc.flex_basis_dimension();
+        self.extra_calcs.push(calc);
+        dim
     }
 
     pub(crate) fn register_replaced_intrinsic(
