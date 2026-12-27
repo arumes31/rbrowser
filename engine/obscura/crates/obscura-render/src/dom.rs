@@ -9432,7 +9432,8 @@ fn resolve_grid_areas(
 ) {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
-        for cid in tree.children(id) {
+        // rbrowser: traverse shadow trees and slotted children so grids inside shadow roots resolve grid-template-areas and named lines.
+        for cid in rendered_children(tree, id) {
             stack.push(cid);
         }
         let (areas, col_lines, row_lines) = match styles.get(&id) {
@@ -26572,5 +26573,49 @@ mod tests {
             "inner pct image inside abspos collapsed: {:?}",
             rect("inner_img")
         );
+    }
+
+    #[test]
+    fn grid_template_areas_resolve_inside_shadow_root() {
+        let tree = parse_html(
+            r#"<!doctype html><body style="margin:0">
+               <div id="host" style="display:block;width:320px"></div>
+               <div id="source">
+                 <style>
+                   .grid {
+                     display: grid;
+                     grid-template-areas: "pong note" "pong no";
+                     grid-template-columns: 200px 120px;
+                   }
+                   .inner { display: contents; }
+                   .pong { grid-area: pong; height: 60px; }
+                   .note { grid-area: note; height: 20px; }
+                   .no { grid-area: no; height: 20px; }
+                 </style>
+                 <div class="grid">
+                   <div class="inner">
+                     <div id="pong" class="pong"></div>
+                     <div id="note" class="note"></div>
+                   </div>
+                   <div id="no" class="no"></div>
+                 </div>
+               </div>
+               </body>"#,
+        );
+        let host = tree.get_element_by_id("host").unwrap();
+        let source = tree.get_element_by_id("source").unwrap();
+        let pong = tree.get_element_by_id("pong").unwrap();
+        let note = tree.get_element_by_id("note").unwrap();
+        let no = tree.get_element_by_id("no").unwrap();
+        attach_programmatic_shadow(&tree, host, source);
+
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let pr = laid.rects[&pong];
+        let nr = laid.rects[&note];
+        let nor = laid.rects[&no];
+        assert!(pr.width >= 199.5 && pr.height >= 39.5, "pong={pr:?}");
+        assert!((nor.x - nr.x).abs() < 0.5, "note={nr:?} no={nor:?}");
+        assert!(nor.x >= 199.5, "no not in col 2: no={nor:?}");
+        assert!(nor.y >= nr.y + nr.height - 0.5, "no not below note: note={nr:?} no={nor:?}");
     }
 }

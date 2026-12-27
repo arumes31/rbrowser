@@ -998,3 +998,8 @@ Every change is marked with an `rbrowser:` comment.
   `Search / Sign in / Sign up` off-screen (`hdrW: [1280, 1705]`). Skipping those nodes and
   stopping the ancestor walk there keeps outer flex items unaffected while still deferring
   flex rows inside an abspos subtree.
+- **Named grid areas resolve inside shadow roots** (`obscura-render/src/dom.rs:9435`
+  `resolve_grid_areas`): walking `tree.children(id)` skipped shadow trees and slotted
+  children, so grids inside shadow roots never resolved `grid-template-areas` or named grid
+  lines (on MDN's top ad banner, `mdn-placement-no` fell into row 2 column 1 at `x=48` instead
+  of column 3 under `AD`). Using `rendered_children(tree, id)` fixes shadow grids.
