@@ -7298,6 +7298,36 @@ fn layout_dom_once(
                     pseudo.max_width = pseudo.max_width.resolve(pseudo_em, root_fs, vw, vh);
                     pseudo.max_height = pseudo.max_height.resolve(pseudo_em, root_fs, vw, vh);
                     for index in 0..4 {
+                        // rbrowser: resolve functional padding/margin calc() expressions on pseudo-elements
+                        // (e.g. MDN sidebar summary::before margin-left: var(--ml)), mirroring normal elements.
+                        if let Some(expression) = pseudo.padding_expressions[index].as_deref() {
+                            if let Some(percent) =
+                                crate::style::functional_percentage_factor(expression)
+                            {
+                                pseudo.padding_percent[index] = Some(percent.max(0.0));
+                            } else if let Some(px) = crate::style::resolve_contextual_length(
+                                expression, pseudo_em, root_fs, vw, vh, cb_w,
+                            ) {
+                                match index {
+                                    0 => pseudo.padding.top = px.max(0.0),
+                                    1 => pseudo.padding.right = px.max(0.0),
+                                    2 => pseudo.padding.bottom = px.max(0.0),
+                                    _ => pseudo.padding.left = px.max(0.0),
+                                }
+                            }
+                        }
+                        if let Some(expression) = pseudo.margin_expressions[index].as_deref() {
+                            if let Some(px) = crate::style::resolve_contextual_length(
+                                expression, pseudo_em, root_fs, vw, vh, cb_w,
+                            ) {
+                                match index {
+                                    0 => pseudo.margin.top = px,
+                                    1 => pseudo.margin.right = px,
+                                    2 => pseudo.margin.bottom = px,
+                                    _ => pseudo.margin.left = px,
+                                }
+                            }
+                        }
                         if let Some(relative) = pseudo.padding_relative[index] {
                             if let crate::Dimension::Px(px) =
                                 relative.resolve(pseudo_em, root_fs, vw, vh)
@@ -26688,5 +26718,48 @@ mod tests {
         let outer3 = rect("outer3");
         let inner3 = rect("inner3");
         assert!(outer3.width < 95.0, "outer3 did not wrap inner3 using margin-adjusted width: outer3={outer3:?} inner3={inner3:?}");
+    }
+
+    #[test]
+    fn pseudo_element_own_custom_properties_resolve_chained_vars_and_calc() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+               body { margin: 0; font-size: 16px; }
+               .sidebar { --indent: 1rem; --crop: 0.2; --gap: 0.15; }
+               .sidebar summary { display: flex; align-items: center; }
+               .sidebar summary:before {
+                 --ml: calc(var(--indent) * var(--crop) * -1);
+                 --mr: calc(var(--indent) * var(--gap));
+                 --wh: calc(var(--indent) - var(--mr) - var(--ml));
+                 content: "";
+                 display: inline-block;
+                 flex-shrink: 0;
+                 width: var(--wh);
+                 height: var(--wh);
+                 margin-left: var(--ml);
+                 margin-right: var(--mr);
+                 background-color: currentcolor;
+               }
+               </style>
+               <div class="sidebar">
+                 <details><summary id="sum"><span id="lbl">Modules</span></summary></details>
+               </div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 200.0));
+        let sum = tree.get_element_by_id("sum").unwrap();
+        let lbl = tree.get_element_by_id("lbl").unwrap();
+        let before = laid.styles[&sum].before_pseudo.as_ref().expect("before_pseudo");
+        match before.width {
+            crate::Dimension::Px(w) => assert!((w - 16.8).abs() < 0.2, "width={w}"),
+            other => panic!("expected Px width, got {other:?}"),
+        }
+        match before.height {
+            crate::Dimension::Px(h) => assert!((h - 16.8).abs() < 0.2, "height={h}"),
+            other => panic!("expected Px height, got {other:?}"),
+        }
+        assert!((before.margin.left - (-3.2)).abs() < 0.2, "ml={}", before.margin.left);
+        assert!((before.margin.right - 2.4).abs() < 0.2, "mr={}", before.margin.right);
+        let lr = laid.rects[&lbl];
+        assert!(lr.x >= 15.0, "label was not shifted by ::before: {lr:?}");
     }
 }

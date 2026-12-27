@@ -1011,3 +1011,11 @@ Every change is marked with an `rbrowser:` comment.
   ad banner, `a.placement-note` shrank from `12px` content to `8px` (`18×32`), wrapping `"AD"`
   vertically as `"A\nD"`. `compute_block_layout` now subtracts its own `raw_margin_x` once,
   matching `leaf` and `flexbox`.
+- **Own custom properties and `calc()` margins/padding on pseudo-elements**
+  (`obscura-render/src/css.rs:4779` `pseudo_styles_internal`, `dom.rs:7300` `settle_pseudo`):
+  `pseudo_styles_internal` previously substituted `var()` only from the host element's map,
+  dropping custom properties declared on `::before`/`::after` rules themselves (such as MDN
+  sidebar `summary::before`'s `--calc-width-height`, `--calc-margin-left`, and
+  `--calc-margin-right`). It now cascades matched pseudo custom properties and resolves chained
+  `var()` values before applying declarations, and `settle_pseudo` now resolves
+  `padding_expressions` and `margin_expressions` like normal elements.

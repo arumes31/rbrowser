@@ -4774,14 +4774,112 @@ impl Stylesheet {
                 style.color = Some([117, 117, 117, 255]);
             }
             let inherited_color_scheme_dark = host_style.color_scheme_dark;
+            // rbrowser: pseudo-elements can declare their own custom properties (e.g. MDN sidebar
+            // summary::before --calc-width-height) before substituting var() in their declarations.
+            let has_own_custom = normal_matched
+                .iter()
+                .any(|&(_, _, i)| rules.rules[i].normal_flags.has_custom_properties)
+                || important_matched
+                    .iter()
+                    .any(|&(_, _, i)| rules.rules[i].important_flags.has_custom_properties);
+            let pseudo_props = has_own_custom.then(|| {
+                let mut resolved_props = props.clone();
+                let mut own_names = std::collections::HashSet::new();
+                for decls in normal_matched
+                    .iter()
+                    .map(|&(_, _, i)| &rules.rules[i].normal_decls)
+                    .chain(
+                        important_matched
+                            .iter()
+                            .map(|&(_, _, i)| &rules.rules[i].important_decls),
+                    )
+                {
+                    for (k, v) in custom_declarations(decls) {
+                        let (k, v) = (k.to_string(), v.to_string());
+                        own_names.insert(k.clone());
+                        let registration = self.registered_custom_properties.get(&k);
+                        let set_initial = |map: &mut HashMap<String, String>| {
+                            if let Some(initial) =
+                                registration.and_then(|entry| entry.initial_value.as_ref())
+                            {
+                                map.insert(k.clone(), initial.clone());
+                            } else {
+                                map.remove(&k);
+                            }
+                        };
+                        let inherit = |map: &mut HashMap<String, String>| {
+                            if let Some(inherited) = props.get(&k) {
+                                map.insert(k.clone(), inherited.clone());
+                            } else if let Some(initial) =
+                                registration.and_then(|entry| entry.initial_value.as_ref())
+                            {
+                                map.insert(k.clone(), initial.clone());
+                            } else {
+                                map.remove(&k);
+                            }
+                        };
+                        match v.trim().to_ascii_lowercase().as_str() {
+                            "initial" => set_initial(&mut resolved_props),
+                            "inherit" => inherit(&mut resolved_props),
+                            "unset" | "revert" | "revert-layer"
+                                if registration.is_some_and(|entry| !entry.inherits) =>
+                            {
+                                set_initial(&mut resolved_props);
+                            }
+                            "unset" | "revert" | "revert-layer" => inherit(&mut resolved_props),
+                            _ => {
+                                let valid = registration.is_none_or(|entry| {
+                                    substitute_var_value(&v, &resolved_props, 0)
+                                        .is_some_and(|value| registered_value_matches(entry, &value))
+                                });
+                                if valid {
+                                    resolved_props.insert(k, v);
+                                } else {
+                                    set_initial(&mut resolved_props);
+                                }
+                            }
+                        }
+                    }
+                }
+                if own_names.iter().any(|name| {
+                    resolved_props
+                        .get(name)
+                        .is_some_and(|value| value.contains("var("))
+                }) {
+                    let computed: Vec<(String, Option<String>)> = own_names
+                        .into_iter()
+                        .filter_map(|name| {
+                            let value = resolved_props.get(&name)?;
+                            let computed =
+                                substitute_var_value(value, &resolved_props, 0).or_else(|| {
+                                    self.registered_custom_properties
+                                        .get(&name)
+                                        .and_then(|entry| entry.initial_value.clone())
+                                });
+                            Some((name, computed))
+                        })
+                        .collect();
+                    for (name, value) in computed {
+                        match value {
+                            Some(value) => resolved_props.insert(name, value),
+                            None => resolved_props.remove(&name),
+                        };
+                    }
+                }
+                resolved_props
+            });
+            let effective_props = pseudo_props.as_ref().unwrap_or(props);
             let mut generated_content = None;
             for &(_, _, index) in &normal_matched {
                 let rule = &rules.rules[index];
                 if !rule.normal_flags.has_color_scheme {
                     continue;
                 }
-                let expanded =
-                    substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
+                let expanded = substitute_declarations(
+                    &rule.normal_decls,
+                    effective_props,
+                    rule.normal_flags.has_var,
+                );
                 crate::style::apply_color_scheme_declarations_from(
                     &mut style,
                     &expanded,
@@ -4795,7 +4893,7 @@ impl Stylesheet {
                 }
                 let expanded = substitute_declarations(
                     &rule.important_decls,
-                    props,
+                    effective_props,
                     rule.important_flags.has_var,
                 );
                 crate::style::apply_color_scheme_declarations_from(
@@ -4806,8 +4904,11 @@ impl Stylesheet {
             }
             for &(_, _, index) in &normal_matched {
                 let rule = &rules.rules[index];
-                let expanded =
-                    substitute_declarations(&rule.normal_decls, props, rule.normal_flags.has_var);
+                let expanded = substitute_declarations(
+                    &rule.normal_decls,
+                    effective_props,
+                    rule.normal_flags.has_var,
+                );
                 crate::style::apply_declarations_with_locked_color_scheme(&mut style, &expanded);
                 if let Some(value) = extract_content(&expanded, tree, nid) {
                     generated_content = value;
@@ -4817,7 +4918,7 @@ impl Stylesheet {
                 let rule = &rules.rules[index];
                 let expanded = substitute_declarations(
                     &rule.important_decls,
-                    props,
+                    effective_props,
                     rule.important_flags.has_var,
                 );
                 crate::style::apply_declarations_with_locked_color_scheme(&mut style, &expanded);
