@@ -6450,7 +6450,26 @@ fn paint_laid_dom_scrolled(
             let has_value = value.is_some_and(|v| !v.is_empty())
                 || (name.local.as_ref() == "textarea" && !tree.text_content(nid).is_empty());
             let single_line = name.local.as_ref() == "input";
-            let text_x = rect.x + style.padding.left + style.border.left;
+            let content_width = (rect.width
+                - style.border.left
+                - style.border.right
+                - if single_line {
+                    style.padding.left + style.padding.right
+                } else {
+                    0.0
+                })
+            .max(0.0);
+            // rbrowser: honor text-indent on native input/textarea labels so negative
+            // sprite-replacement indents (e.g. text-indent: -1000px on submit buttons)
+            // shift outside text_clip instead of painting over background icons.
+            let text_indent = match style.text_indent {
+                Some(crate::Dimension::Px(px)) if px.is_finite() => px,
+                Some(crate::Dimension::Percent(fraction)) if fraction.is_finite() => {
+                    content_width * fraction
+                }
+                _ => 0.0,
+            };
+            let text_x = rect.x + style.padding.left + style.border.left + text_indent;
             // Single-line editors clip horizontally to the content box, but
             // glyph ink may use the vertical padding. Textareas use the
             // padding box on both axes. Preserve the ancestor overflow clip.
@@ -23611,5 +23630,35 @@ mod tests {
             }
         }
         assert!(red_pixels >= 100, "expected red content:url() SVG pixels, got {red_pixels}");
+    }
+
+    #[test]
+    fn input_submit_negative_text_indent_clips_label_without_hiding_background() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; background: #fff; }
+                input { display: block; border: 0; padding: 0; font-size: 16px; }
+            </style>
+            <input id="go" type="submit" value="Go" style="width:45px;height:40px;background:#febd69;color:#000;text-indent:-1000px">
+            <input id="ind" type="text" value="Hi" style="width:80px;height:30px;background:#fff;color:#000;text-indent:30px">"#,
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (100.0, 80.0), None, &mut resources).unwrap();
+        let pixmap = paint_prepared(&tree, &mut prepared, &mut resources, (0.0, 0.0)).unwrap();
+
+        let dark_pixels = |x0: u32, x1: u32, y0: u32, y1: u32| {
+            (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let p = pixmap.pixel(x, y).unwrap();
+                    p.red() < 120 && p.green() < 120 && p.blue() < 120
+                })
+                .count()
+        };
+        assert_eq!(dark_pixels(0, 45, 0, 40), 0, "negative text-indent submit label must not paint");
+        let bg = pixmap.pixel(20, 20).unwrap();
+        assert!(bg.red() > 240 && bg.green() > 170 && bg.blue() < 120, "background must remain: {bg:?}");
+        assert_eq!(dark_pixels(0, 28, 40, 70), 0, "positive text-indent must leave leading region blank");
+        assert!(dark_pixels(30, 80, 40, 70) > 5, "positive text-indent text must paint past indent");
     }
 }

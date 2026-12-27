@@ -2337,10 +2337,13 @@ impl TextEngine {
     ) -> taffy::Size<f32> {
         if idx & REPLACED_CONTEXT_BIT != 0 {
             let replaced = self.replaced[idx & !REPLACED_CONTEXT_BIT];
+            // rbrowser: when height is already known (e.g. width:auto; height:100%),
+            // let preferred_ratio transfer height instead of stretching width.
             let stretch_width = (replaced.ratio_only
                 && replaced.preferred_width.is_none()
                 && replaced.preferred_height.is_none()
-                && known.width.is_none())
+                && known.width.is_none()
+                && known.height.is_none())
             .then(|| {
                 match available.width {
                     taffy::AvailableSpace::Definite(width) => Some(width.max(0.0)),

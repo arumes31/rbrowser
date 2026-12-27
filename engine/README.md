@@ -1073,3 +1073,15 @@ Every change is marked with an `rbrowser:` comment.
   `loading`, `scrolling`, `marginWidth`, `marginHeight`, `align`, and `longDesc` (fixing
   IMDb's `TypeError: Cannot read properties of undefined (reading 'includes')` in
   `rsbm2A7Ftq8Ff7t.js`).
+- **Ratio-only inline `<svg viewBox>` sizing and native input `text-indent`**
+  (`obscura-render/src/dom.rs`, `inline.rs` `measure_taffy`, `paint.rs`):
+  auto/auto inline `<svg>` elements with a `viewBox` (no natural pixel dimensions) now
+  register via `register_replaced_intrinsic` with `ratio_only_available_width` from their
+  containing block instead of falling back to `300x(300/ratio)` (which blew up The
+  Guardian's `BUTTON.play-pause-icon` SVG from `56x56` to `300x300` and overflowed the
+  page to `sw: 1395`). `measure_taffy` also guards `stretch_width` with
+  `known.height.is_none()` so definite-height `width: auto` boxes still transfer ratio
+  from height. `paint.rs` now applies `style.text_indent` when painting single-line
+  `<input>` / `<textarea>` labels so negative sprite-replacement indents (Amazon's
+  `#nav-search-submit-button` `"Go"` with `text-indent: -1000px`) clip cleanly outside
+  the control instead of painting over background icons.

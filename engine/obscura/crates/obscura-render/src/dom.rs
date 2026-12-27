@@ -7935,6 +7935,36 @@ fn layout_dom_once(
             }
         }
 
+        // rbrowser: inline <svg viewBox="..."> with auto/auto dimensions is a
+        // ratio-only replaced box; resolve its containing-block content width so
+        // inline/block layout sizes it to the container instead of 300x(300/ratio).
+        let svg_ratio_only_widths: Vec<(NodeId, f32)> = styles
+            .iter()
+            .filter_map(|(&nid, style)| {
+                let is_svg = tree.borrow_node(nid).is_some_and(|node| {
+                    node.as_element()
+                        .is_some_and(|el| el.local.as_ref() == "svg")
+                });
+                (is_svg
+                    && style.replaced_intrinsic.is_none()
+                    && style.width == crate::Dimension::Auto
+                    && style.height == crate::Dimension::Auto
+                    && style
+                        .aspect_ratio
+                        .is_some_and(|ratio| ratio.is_finite() && ratio > 0.0))
+                .then(|| {
+                    reliable_ratio_only_available_width(tree, nid, &styles, initial_cb_width)
+                        .map(|width| (nid, width))
+                })
+                .flatten()
+            })
+            .collect();
+        for (nid, width) in svg_ratio_only_widths {
+            if let Some(style) = styles.get_mut(&nid) {
+                style.ratio_only_available_width = Some(width);
+            }
+        }
+
         let deferred_cyclic_inline_sizes =
             defer_cyclic_flex_inline_sizes(tree, &mut styles, root_fs, vw, vh);
 
@@ -14732,13 +14762,17 @@ fn build(
                 taffy_style.min_size.width = taffy::Dimension::length(0.0);
                 taffy_style.justify_self = Some(taffy::AlignSelf::STRETCH);
             }
-            // A viewBox supplies a ratio but no intrinsic dimensions. The
-            // 300px default inline size is CSS Images' default object size;
-            // the ratio supplies the corresponding block size. Definite CSS
-            // axes still arrive through `known` and override this fallback.
-            let width = 300.0;
-            let height = width / ratio;
-            let context = engine.register_replaced(width, height, style);
+            // rbrowser: a viewBox supplies an intrinsic ratio without natural pixel
+            // dimensions; register as ratio-only so auto/auto SVGs use their
+            // containing-block width rather than overflowing at 300px.
+            let context = engine.register_replaced_intrinsic(
+                crate::ReplacedIntrinsic {
+                    width: None,
+                    height: None,
+                    ratio: Some(ratio),
+                },
+                style,
+            );
             let leaf = taffy_tree
                 .new_leaf_with_context(taffy_style, context)
                 .ok()?;
@@ -27003,5 +27037,30 @@ mod tests {
             ((auto_lbl.y - auto_btn_r.y) - (exp_lbl.y - exp_btn_r.y)).abs() < 1.0,
             "intrinsic SVG label offset must match explicit 18x18 sibling: auto={auto_lbl:?} (btn={auto_btn_r:?}) exp={exp_lbl:?} (btn={exp_btn_r:?})"
         );
+    }
+
+    #[test]
+    fn inline_ratio_only_svg_sizes_from_containing_block_width() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; }
+                button { padding: 0; border: 0; width: 56px; height: 56px; }
+            </style>
+            <button style="display:block"><svg id="b1" viewBox="-3 -3 30 30"></svg></button>
+            <button style="display:inline-block"><svg id="b2" viewBox="-3 -3 30 30"></svg></button>
+            <div style="width:56px"><svg id="d1" viewBox="0 0 60 30"></svg></div>
+            <div style="display:flex;width:56px;height:56px"><svg id="f1" viewBox="-3 -3 30 30"></svg></div>
+            <div style="width:200px;height:40px"><svg id="h1" viewBox="0 0 60 30" style="display:block;width:auto;height:100%"></svg></div>"#,
+        );
+        let laid = layout_dom(&tree, (400.0, 400.0));
+        let size = |id: &str| {
+            let r = laid.rects[&tree.get_element_by_id(id).unwrap()];
+            (r.width, r.height)
+        };
+        assert_eq!(size("b1"), (56.0, 56.0), "block button ratio-only svg");
+        assert_eq!(size("b2"), (56.0, 56.0), "inline-block button ratio-only svg");
+        assert_eq!(size("d1"), (56.0, 28.0), "block div 2:1 ratio-only svg");
+        assert_eq!(size("f1"), (56.0, 56.0), "flex div ratio-only svg");
+        assert_eq!(size("h1"), (80.0, 40.0), "height:100% auto-width ratio-only svg");
     }
 }
