@@ -10774,6 +10774,122 @@ fn split_background_size_components(value: &str) -> Vec<&str> {
     components
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_pseudo_box_with_effects(
+    pixmap: &mut Pixmap,
+    rect: crate::Rect,
+    style: &crate::LayoutStyle,
+    clip: Option<crate::Rect>,
+    ancestor_clip_mask: Option<&tiny_skia::Mask>,
+    viewport: (f32, f32),
+    root_font_size: f32,
+    raster_scale: f32,
+    draw: impl FnOnce(&mut Pixmap, crate::Rect, crate::Rect, Option<&tiny_skia::Mask>, f32),
+) {
+    let own_opacity = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    if own_opacity <= 0.0 {
+        return;
+    }
+    let transform = if has_authored_transform(style) {
+        crate::dom::resolved_transform_matrix(style, &rect, root_font_size, viewport)
+    } else {
+        crate::Affine2::IDENTITY
+    };
+    let (base_rect, layer_transform) = if transform.is_translation() {
+        let shifted = crate::Rect {
+            x: rect.x + transform.e,
+            y: rect.y + transform.f,
+            width: rect.width,
+            height: rect.height,
+        };
+        let ink = non_text_ink_bounds(&shifted, style);
+        let Some(visible_ink) = clip.map_or(Some(ink), |c| ink.intersect(&c)) else {
+            return;
+        };
+        if !rect_intersects_paint_surface(&visible_ink, pixmap, raster_scale) {
+            return;
+        }
+        if own_opacity >= 1.0 {
+            let draw_visible = clip
+                .and_then(|c| shifted.intersect(&c))
+                .unwrap_or(visible_ink);
+            draw(pixmap, shifted, draw_visible, ancestor_clip_mask, raster_scale);
+            return;
+        }
+        (shifted, crate::Affine2::IDENTITY)
+    } else {
+        if transform.inverse().is_none() {
+            return;
+        }
+        let ink = non_text_ink_bounds(&rect, style);
+        let mapped_ink = transform.map_rect(ink);
+        let Some(visible_ink) = clip.map_or(Some(mapped_ink), |c| mapped_ink.intersect(&c)) else {
+            return;
+        };
+        if !rect_intersects_paint_surface(&visible_ink, pixmap, raster_scale) {
+            return;
+        }
+        (rect, transform)
+    };
+    let scale = if raster_scale.is_finite() && raster_scale > 0.0 {
+        raster_scale
+    } else {
+        1.0
+    };
+    let ink = non_text_ink_bounds(&base_rect, style);
+    let left = (ink.x - 2.0).floor();
+    let top = (ink.y - 2.0).floor();
+    let right = (ink.x + ink.width + 2.0).ceil();
+    let bottom = (ink.y + ink.height + 2.0).ceil();
+    let layer_width = ((right - left) * scale).ceil().max(1.0) as u32;
+    let layer_height = ((bottom - top) * scale).ceil().max(1.0) as u32;
+    if layer_width > MAX_CAPTURE_DIMENSION
+        || layer_height > MAX_CAPTURE_DIMENSION
+        || u64::from(layer_width).saturating_mul(u64::from(layer_height)) > MAX_CAPTURE_PIXELS
+    {
+        return;
+    }
+    let Some(mut layer) = Pixmap::new(layer_width, layer_height) else {
+        return;
+    };
+    let local_rect = crate::Rect {
+        x: base_rect.x - left,
+        y: base_rect.y - top,
+        width: base_rect.width,
+        height: base_rect.height,
+    };
+    draw(&mut layer, local_rect, local_rect, None, scale);
+    let composite = crate::Affine2::scale(scale, scale)
+        .then(layer_transform)
+        .then(crate::Affine2::translate(left, top))
+        .then(crate::Affine2::scale(1.0 / scale, 1.0 / scale));
+    let composite = Transform::from_row(
+        composite.a,
+        composite.b,
+        composite.c,
+        composite.d,
+        composite.e,
+        composite.f,
+    );
+    let quality = if layer_transform.is_translation() {
+        FilterQuality::Nearest
+    } else {
+        FilterQuality::Bilinear
+    };
+    pixmap.draw_pixmap(
+        0,
+        0,
+        layer.as_ref(),
+        &tiny_skia::PixmapPaint {
+            opacity: own_opacity,
+            quality,
+            ..tiny_skia::PixmapPaint::default()
+        },
+        composite,
+        ancestor_clip_mask,
+    );
+}
+
 fn paint_in_flow_generated_box(
     pixmap: &mut Pixmap,
     generated: &crate::dom::GeneratedBox,
@@ -10808,22 +10924,6 @@ fn paint_in_flow_generated_box(
     let clip = overflow_clip
         .as_ref()
         .map(|clip| clip.viewport_rect(scroll_state.surface_extent.unwrap_or(viewport)));
-    let visible = match clip {
-        Some(clip) => rect.intersect(&clip),
-        None => Some(rect),
-    };
-    let Some(visible) = visible else { return };
-    if visible.width <= 0.0 || visible.height <= 0.0 {
-        return;
-    }
-    let ink = non_text_ink_bounds(&rect, style);
-    let visible_ink = match clip {
-        Some(clip) => ink.intersect(&clip),
-        None => Some(ink),
-    };
-    if !visible_ink.is_some_and(|ink| rect_intersects_paint_surface(&ink, pixmap, raster_scale)) {
-        return;
-    }
     let ancestor_clip_mask = overflow_clip.as_ref().and_then(|clip| {
         overflow_clip_mask(
             pixmap.width(),
@@ -10833,200 +10933,214 @@ fn paint_in_flow_generated_box(
         )
     });
 
-    if let Some(shadow) = style.box_shadow {
-        paint_box_shadow(
-            pixmap,
-            &shadow,
-            &rect,
-            style.border_model.radii,
-            ancestor_clip_mask.as_ref(),
-        );
-    }
-    let radius = style.border_model.radii.resolve(rect.width, rect.height);
-    let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
-        polygon_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            polygon,
-            &rect,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-        )
-    });
-    let background = background_geometry(&rect, style);
-    let background_path = background_clip_path(background);
-    let element_clip_mask =
-        background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
-    let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
-        if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-            paint.anti_alias = !background.clip_radii.is_zero();
-            pixmap.fill_path(
-                path,
-                &paint,
-                FillRule::Winding,
-                raster_transform(raster_scale),
-                background_mask.as_ref(),
-            );
-        }
-        if !style.background_gradient_layers.is_empty() {
-            if let Some(path) = background_path.as_ref() {
-                paint_background_gradient_layers(
-                    pixmap,
-                    path,
-                    &background.origin_rect,
-                    &background.clip_rect,
-                    background.clip_radii,
-                    style,
+    paint_pseudo_box_with_effects(
+        pixmap,
+        rect,
+        style,
+        clip,
+        ancestor_clip_mask.as_ref(),
+        viewport,
+        root_font_size,
+        raster_scale,
+        |target_pixmap, draw_rect, draw_visible, outer_clip_mask, target_scale| {
+            if let Some(shadow) = style.box_shadow {
+                paint_box_shadow(
+                    target_pixmap,
+                    &shadow,
+                    &draw_rect,
+                    style.border_model.radii,
+                    outer_clip_mask,
+                );
+            }
+            let radius = style.border_model.radii.resolve(draw_rect.width, draw_rect.height);
+            let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
+                polygon_clip_mask(
+                    target_pixmap.width(),
+                    target_pixmap.height(),
+                    polygon,
+                    &draw_rect,
+                    style.font_size.unwrap_or(16.0),
                     root_font_size,
                     viewport,
-                    background_mask.as_ref(),
-                    raster_scale,
-                );
-            }
-        } else {
-            if let Some((center, stops)) = &style.background_radial_gradient {
-                if let Some(path) = background_path.as_ref() {
-                    paint_radial_gradient(
-                        pixmap,
+                )
+            });
+            let background = background_geometry(&draw_rect, style);
+            let background_path = background_clip_path(background);
+            let element_clip_mask =
+                background_extra_clip(outer_clip_mask, clip_path_mask.as_ref());
+            let background_mask = element_clip_mask.clone();
+            if style.mask_image.is_none() && !style.background_clip_text {
+                if let (Some(color), Some(path)) =
+                    (style.background_color, background_path.as_ref())
+                {
+                    let mut paint = Paint::default();
+                    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+                    paint.anti_alias = !background.clip_radii.is_zero();
+                    target_pixmap.fill_path(
                         path,
-                        &background.origin_rect,
-                        *center,
-                        stops,
-                        style.background_radial_gradient_geometry,
-                        style.font_size.unwrap_or(16.0),
-                        root_font_size,
-                        viewport,
+                        &paint,
+                        FillRule::Winding,
+                        raster_transform(target_scale),
                         background_mask.as_ref(),
-                        raster_scale,
                     );
                 }
+                if !style.background_gradient_layers.is_empty() {
+                    if let Some(path) = background_path.as_ref() {
+                        paint_background_gradient_layers(
+                            target_pixmap,
+                            path,
+                            &background.origin_rect,
+                            &background.clip_rect,
+                            background.clip_radii,
+                            style,
+                            root_font_size,
+                            viewport,
+                            background_mask.as_ref(),
+                            target_scale,
+                        );
+                    }
+                } else {
+                    if let Some((center, stops)) = &style.background_radial_gradient {
+                        if let Some(path) = background_path.as_ref() {
+                            paint_radial_gradient(
+                                target_pixmap,
+                                path,
+                                &background.origin_rect,
+                                *center,
+                                stops,
+                                style.background_radial_gradient_geometry,
+                                style.font_size.unwrap_or(16.0),
+                                root_font_size,
+                                viewport,
+                                background_mask.as_ref(),
+                                target_scale,
+                            );
+                        }
+                    }
+                    if let Some((angle, center, stops)) = &style.background_conic_gradient {
+                        paint_conic_gradient_sampled(
+                            target_pixmap,
+                            &background.clip_rect,
+                            &background.origin_rect,
+                            background.clip_radii,
+                            *angle,
+                            *center,
+                            stops,
+                            background_mask.as_ref(),
+                        );
+                    }
+                    if let Some((angle, stops)) = &style.background_gradient {
+                        if let Some(path) = background_path.as_ref() {
+                            paint_linear_gradient(
+                                target_pixmap,
+                                path,
+                                &background.origin_rect,
+                                *angle,
+                                stops,
+                                background_mask.as_ref(),
+                                target_scale,
+                            );
+                        }
+                    }
+                }
             }
-            if let Some((angle, center, stops)) = &style.background_conic_gradient {
-                paint_conic_gradient_sampled(
-                    pixmap,
-                    &background.clip_rect,
+            if let Some(mask_url) = &style.mask_image {
+                let fill = style
+                    .background_color
+                    .or(style.color)
+                    .unwrap_or([0, 0, 0, 255]);
+                paint_mask(
+                    mask_url,
+                    base_url,
+                    &draw_visible,
+                    radius,
+                    fill,
+                    style.background_radial_gradient.as_ref(),
+                    style.background_radial_gradient_geometry,
+                    style.font_size.unwrap_or(16.0),
+                    root_font_size,
+                    viewport,
+                    style.background_gradient.as_ref(),
+                    style.background_conic_gradient.as_ref(),
+                    style.mask_size,
+                    style.mask_repeat,
+                    element_clip_mask.as_ref(),
+                    target_pixmap,
+                    image_cache,
+                );
+            } else if let Some(background_url) = &style.background_image {
+                if let Some(image_rect) = background_image_rect(
+                    background_url,
+                    base_url,
                     &background.origin_rect,
-                    background.clip_radii,
-                    *angle,
-                    *center,
-                    stops,
-                    background_mask.as_ref(),
-                );
-            }
-            if let Some((angle, stops)) = &style.background_gradient {
-                if let Some(path) = background_path.as_ref() {
-                    paint_linear_gradient(
-                        pixmap,
-                        path,
-                        &background.origin_rect,
-                        *angle,
-                        stops,
+                    style.background_size,
+                    style.background_size_expression.as_deref(),
+                    style.background_size_fit,
+                    style.background_position,
+                    style.font_size.unwrap_or(16.0),
+                    root_font_size,
+                    viewport,
+                    image_cache,
+                ) {
+                    paint_image(
+                        background_url,
+                        base_url,
+                        &image_rect,
+                        &background.clip_rect,
+                        crate::ObjectFit::Fill,
+                        crate::ObjectPosition::default(),
+                        target_pixmap,
+                        image_cache,
+                        None,
+                        None,
+                        background.clip_radii,
                         background_mask.as_ref(),
-                        raster_scale,
                     );
                 }
             }
-        }
-    }
-    if let Some(mask_url) = &style.mask_image {
-        let fill = style
-            .background_color
-            .or(style.color)
-            .unwrap_or([0, 0, 0, 255]);
-        paint_mask(
-            mask_url,
-            base_url,
-            &visible,
-            radius,
-            fill,
-            style.background_radial_gradient.as_ref(),
-            style.background_radial_gradient_geometry,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-            style.background_gradient.as_ref(),
-            style.background_conic_gradient.as_ref(),
-            style.mask_size,
-            style.mask_repeat,
-            element_clip_mask.as_ref(),
-            pixmap,
-            image_cache,
-        );
-    } else if let Some(background_url) = &style.background_image {
-        if let Some(image_rect) = background_image_rect(
-            background_url,
-            base_url,
-            &background.origin_rect,
-            style.background_size,
-            style.background_size_expression.as_deref(),
-            style.background_size_fit,
-            style.background_position,
-            style.font_size.unwrap_or(16.0),
-            root_font_size,
-            viewport,
-            image_cache,
-        ) {
-            paint_image(
-                background_url,
-                base_url,
-                &image_rect,
-                &background.clip_rect,
-                crate::ObjectFit::Fill,
-                crate::ObjectPosition::default(),
-                pixmap,
-                image_cache,
-                None,
-                None,
-                background.clip_radii,
-                background_mask.as_ref(),
-            );
-        }
-    }
-    // rbrowser: paint CSS `content: url(...)` on in-flow generated pseudo boxes.
-    if let Some(content_url) = &style.content_image {
-        let inset_left = style.border.left + style.padding.left;
-        let inset_top = style.border.top + style.padding.top;
-        let inset_right = style.border.right + style.padding.right;
-        let inset_bottom = style.border.bottom + style.padding.bottom;
-        let content_rect = crate::Rect {
-            x: rect.x + inset_left,
-            y: rect.y + inset_top,
-            width: (rect.width - inset_left - inset_right).max(0.0),
-            height: (rect.height - inset_top - inset_bottom).max(0.0),
-        };
-        paint_image(
-            content_url,
-            base_url,
-            &content_rect,
-            &content_rect,
-            style.object_fit,
-            style.object_position,
-            pixmap,
-            image_cache,
-            None,
-            None,
-            background.clip_radii,
-            element_clip_mask.as_ref(),
-        );
-    }
+            // rbrowser: paint CSS `content: url(...)` on in-flow generated pseudo boxes.
+            if let Some(content_url) = &style.content_image {
+                let inset_left = style.border.left + style.padding.left;
+                let inset_top = style.border.top + style.padding.top;
+                let inset_right = style.border.right + style.padding.right;
+                let inset_bottom = style.border.bottom + style.padding.bottom;
+                let content_rect = crate::Rect {
+                    x: draw_rect.x + inset_left,
+                    y: draw_rect.y + inset_top,
+                    width: (draw_rect.width - inset_left - inset_right).max(0.0),
+                    height: (draw_rect.height - inset_top - inset_bottom).max(0.0),
+                };
+                paint_image(
+                    content_url,
+                    base_url,
+                    &content_rect,
+                    &content_rect,
+                    style.object_fit,
+                    style.object_position,
+                    target_pixmap,
+                    image_cache,
+                    None,
+                    None,
+                    background.clip_radii,
+                    element_clip_mask.as_ref(),
+                );
+            }
 
-    paint_css_border(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
-    );
-    paint_css_outline(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
+            paint_css_border(
+                target_pixmap,
+                &draw_rect,
+                style,
+                element_clip_mask.as_ref(),
+                target_scale,
+            );
+            paint_css_outline(
+                target_pixmap,
+                &draw_rect,
+                style,
+                element_clip_mask.as_ref(),
+                target_scale,
+            );
+        },
     );
 }
 
@@ -11196,215 +11310,227 @@ fn paint_positioned_pseudo(
         height,
     };
     let ancestor_clip = ancestor_overflow_clip.map(|clip| clip.viewport_rect(clip_extent));
-    let visible = match ancestor_clip {
-        Some(clip) => rect.intersect(&clip),
-        None => Some(rect),
-    };
-    let Some(visible) = visible else { return };
-    if !rect_intersects_paint_surface(&non_text_ink_bounds(&rect, style), pixmap, raster_scale) {
-        return;
-    }
     let ancestor_clip_mask = ancestor_overflow_clip
         .and_then(|clip| overflow_clip_mask(pixmap.width(), pixmap.height(), clip, clip_extent));
-    let radius = style.border_model.radii.resolve(rect.width, rect.height);
-    let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
-        polygon_clip_mask(
-            pixmap.width(),
-            pixmap.height(),
-            polygon,
-            &rect,
-            em,
-            root_font_size,
-            viewport,
-        )
-    });
-    let background = background_geometry(&rect, style);
-    let background_path = background_clip_path(background);
-    let element_clip_mask =
-        background_extra_clip(ancestor_clip_mask.as_ref(), clip_path_mask.as_ref());
-    let background_mask = element_clip_mask.clone();
-    if style.mask_image.is_none() && !style.background_clip_text {
-        if let (Some(color), Some(path)) = (style.background_color, background_path.as_ref()) {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
-            pixmap.fill_path(
-                path,
-                &paint,
-                FillRule::Winding,
-                raster_transform(raster_scale),
-                background_mask.as_ref(),
-            );
-        }
-        if !style.background_gradient_layers.is_empty() {
-            if let Some(path) = background_path.as_ref() {
-                paint_background_gradient_layers(
-                    pixmap,
-                    path,
-                    &background.origin_rect,
-                    &background.clip_rect,
-                    background.clip_radii,
-                    style,
+    paint_pseudo_box_with_effects(
+        pixmap,
+        rect,
+        style,
+        ancestor_clip,
+        ancestor_clip_mask.as_ref(),
+        viewport,
+        root_font_size,
+        raster_scale,
+        |target_pixmap, draw_rect, draw_visible, outer_clip_mask, target_scale| {
+            let radius = style.border_model.radii.resolve(draw_rect.width, draw_rect.height);
+            let clip_path_mask = style.clip_path.as_ref().and_then(|polygon| {
+                polygon_clip_mask(
+                    target_pixmap.width(),
+                    target_pixmap.height(),
+                    polygon,
+                    &draw_rect,
+                    em,
                     root_font_size,
                     viewport,
-                    background_mask.as_ref(),
-                    raster_scale,
-                );
-            }
-        } else {
-            if let Some((center, stops)) = &style.background_radial_gradient {
-                if let Some(path) = background_path.as_ref() {
-                    paint_radial_gradient(
-                        pixmap,
+                )
+            });
+            let background = background_geometry(&draw_rect, style);
+            let background_path = background_clip_path(background);
+            let element_clip_mask =
+                background_extra_clip(outer_clip_mask, clip_path_mask.as_ref());
+            let background_mask = element_clip_mask.clone();
+            if style.mask_image.is_none() && !style.background_clip_text {
+                if let (Some(color), Some(path)) =
+                    (style.background_color, background_path.as_ref())
+                {
+                    let mut paint = Paint::default();
+                    paint.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+                    target_pixmap.fill_path(
                         path,
-                        &background.origin_rect,
-                        *center,
-                        stops,
-                        style.background_radial_gradient_geometry,
-                        em,
-                        root_font_size,
-                        viewport,
+                        &paint,
+                        FillRule::Winding,
+                        raster_transform(target_scale),
                         background_mask.as_ref(),
-                        raster_scale,
                     );
                 }
+                if !style.background_gradient_layers.is_empty() {
+                    if let Some(path) = background_path.as_ref() {
+                        paint_background_gradient_layers(
+                            target_pixmap,
+                            path,
+                            &background.origin_rect,
+                            &background.clip_rect,
+                            background.clip_radii,
+                            style,
+                            root_font_size,
+                            viewport,
+                            background_mask.as_ref(),
+                            target_scale,
+                        );
+                    }
+                } else {
+                    if let Some((center, stops)) = &style.background_radial_gradient {
+                        if let Some(path) = background_path.as_ref() {
+                            paint_radial_gradient(
+                                target_pixmap,
+                                path,
+                                &background.origin_rect,
+                                *center,
+                                stops,
+                                style.background_radial_gradient_geometry,
+                                em,
+                                root_font_size,
+                                viewport,
+                                background_mask.as_ref(),
+                                target_scale,
+                            );
+                        }
+                    }
+                    if let Some((angle, center, stops)) = &style.background_conic_gradient {
+                        paint_conic_gradient_sampled(
+                            target_pixmap,
+                            &background.clip_rect,
+                            &background.origin_rect,
+                            background.clip_radii,
+                            *angle,
+                            *center,
+                            stops,
+                            background_mask.as_ref(),
+                        );
+                    }
+                    if let Some((angle, stops)) = &style.background_gradient {
+                        if let Some(path) = background_path.as_ref() {
+                            paint_linear_gradient(
+                                target_pixmap,
+                                path,
+                                &background.origin_rect,
+                                *angle,
+                                stops,
+                                background_mask.as_ref(),
+                                target_scale,
+                            );
+                        }
+                    }
+                }
             }
-            if let Some((angle, center, stops)) = &style.background_conic_gradient {
-                paint_conic_gradient_sampled(
-                    pixmap,
-                    &background.clip_rect,
+            if let Some(mask_url) = &style.mask_image {
+                let fill = style
+                    .background_color
+                    .or(style.color)
+                    .unwrap_or([0, 0, 0, 255]);
+                paint_mask(
+                    mask_url,
+                    base_url,
+                    &draw_visible,
+                    radius,
+                    fill,
+                    style.background_radial_gradient.as_ref(),
+                    style.background_radial_gradient_geometry,
+                    em,
+                    root_font_size,
+                    viewport,
+                    style.background_gradient.as_ref(),
+                    style.background_conic_gradient.as_ref(),
+                    style.mask_size,
+                    style.mask_repeat,
+                    element_clip_mask.as_ref(),
+                    target_pixmap,
+                    image_cache,
+                );
+            } else if let Some(bg_url) = &style.background_image {
+                if let Some(image_rect) = background_image_rect(
+                    bg_url,
+                    base_url,
                     &background.origin_rect,
-                    background.clip_radii,
-                    *angle,
-                    *center,
-                    stops,
-                    background_mask.as_ref(),
-                );
-            }
-            if let Some((angle, stops)) = &style.background_gradient {
-                if let Some(path) = background_path.as_ref() {
-                    paint_linear_gradient(
-                        pixmap,
-                        path,
-                        &background.origin_rect,
-                        *angle,
-                        stops,
+                    style.background_size,
+                    style.background_size_expression.as_deref(),
+                    style.background_size_fit,
+                    style.background_position,
+                    em,
+                    root_font_size,
+                    viewport,
+                    image_cache,
+                ) {
+                    paint_image(
+                        bg_url,
+                        base_url,
+                        &image_rect,
+                        &background.clip_rect,
+                        crate::ObjectFit::Fill,
+                        crate::ObjectPosition::default(),
+                        target_pixmap,
+                        image_cache,
+                        None,
+                        None,
+                        background.clip_radii,
                         background_mask.as_ref(),
-                        raster_scale,
                     );
                 }
             }
-        }
-    }
-    if let Some(mask_url) = &style.mask_image {
-        let fill = style
-            .background_color
-            .or(style.color)
-            .unwrap_or([0, 0, 0, 255]);
-        paint_mask(
-            mask_url,
-            base_url,
-            &visible,
-            radius,
-            fill,
-            style.background_radial_gradient.as_ref(),
-            style.background_radial_gradient_geometry,
-            em,
-            root_font_size,
-            viewport,
-            style.background_gradient.as_ref(),
-            style.background_conic_gradient.as_ref(),
-            style.mask_size,
-            style.mask_repeat,
-            element_clip_mask.as_ref(),
-            pixmap,
-            image_cache,
-        );
-    } else if let Some(bg_url) = &style.background_image {
-        if let Some(image_rect) = background_image_rect(
-            bg_url,
-            base_url,
-            &background.origin_rect,
-            style.background_size,
-            style.background_size_expression.as_deref(),
-            style.background_size_fit,
-            style.background_position,
-            em,
-            root_font_size,
-            viewport,
-            image_cache,
-        ) {
-            paint_image(
-                bg_url,
-                base_url,
-                &image_rect,
-                &background.clip_rect,
-                crate::ObjectFit::Fill,
-                crate::ObjectPosition::default(),
-                pixmap,
-                image_cache,
-                None,
-                None,
-                background.clip_radii,
-                background_mask.as_ref(),
+            paint_css_border(
+                target_pixmap,
+                &draw_rect,
+                style,
+                element_clip_mask.as_ref(),
+                target_scale,
             );
-        }
-    }
-    paint_css_border(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
+            paint_css_outline(
+                target_pixmap,
+                &draw_rect,
+                style,
+                element_clip_mask.as_ref(),
+                target_scale,
+            );
+            if let Some(item) = generated_item {
+                let (text_width, text_height) = generated_intrinsic.unwrap_or_default();
+                // `text-align` positions inline content within the pseudo's content
+                // box. It is independent of flex/grid `justify-content`: Tailwind's
+                // absolutely positioned line-number gutters are inline-block pseudos,
+                // so consulting only `justify-content` left every counter at the
+                // gutter's start edge even though its inherited computed alignment
+                // was `right`.
+                let x = if style.display == crate::Display::Flex {
+                    match style.justify_content {
+                        Some(taffy::JustifyContent::CENTER) => {
+                            draw_rect.x + (draw_rect.width - text_width) / 2.0
+                        }
+                        Some(taffy::JustifyContent::FLEX_END | taffy::JustifyContent::END) => {
+                            draw_rect.x + draw_rect.width - style.padding.right - text_width
+                        }
+                        _ => draw_rect.x + style.padding.left,
+                    }
+                } else {
+                    match style.text_align {
+                        Some(taffy::AlignItems::CENTER) => {
+                            draw_rect.x + (draw_rect.width - text_width) / 2.0
+                        }
+                        Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
+                            draw_rect.x + draw_rect.width - style.padding.right - text_width
+                        }
+                        _ => draw_rect.x + style.padding.left,
+                    }
+                };
+                let y = match style.align_items {
+                    Some(taffy::AlignItems::CENTER) => {
+                        draw_rect.y + (draw_rect.height - text_height) / 2.0
+                    }
+                    Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
+                        draw_rect.y + draw_rect.height - style.padding.bottom - text_height
+                    }
+                    _ => draw_rect.y + style.padding.top,
+                };
+                text_engine.finalize(item, (x, y), text_width, Some(draw_visible));
+                text_engine.paint_item_with_clip_mask_scaled(
+                    item,
+                    target_pixmap,
+                    (0.0, 0.0),
+                    Some(draw_visible),
+                    element_clip_mask.as_ref(),
+                    target_scale,
+                );
+            }
+        },
     );
-    paint_css_outline(
-        pixmap,
-        &rect,
-        style,
-        element_clip_mask.as_ref(),
-        raster_scale,
-    );
-    if let Some(item) = generated_item {
-        let (text_width, text_height) = generated_intrinsic.unwrap_or_default();
-        // `text-align` positions inline content within the pseudo's content
-        // box. It is independent of flex/grid `justify-content`: Tailwind's
-        // absolutely positioned line-number gutters are inline-block pseudos,
-        // so consulting only `justify-content` left every counter at the
-        // gutter's start edge even though its inherited computed alignment
-        // was `right`.
-        let x = if style.display == crate::Display::Flex {
-            match style.justify_content {
-                Some(taffy::JustifyContent::CENTER) => rect.x + (rect.width - text_width) / 2.0,
-                Some(taffy::JustifyContent::FLEX_END | taffy::JustifyContent::END) => {
-                    rect.x + rect.width - style.padding.right - text_width
-                }
-                _ => rect.x + style.padding.left,
-            }
-        } else {
-            match style.text_align {
-                Some(taffy::AlignItems::CENTER) => rect.x + (rect.width - text_width) / 2.0,
-                Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
-                    rect.x + rect.width - style.padding.right - text_width
-                }
-                _ => rect.x + style.padding.left,
-            }
-        };
-        let y = match style.align_items {
-            Some(taffy::AlignItems::CENTER) => rect.y + (rect.height - text_height) / 2.0,
-            Some(taffy::AlignItems::FLEX_END | taffy::AlignItems::END) => {
-                rect.y + rect.height - style.padding.bottom - text_height
-            }
-            _ => rect.y + style.padding.top,
-        };
-        text_engine.finalize(item, (x, y), text_width, Some(visible));
-        text_engine.paint_item_with_clip_mask_scaled(
-            item,
-            pixmap,
-            (0.0, 0.0),
-            Some(visible),
-            element_clip_mask.as_ref(),
-            raster_scale,
-        );
-    }
 }
 
 /// Fetch every `<img>` once (seeding `cache` for the paint pass) and record its
@@ -23682,5 +23808,68 @@ mod tests {
         assert!(center.red() > 200 && center.green() < 40 && center.blue() < 40, "expected red ::after at (100,50), got {center:?}");
         let corner = pixmap.pixel(85, 50).expect("outside left");
         assert!(corner.green() > 200, "expected grey background outside ::after at (85,50), got {corner:?}");
+    }
+
+    #[test]
+    fn in_flow_after_pseudo_paints_rotated_border_chevron() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; background: #fff; }
+                #b { display: block; width: 120px; height: 60px; padding: 0; border: 0; background: #fff; font-size: 0; line-height: 60px; }
+                #b::after {
+                    content: "";
+                    display: inline-block;
+                    width: 20px;
+                    height: 20px;
+                    margin-left: 30px;
+                    border-right: 2px solid #ff0000;
+                    border-bottom: 2px solid #ff0000;
+                    transform: rotate(45deg);
+                    vertical-align: middle;
+                }
+            </style><button id="b"></button>"#,
+        );
+        let mut resources = RenderResourceCache::default();
+        let mut prepared = prepare_dom(&tree, (120.0, 80.0), None, &mut resources).unwrap();
+        let host = tree.get_element_by_id("b").unwrap();
+        let after = prepared
+            .layout
+            .generated_boxes
+            .iter()
+            .find(|g| g.host == host && matches!(g.kind, crate::dom::GeneratedBoxKind::After))
+            .expect("after box")
+            .rect;
+        let pixmap = paint_prepared(&tree, &mut prepared, &mut resources, (0.0, 0.0)).unwrap();
+        let is_red = |x: i32, y: i32| {
+            pixmap.pixel(x.max(0) as u32, y.max(0) as u32).is_some_and(|p| p.red() > 140 && p.green() < 120 && p.blue() < 120)
+        };
+        let cx = (after.x + after.width / 2.0).round() as i32;
+        let cy = (after.y + after.height / 2.0).round() as i32;
+        // 22x22 border-box rotated 45 deg reaches cy + 15.5, well past unrotated cy + 11.
+        let bottom_tip_red = (cx - 1..=cx + 1).any(|x| (cy + 13..=cy + 16).any(|y| is_red(x, y)));
+        assert!(bottom_tip_red, "rotated chevron bottom tip must paint past unrotated box near ({cx}, {cy}+14), after={after:?}");
+        let top_right_unrotated = (after.x + after.width - 1.0).round() as i32;
+        let top_y = (after.y + 1.0).round() as i32;
+        assert!(!is_red(top_right_unrotated, top_y), "unrotated top-right corner ({top_right_unrotated},{top_y}) must not be red, after={after:?}");
+    }
+
+    #[test]
+    fn positioned_after_pseudo_honors_transform_translate_and_rotate() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; background: #fff; }
+                #box { position: relative; width: 100px; height: 100px; background: #fff; }
+                #box::after { content: ""; position: absolute; left: 50%; top: 50%; width: 20px; height: 20px; background: #0000ff; transform: translate(-50%, -50%); }
+                #hidden { position: relative; width: 40px; height: 40px; background: #fff; }
+                #hidden::after { content: ""; position: absolute; left: 0; top: 0; width: 20px; height: 20px; background: #ff0000; opacity: 0; }
+            </style><div id="box"></div><div id="hidden"></div>"#,
+        );
+        let pixmap = paint_dom(&tree, (120.0, 160.0), None).expect("pixmap");
+        let p_center = pixmap.pixel(42, 42).expect("42,42");
+        assert!(p_center.blue() > 200 && p_center.red() < 40, "expected blue at (42,42), got {p_center:?}");
+        let p_out = pixmap.pixel(62, 62).expect("62,62");
+        assert!(p_out.red() > 240 && p_out.green() > 240 && p_out.blue() > 240, "expected white at (62,62), got {p_out:?}");
+        let p_hidden = pixmap.pixel(10, 110).expect("10,110");
+        assert!(p_hidden.red() > 240 && p_hidden.green() > 240 && p_hidden.blue() > 240, "opacity:0 ::after must stay hidden, got {p_hidden:?}");
     }
 }

@@ -12244,6 +12244,29 @@ fn build_in_flow_pseudo(
         taffy_style.flex_direction = taffy::FlexDirection::Row;
         taffy_style.flex_wrap = taffy::FlexWrap::Wrap;
     }
+    let block_level = pseudo.display != crate::Display::Inline && !pseudo.is_inline_block;
+    if !force_generated_box && !block_level {
+        let align_self = match pseudo.vertical_align {
+            Some(crate::VerticalAlign::Middle) => taffy::AlignSelf::CENTER,
+            Some(crate::VerticalAlign::Bottom) => taffy::AlignSelf::FLEX_END,
+            Some(crate::VerticalAlign::Top) => taffy::AlignSelf::FLEX_START,
+            Some(crate::VerticalAlign::Baseline) | None => {
+                if pseudo.is_inline_block {
+                    taffy::AlignSelf::BASELINE
+                } else {
+                    taffy::AlignSelf::FLEX_START
+                }
+            }
+        };
+        taffy_style.align_self = Some(align_self);
+        if align_self == taffy::AlignSelf::BASELINE && pseudo.is_inline_block {
+            let scrolls =
+                |overflow| matches!(overflow, taffy::Overflow::Hidden | taffy::Overflow::Scroll);
+            taffy_style.baseline_at_bottom =
+                scrolls(taffy_style.overflow.x) || scrolls(taffy_style.overflow.y);
+            taffy_style.baseline_from_last = true;
+        }
+    }
     let node = if children.is_empty() {
         #[cfg(feature = "paint")]
         let intrinsic = pseudo.content_image.as_deref().and_then(|url| {
@@ -12265,7 +12288,6 @@ fn build_in_flow_pseudo(
     ifc_items
         .generated
         .push(GeneratedBoxBuild { host, kind, node });
-    let block_level = pseudo.display != crate::Display::Inline && !pseudo.is_inline_block;
     Some((vec![node], block_level))
 }
 
@@ -27287,6 +27309,29 @@ mod tests {
             (dpd.width - 907.0 * 0.45).abs() < 1.0,
             "dpd width should compensate extra_px (expected ~408.15, got {})",
             dpd.width
+        );
+    }
+
+    #[test]
+    fn inline_block_after_pseudo_honors_vertical_align_middle() {
+        let tree = parse_html(
+            r#"<!doctype html><style>
+                body { margin: 0; }
+                button { display: block; border: 0; padding: 0; font-size: 20px; line-height: 30px; }
+                button::after { content: ""; display: inline-block; width: 6px; height: 6px; vertical-align: middle; }
+            </style><button id="b">Eur</button>"#,
+        );
+        let laid = layout_dom(&tree, (200.0, 100.0));
+        let host = tree.get_element_by_id("b").unwrap();
+        let after = laid
+            .generated_boxes
+            .iter()
+            .find(|g| g.host == host && matches!(g.kind, GeneratedBoxKind::After))
+            .expect("after generated box");
+        assert!(
+            after.rect.y > 8.0 && after.rect.y < 16.0,
+            "vertical-align: middle ::after should center in 30px line box, got y={}",
+            after.rect.y
         );
     }
 }

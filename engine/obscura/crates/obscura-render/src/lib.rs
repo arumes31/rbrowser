@@ -298,6 +298,16 @@ pub mod inline {
         pub(crate) fn measure_word(&mut self, _idx: usize) -> (f32, f32) {
             (0.0, 0.0)
         }
+
+        pub(crate) fn line_strut(&self, style: &crate::LayoutStyle) -> (f32, f32) {
+            let height = self.selected_line_height(style).max(0.0);
+            let em = self.inline_font_box_height(style);
+            ((height - em) / 2.0 + em * 0.8, height)
+        }
+
+        pub(crate) fn measure_space_width(&mut self, _style: &crate::LayoutStyle) -> Option<f32> {
+            None
+        }
     }
 
     pub(crate) fn used_line_height(style: &crate::LayoutStyle) -> f32 {
