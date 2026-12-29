@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 220" width="1200" height="220" role="img" aria-label="How rBrowser works">
+  <defs>
+    <style>
+      .t { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .flow { stroke-dasharray: 8 8; animation: dash 1.2s linear infinite; }
+      @keyframes dash { to { stroke-dashoffset: -16; } }
+      @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+    </style>
+  </defs>
+  <rect width="1200" height="220" rx="16" fill="#1c1b22"/>
+  <g transform="translate(28,44)">
+    <rect width="236" height="132" rx="12" fill="#2b2a33" stroke="#00ddff" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="118" y="34" text-anchor="middle" class="t" font-size="11" font-weight="700" fill="#00ddff">STEP 1</text>
+    <text x="118" y="66" text-anchor="middle" class="t" font-size="17" font-weight="700" fill="#fbfbfe">egui UI Thread</text>
+    <text x="118" y="92" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">Frameless Proton tabs,</text>
+    <text x="118" y="110" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">bookmarks, toolbar, input</text>
+  </g>
+  <line x1="268" y1="110" x2="326" y2="110" stroke="#00ddff" stroke-width="2.5" stroke-linecap="round" class="flow"/>
+  <polygon points="326,104 336,110 326,116" fill="#00ddff"/>
+  <g transform="translate(338,44)">
+    <rect width="236" height="132" rx="12" fill="#2b2a33" stroke="#7c5cff" stroke-opacity="0.7" stroke-width="1.5"/>
+    <text x="118" y="34" text-anchor="middle" class="t" font-size="11" font-weight="700" fill="#a792ff">STEP 2</text>
+    <text x="118" y="66" text-anchor="middle" class="t" font-size="17" font-weight="700" fill="#fbfbfe">Loopback CDP</text>
+    <text x="118" y="92" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">127.0.0.1 WebSocket + token,</text>
+    <text x="118" y="110" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">adblock-rust interception</text>
+  </g>
+  <line x1="578" y1="110" x2="636" y2="110" stroke="#7c5cff" stroke-width="2.5" stroke-linecap="round" class="flow"/>
+  <polygon points="636,104 646,110 636,116" fill="#7c5cff"/>
+  <g transform="translate(648,44)">
+    <rect width="236" height="132" rx="12" fill="#2b2a33" stroke="#00ddff" stroke-opacity="0.65" stroke-width="1.5"/>
+    <text x="118" y="34" text-anchor="middle" class="t" font-size="11" font-weight="700" fill="#00ddff">STEP 3</text>
+    <text x="118" y="66" text-anchor="middle" class="t" font-size="17" font-weight="700" fill="#fbfbfe">Obscura Engine</text>
+    <text x="118" y="92" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">1 thread per tab: V8, DOM,</text>
+    <text x="118" y="110" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">CSS layout, raster, TLS</text>
+  </g>
+  <line x1="888" y1="110" x2="946" y2="110" stroke="#00ddff" stroke-width="2.5" stroke-linecap="round" class="flow"/>
+  <polygon points="946,104 956,110 946,116" fill="#00ddff"/>
+  <g transform="translate(958,44)">
+    <rect width="214" height="132" rx="12" fill="#2b2a33" stroke="#7c5cff" stroke-opacity="0.7" stroke-width="1.5"/>
+    <text x="107" y="34" text-anchor="middle" class="t" font-size="11" font-weight="700" fill="#a792ff">STEP 4</text>
+    <text x="107" y="66" text-anchor="middle" class="t" font-size="17" font-weight="700" fill="#fbfbfe">Live Composite</text>
+    <text x="107" y="92" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">Screencast textures +</text>
+    <text x="107" y="110" text-anchor="middle" class="t" font-size="13" fill="#c7c7d4">Media Foundation video</text>
+  </g>
+</svg>

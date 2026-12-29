@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="rBrowser - Native Windows desktop browser in Rust with Obscura's engine compiled in-process">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f7f9fc"/>
+      <stop offset="50%" stop-color="#eef4fb"/>
+      <stop offset="100%" stop-color="#f1eefc"/>
+    </linearGradient>
+    <linearGradient id="shift-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0099bb" stop-opacity="0.10"/>
+      <stop offset="50%" stop-color="#5b3ee8" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#0099bb" stop-opacity="0.08"/>
+    </linearGradient>
+    <linearGradient id="accent-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#007799"/>
+      <stop offset="100%" stop-color="#5b3ee8"/>
+    </linearGradient>
+    <filter id="blur-lg" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="52"/>
+    </filter>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1c1b22" stroke-opacity="0.05" stroke-width="1"/>
+    </pattern>
+    <clipPath id="tag-clip">
+      <rect x="242" y="182" width="584" height="44" class="tag-reveal"/>
+    </clipPath>
+    <style>
+      .shift { animation: bgShift 8s ease-in-out infinite alternate; transform-origin: 640px 160px; }
+      .blob1 { animation: drift1 9s ease-in-out infinite alternate; }
+      .blob2 { animation: drift2 11s ease-in-out infinite alternate; }
+      .blob3 { animation: drift3 10s ease-in-out infinite alternate; }
+      .logo-stroke { stroke-dasharray: 420; stroke-dashoffset: 0; animation: draw 1.4s cubic-bezier(0.22,1,0.36,1) backwards; }
+      .logo-fill { opacity: 1; animation: fadeIn 0.6s ease 0.9s backwards; }
+      .title { opacity: 1; transform: translateY(0); animation: slideUp 0.6s cubic-bezier(0.22,1,0.36,1) 0.5s backwards; }
+      .tag-reveal { transform-box: fill-box; transform-origin: 0% 50%; transform: scaleX(1); animation: typeReveal 1.6s steps(48, end) 0.9s backwards; }
+      .caret { opacity: 0; animation: caretMove 1.6s steps(48, end) 0.9s backwards, caretBlink 1s step-end 2.5s infinite; }
+      .chip1 { animation: bob1 5.5s ease-in-out infinite; }
+      .chip2 { animation: bob2 6.5s ease-in-out infinite; }
+      .chip3 { animation: bob1 7s ease-in-out infinite 0.8s; }
+      @keyframes bgShift { from { transform: translate(-40px, -18px) scale(1.06); } to { transform: translate(40px, 18px) scale(1.12); } }
+      @keyframes drift1 { from { transform: translate(0, 0); } to { transform: translate(65px, 28px); } }
+      @keyframes drift2 { from { transform: translate(0, 0); } to { transform: translate(-55px, -24px); } }
+      @keyframes drift3 { from { transform: translate(0, 0); } to { transform: translate(36px, -30px); } }
+      @keyframes draw { from { stroke-dashoffset: 420; } to { stroke-dashoffset: 0; } }
+      @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+      @keyframes slideUp { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
+      @keyframes typeReveal { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+      @keyframes caretMove { 0% { opacity: 1; transform: translateX(0); } 100% { opacity: 1; transform: translateX(578px); } }
+      @keyframes caretBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes bob1 { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+      @keyframes bob2 { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(4px); } }
+      @media (prefers-reduced-motion: reduce) {
+        * { animation: none !important; }
+        .logo-stroke { stroke-dashoffset: 0; }
+        .logo-fill, .title { opacity: 1; transform: none; }
+        .tag-reveal { transform: scaleX(1); }
+        .caret { opacity: 0; }
+      }
+    </style>
+  </defs>
+
+  <rect width="1280" height="320" rx="18" fill="url(#bg-grad)"/>
+  <g opacity="1">
+    <rect x="-80" y="-40" width="1440" height="400" fill="url(#shift-grad)" class="shift"/>
+    <ellipse cx="230" cy="80" rx="220" ry="120" fill="#00bbdd" fill-opacity="0.18" filter="url(#blur-lg)" class="blob1"/>
+    <ellipse cx="1020" cy="240" rx="260" ry="130" fill="#7c5cff" fill-opacity="0.18" filter="url(#blur-lg)" class="blob2"/>
+    <ellipse cx="640" cy="40" rx="180" ry="90" fill="#0099bb" fill-opacity="0.10" filter="url(#blur-lg)" class="blob3"/>
+  </g>
+  <rect width="1280" height="320" rx="18" fill="url(#grid)"/>
+  <rect x="0.75" y="0.75" width="1278.5" height="318.5" rx="17.25" fill="none" stroke="#cfd6e4" stroke-width="1.5"/>
+
+  <g transform="translate(86, 92)">
+    <rect width="124" height="124" rx="28" fill="#ffffff" stroke="#d5dce8" stroke-width="1.5"/>
+    <circle cx="62" cy="62" r="40" fill="url(#accent-grad)" fill-opacity="0.12" class="logo-fill"/>
+    <circle cx="62" cy="62" r="40" fill="none" stroke="url(#accent-grad)" stroke-width="6" stroke-linecap="round" class="logo-stroke"/>
+    <path d="M 42 82 L 42 52 C 42 42 52 38 64 38 L 76 38 M 62 56 L 84 56 L 62 78" fill="none" stroke="#1c1b22" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" class="logo-stroke"/>
+    <circle cx="84" cy="42" r="6" fill="#007799" class="logo-fill"/>
+  </g>
+
+  <g class="title">
+    <text x="242" y="156" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="66" font-weight="800" letter-spacing="-1.6" fill="#1c1b22">rBrowser</text>
+    <rect x="540" y="114" width="136" height="28" rx="14" fill="#e8f6fa" stroke="#007799" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="608" y="133" text-anchor="middle" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="13" font-weight="700" fill="#006685">RUST · V8 · EGUI</text>
+  </g>
+
+  <g clip-path="url(#tag-clip)">
+    <text x="242" y="210" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="22" font-weight="500" fill="#3a3d4c">Native Windows browser with Obscura compiled in-process.</text>
+  </g>
+  <rect x="242" y="189" width="2.5" height="26" rx="1" fill="#007799" class="caret"/>
+
+  <g transform="translate(970, 56)">
+    <g class="chip1">
+      <rect width="234" height="44" rx="10" fill="#ffffff" stroke="#d5dce8" stroke-width="1"/>
+      <circle cx="22" cy="22" r="6" fill="#007799"/>
+      <text x="38" y="27" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="14" font-weight="600" fill="#1c1b22">1 thread per tab</text>
+    </g>
+  </g>
+  <g transform="translate(996, 134)">
+    <g class="chip2">
+      <rect width="214" height="44" rx="10" fill="#ffffff" stroke="#d5dce8" stroke-width="1"/>
+      <path d="M 22 13 L 30 16 L 30 23 C 30 27.5 26.5 30.5 22 32 C 17.5 30.5 14 27.5 14 23 L 14 16 Z" fill="#5b3ee8" fill-opacity="0.16" stroke="#5b3ee8" stroke-width="1.6"/>
+      <text x="42" y="27" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="14" font-weight="600" fill="#1c1b22">EasyList ad blocker</text>
+    </g>
+  </g>
+  <g transform="translate(950, 212)">
+    <g class="chip3">
+      <rect width="254" height="44" rx="10" fill="#ffffff" stroke="#d5dce8" stroke-width="1"/>
+      <polygon points="16,15 16,29 28,22" fill="#007799"/>
+      <text x="38" y="27" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="14" font-weight="600" fill="#1c1b22">Media Foundation 60 fps</text>
+    </g>
+  </g>
+</svg>

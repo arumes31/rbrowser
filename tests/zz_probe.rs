@@ -124,7 +124,9 @@ fn probe() {
     if errors || log || frame_expr.is_some() {
         cdp.send("Runtime.enable", json!({}), s);
     }
-    cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }), s);
+    let width: u32 = std::env::var("PROBE_WIDTH").ok().and_then(|s| s.parse().ok()).unwrap_or(1280);
+    let height: u32 = std::env::var("PROBE_HEIGHT").ok().and_then(|s| s.parse().ok()).unwrap_or(800);
+    cdp.send("Emulation.setDeviceMetricsOverride", json!({ "width": width, "height": height, "deviceScaleFactor": 1, "mobile": false }), s);
     if std::env::var("PROBE_NOCAST").is_err() {
         cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": 80, "rbrowserComposite": true }), s);
     }

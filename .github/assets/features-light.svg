@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 440" width="1200" height="440" role="img" aria-label="rBrowser features grid">
+  <defs>
+    <style>
+      .f-text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+      .draw { stroke-dasharray: 96; stroke-dashoffset: 0; animation: lineDraw 3.2s ease-in-out infinite alternate; }
+      .pulse { transform-box: fill-box; transform-origin: center; animation: pulseAnim 3.2s ease-in-out infinite; }
+      .spin { transform-box: fill-box; transform-origin: center; animation: spinAnim 10s linear infinite; }
+      .d1 { animation-delay: 0.1s; } .d2 { animation-delay: 0.5s; } .d3 { animation-delay: 0.9s; }
+      .d4 { animation-delay: 1.3s; } .d5 { animation-delay: 1.7s; } .d6 { animation-delay: 2.1s; }
+      @keyframes lineDraw { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 28; } }
+      @keyframes pulseAnim { 0%, 100% { transform: scale(1); opacity: 0.9; } 50% { transform: scale(1.08); opacity: 1; } }
+      @keyframes spinAnim { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+      @media (prefers-reduced-motion: reduce) { * { animation: none !important; } .draw { stroke-dashoffset: 0; } }
+    </style>
+  </defs>
+  <rect width="1200" height="440" rx="16" fill="#f7f9fc" stroke="#d5dce8"/>
+  <g transform="translate(24,24)">
+    <rect width="368" height="184" rx="12" fill="#ffffff" stroke="#d5dce8"/>
+    <rect x="22" y="22" width="44" height="44" rx="10" fill="#e6f7fb"/>
+    <path d="M36 44h16M44 36v16M33 33h22v22H33z" fill="none" stroke="#007799" stroke-width="2" stroke-linecap="round" class="draw d1"/>
+    <text x="22" y="102" class="f-text" font-size="19" font-weight="700" fill="#1c1b22">Embedded Rust + V8 Engine</text>
+    <text x="22" y="130" class="f-text" font-size="14" fill="#4f5466">No Chromium, no WebView2, no child exe.</text>
+    <text x="22" y="152" class="f-text" font-size="14" fill="#4f5466">Obscura compiles straight into rbrowser.exe.</text>
+  </g>
+  <g transform="translate(416,24)">
+    <rect width="368" height="184" rx="12" fill="#ffffff" stroke="#d5dce8"/>
+    <rect x="22" y="22" width="44" height="44" rx="10" fill="#f0ecff"/>
+    <g class="pulse d2">
+      <circle cx="36" cy="44" r="5" fill="#5b3ee8"/>
+      <circle cx="44" cy="34" r="4" fill="#007799"/>
+      <circle cx="52" cy="48" r="5" fill="#5b3ee8"/>
+    </g>
+    <text x="22" y="102" class="f-text" font-size="19" font-weight="700" fill="#1c1b22">Isolated Tab Threads</text>
+    <text x="22" y="130" class="f-text" font-size="14" fill="#4f5466">Every tab runs its own engine thread and CDP</text>
+    <text x="22" y="152" class="f-text" font-size="14" fill="#4f5466">connection; idle tabs respond in 4-9 ms.</text>
+  </g>
+  <g transform="translate(808,24)">
+    <rect width="368" height="184" rx="12" fill="#ffffff" stroke="#d5dce8"/>
+    <rect x="22" y="22" width="44" height="44" rx="10" fill="#e6f7fb"/>
+    <path d="M44 31a13 13 0 1 0 0 26a13 13 0 1 0 0-26M31 44h26M44 31c4 4 4 22 0 26" fill="none" stroke="#007799" stroke-width="1.9" class="spin d3"/>
+    <text x="22" y="102" class="f-text" font-size="19" font-weight="700" fill="#1c1b22">Chrome-Like TLS &amp; HTTP/2</text>
+    <text x="22" y="130" class="f-text" font-size="14" fill="#4f5466">BoringSSL/wreq transport by default, with a</text>
+    <text x="22" y="152" class="f-text" font-size="14" fill="#4f5466">rustls-only build option and AIA cert repair.</text>
+  </g>
+  <g transform="translate(24,232)">
+    <rect width="368" height="184" rx="12" fill="#ffffff" stroke="#d5dce8"/>
+    <rect x="22" y="22" width="44" height="44" rx="10" fill="#f0ecff"/>
+    <polygon points="38,34 38,54 54,44" fill="#007799" class="pulse d4"/>
+    <text x="22" y="102" class="f-text" font-size="19" font-weight="700" fill="#1c1b22">Hardware Video &amp; MSE</text>
+    <text x="22" y="130" class="f-text" font-size="14" fill="#4f5466">Windows Media Foundation decodes H.264/AAC</text>
+    <text x="22" y="152" class="f-text" font-size="14" fill="#4f5466">into composited layers without page repaints.</text>
+  </g>
+  <g transform="translate(416,232)">
+    <rect width="368" height="184" rx="12" fill="#ffffff" stroke="#d5dce8"/>
+    <rect x="22" y="22" width="44" height="44" rx="10" fill="#e6f7fb"/>
+    <path d="M44 31l11 4v9c0 6.5-4.5 11.2-11 13c-6.5-1.8-11-6.5-11-13v-9z" fill="none" stroke="#007799" stroke-width="2" stroke-linejoin="round" class="draw d5"/>
+    <text x="22" y="102" class="f-text" font-size="19" font-weight="700" fill="#1c1b22">Built-in Ad Blocker</text>
+    <text x="22" y="130" class="f-text" font-size="14" fill="#4f5466">Brave adblock-rust with EasyList &amp; EasyPrivacy,</text>
+    <text x="22" y="152" class="f-text" font-size="14" fill="#4f5466">per-site toggle, and cosmetic hiding rules.</text>
+  </g>
+  <g transform="translate(808,232)">
+    <rect width="368" height="184" rx="12" fill="#ffffff" stroke="#d5dce8"/>
+    <rect x="22" y="22" width="44" height="44" rx="10" fill="#f0ecff"/>
+    <path d="M35 37h7v-3a3 3 0 0 1 6 0v3h5v7h-3a3 3 0 0 0 0 6h3v5H35z" fill="none" stroke="#5b3ee8" stroke-width="2" stroke-linejoin="round" class="pulse d6"/>
+    <text x="22" y="102" class="f-text" font-size="19" font-weight="700" fill="#1c1b22">Add-ons &amp; Userscripts</text>
+    <text x="22" y="130" class="f-text" font-size="14" fill="#4f5466">Install .xpi, .crx, .zip, or .user.js files</text>
+    <text x="22" y="152" class="f-text" font-size="14" fill="#4f5466">with content scripts, storage, and GM APIs.</text>
+  </g>
+</svg>

@@ -1,0 +1,48 @@
+name: Bug report
+description: Report a rendering bug, crash, or broken behavior in rBrowser.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: url
+    attributes:
+      label: Affected URL (if web compatibility)
+      placeholder: https://example.com/
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch rbrowser.exe
+        2. Navigate to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Network transport
+      options:
+        - chrome-network (default, BoringSSL/wreq)
+        - rustls (--no-default-features or RBROWSER_RUSTLS=1)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit / version & Windows version
+      placeholder: 0.1.0 (commit abc1234), Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Console errors / RBROWSER_TRACE output
+      render: text

@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Install LLVM (libclang for V8)
+        run: choco install llvm -y --no-progress
+
+      - name: Install Strawberry Perl (CMake + NASM for BoringSSL)
+        run: choco install strawberryperl nasm cmake -y --no-progress
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          $env:PATH = "C:\Strawberry\c\bin;$env:PATH"
+          cargo build --release
+
+      - name: Package Windows x64 archive
+        shell: pwsh
+        run: |
+          $dir = "dist\rbrowser-${{ github.ref_name }}-windows-x64"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item target\release\rbrowser.exe $dir\
+          Copy-Item LICENSE, README.md $dir\
+          Compress-Archive -Path "$dir\*" -DestinationPath "dist\rbrowser-${{ github.ref_name }}-windows-x64.zip"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist\rbrowser-${{ github.ref_name }}-windows-x64.zip
+          generate_release_notes: true

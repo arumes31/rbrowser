@@ -1,0 +1,43 @@
+name: Assets
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/assets/**"]
+  pull_request:
+    paths: [".github/assets/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check SVG XML, reduced-motion, and asset sizes
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          assets = Path(".github/assets")
+          for svg in sorted(assets.glob("*.svg")):
+              size = svg.stat().st_size
+              assert size < 1_000_000, f"{svg} exceeds 1 MB ({size} bytes)"
+              text = svg.read_text(encoding="utf-8")
+              ET.fromstring(text)
+              if svg.name != "social-preview.svg":
+                  assert "prefers-reduced-motion" in text, f"{svg} missing prefers-reduced-motion"
+              assert "http://" not in text.replace("http://www.w3.org/2000/svg", ""), f"{svg} has external http URL"
+              print(f"OK {svg.name}: {size} bytes")
+
+          for asset in sorted(assets.glob("*.webp")):
+              size = asset.stat().st_size
+              assert size < 1_000_000, f"{asset} exceeds 1 MB ({size} bytes)"
+              print(f"OK {asset.name}: {size} bytes")
+          PY
+
+      - name: Check record-demo.py syntax
+        run: python3 -m py_compile .github/assets/record-demo.py

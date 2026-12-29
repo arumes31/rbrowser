@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="rBrowser social preview">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14131a"/>
+      <stop offset="50%" stop-color="#1c1b22"/>
+      <stop offset="100%" stop-color="#221d38"/>
+    </linearGradient>
+    <linearGradient id="acc" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00ddff"/>
+      <stop offset="100%" stop-color="#7c5cff"/>
+    </linearGradient>
+    <filter id="b" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="70"/>
+    </filter>
+    <pattern id="g" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#fbfbfe" stroke-opacity="0.045"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <ellipse cx="260" cy="180" rx="300" ry="200" fill="#00ddff" fill-opacity="0.20" filter="url(#b)"/>
+  <ellipse cx="1040" cy="480" rx="340" ry="220" fill="#7c5cff" fill-opacity="0.26" filter="url(#b)"/>
+  <rect width="1280" height="640" fill="url(#g)"/>
+  <g transform="translate(96, 178)">
+    <rect width="164" height="164" rx="36" fill="#2b2a33" stroke="#52525e" stroke-width="2"/>
+    <circle cx="82" cy="82" r="52" fill="url(#acc)" fill-opacity="0.16" stroke="url(#acc)" stroke-width="8"/>
+    <path d="M 56 108 L 56 68 C 56 54 68 50 84 50 L 98 50 M 82 74 L 110 74 L 82 102" fill="none" stroke="#fbfbfe" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="110" cy="54" r="8" fill="#00ddff"/>
+  </g>
+  <text x="300" y="256" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="96" font-weight="800" letter-spacing="-2.5" fill="#fbfbfe">rBrowser</text>
+  <text x="304" y="318" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="31" font-weight="500" fill="#d4d4df">Native Windows desktop browser in Rust</text>
+  <text x="304" y="358" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="31" font-weight="500" fill="#00ddff">with Obscura compiled in-process.</text>
+  <g transform="translate(96, 444)">
+    <rect width="236" height="58" rx="14" fill="#2b2a33" stroke="#52525e"/>
+    <text x="118" y="36" text-anchor="middle" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="20" font-weight="600" fill="#fbfbfe">Rust · V8 · egui</text>
+    <rect x="260" width="256" height="58" rx="14" fill="#2b2a33" stroke="#52525e"/>
+    <text x="388" y="36" text-anchor="middle" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="20" font-weight="600" fill="#fbfbfe">1 Engine Thread / Tab</text>
+    <rect x="540" width="260" height="58" rx="14" fill="#2b2a33" stroke="#52525e"/>
+    <text x="670" y="36" text-anchor="middle" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="20" font-weight="600" fill="#fbfbfe">Ad Blocker + Add-ons</text>
+    <rect x="824" width="264" height="58" rx="14" fill="#2b2a33" stroke="#52525e"/>
+    <text x="956" y="36" text-anchor="middle" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="20" font-weight="600" fill="#00ddff">Apache-2.0 · Win x64</text>
+  </g>
+  <text x="96" y="576" font-family='system-ui, -apple-system, "Segoe UI", Roboto, sans-serif' font-size="22" font-weight="500" fill="#9a9aad">github.com/arumes31/rbrowser</text>
+</svg>
