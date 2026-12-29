@@ -14,6 +14,7 @@ impl MediaSourceBuffers for Source {
     fn add(&self, _: &str) -> Result<u32, String> { Ok(1) }
     fn append(&self, _: u32, _: &[u8]) -> Result<Vec<(f64, f64)>, String> { Ok(Vec::new()) }
     fn remove(&self, _: u32, _: f64, _: f64) -> Vec<(f64, f64)> { Vec::new() }
+    fn abort(&self, _: u32) {}
     fn set_timestamp_offset(&self, _: u32, _: f64) {}
     fn end_of_stream(&self, _: bool) {}
     fn player(&self) -> Result<Arc<dyn MediaPlayer>, String> { Err("none".into()) }

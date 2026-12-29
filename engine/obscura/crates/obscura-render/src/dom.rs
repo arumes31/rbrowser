@@ -1281,6 +1281,7 @@ impl DomLayout {
     /// box into exactly that owner. A nested scroller's own border box thus
     /// contributes to the outer area, while its hidden inner overflow only
     /// contributes to the nested area.
+    #[cfg(test)]
     pub(crate) fn scroll_tree(
         &self,
         tree: &DomTree,
