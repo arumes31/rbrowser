@@ -11,7 +11,7 @@ Persistent state lives in `%LOCALAPPDATA%\rBrowser` (override with `RBROWSER_PRO
 | `extensions/` | Installed add-ons and userscripts, and what they stored |
 | `storage/` | Per-origin cookies and `localStorage` |
 | `adblock/` | Downloaded EasyList and EasyPrivacy filter lists (refreshed weekly) |
-| `lock`, `open-request` | Keep one rBrowser per profile: a second start hands its address or add-on file to the running window |
+| `lock`, `open-request.*` | Keep one rBrowser per profile: a second start hands its address or add-on file to the running window |
 
 `%LOCALAPPDATA%\rBrowser\fonts` is a cache of links to the system fonts, whatever the profile. Do not put files there.
 
