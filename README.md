@@ -23,7 +23,7 @@
     <img alt="rBrowser 1080p walkthrough across docs.rs, Wikipedia, The Guardian, and GitHub" src=".github/assets/demo.gif" width="100%">
   </a>
   <br>
-  <sub>Recorded at 1920&times;1080 &middot; <a href=".github/assets/demo.webp">Lightweight WebP demo</a> &middot; <a href=".github/assets/README.md">Regeneration script</a></sub>
+  <sub>Composed from real 1920&times;1080 page captures &middot; <a href=".github/assets/demo.webp">Lightweight WebP demo</a> &middot; <a href=".github/assets/README.md">Regeneration script</a></sub>
 </p>
 
 <!-- Optional MP4 upload placeholder: drop a GitHub user-attachments MP4 link here if desired. -->

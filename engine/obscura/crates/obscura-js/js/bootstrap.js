@@ -3,6 +3,15 @@
 // rbrowser: the engine's own collections and promises. Pages that replace window.Map/Set/Promise
 // with polyfills (work24.go.kr) broke every internal Map and with it attributes and rAF.
 const { Map, Set, WeakMap, WeakSet, WeakRef, Promise } = globalThis;
+// rbrowser: responses of other origins (frames, scripts, styles) pass through JSON here. A page's own
+// JSON.parse must not see them, nor its Promise.prototype.then: `await` calls that when `constructor`
+// is not the builtin's.
+const JSON = { parse: globalThis.JSON.parse, stringify: globalThis.JSON.stringify };
+const _defineProperty = Object.defineProperty;
+const _ownPromise = (promise) => {
+  try { _defineProperty(promise, 'constructor', { __proto__: null, value: Promise }); } catch (_) {} // not a promise
+  return promise;
+};
 
 // deno_core installs its privileged bridge in the page's V8 context. Capture
 // it in this private bootstrap closure. The host removes the public global
@@ -262,11 +271,6 @@ function _attr(op, el, a, b) {
   fn = fn || el[op];
   return op === 'setAttribute' ? fn.call(el, a, b) : fn.call(el, a);
 }
-// Mark a function with an exact native-code toString (used for accessors).
-function _markNativeAs(fn, str) {
-  if (typeof fn === 'function') _nativeStrSet(fn, str);
-  return fn;
-}
 // The last registration for a function decides what it prints, whichever of
 // the two forms it takes.
 function _markNativeGetter(fn, key) { _nativeStrSet(fn, ['get', key]); }
@@ -453,11 +457,11 @@ async function __fetchDynClassicScript(task) {
     body = _decodeDataScriptUrl(task.url);
   } else {
     const startTime = _performanceNow();
-    const raw = await __obscuraCore.ops.op_fetch_url(
-      task.url, "GET", "{}", new Uint8Array(0), task.pageOrigin, "no-cors", "same-origin", "Script"
-    );
+    const raw = await _ownPromise(__obscuraCore.ops.op_fetch_url(
+      task.url, "GET", "{}", new Uint8Array(0), _realmFrameId, "no-cors", "same-origin", "Script"
+    ));
     const parsed = JSON.parse(raw);
-    _recordResourceTiming(task.url, 'script', startTime, _performanceNow(), task.pageOrigin, parsed);
+    _recordResourceTiming(task.url, 'script', startTime, _performanceNow(), _realmOrigin(), parsed);
     // The HTML script-fetch algorithm treats an unsuccessful HTTP response
     // as a network error. Evaluating its response body is both observably
     // unlike browsers and dangerous: JSON error payloads and diagnostic HTML
@@ -589,9 +593,8 @@ function _resolveResourceUrl(src) {
   try { baseUrl = baseHref ? new URL(baseHref, docUrl).href : docUrl; }
   catch(e) { baseUrl = docUrl; }
   try {
-    return src.startsWith('http') || src.startsWith('data:')
-      ? src
-      : new URL(src, baseUrl).href;
+    // rbrowser: "httpfoo/a.css" is a relative path too.
+    return new URL(src, baseUrl).href;
   } catch(e) { return src; }
 }
 
@@ -704,34 +707,41 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
   }
   seen.add(url);
   const startTime = _performanceNow();
-  const raw = await __obscuraCore.ops.op_fetch_url(
-    url, "GET", "{}", new Uint8Array(0), pageOrigin, "no-cors", "same-origin", "Stylesheet"
-  );
+  const raw = await _ownPromise(__obscuraCore.ops.op_fetch_url(
+    url, "GET", "{}", new Uint8Array(0), _realmFrameId, "no-cors", "same-origin", "Stylesheet"
+  ));
   const parsed = JSON.parse(raw);
   _recordResourceTiming(url, 'link', startTime, _performanceNow(), pageOrigin, parsed);
   if (parsed.blocked || parsed.status >= 400 || parsed.status === 0) {
     throw new Error("Stylesheet fetch failed: " + url);
   }
+  // rbrowser: @import resolves against the URL after redirects.
+  const responseUrl = parsed.url || url;
   let css = parsed.body || "";
   const imports = [];
   // @import is only valid before ordinary rules. Removing it here lets the
   // renderer consume the imported rules from the materialized <style>.
-  css = css.replace(
-    /@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^'"\s;)]+))\s*\)?\s*([^;]*);/gi,
-    (statement, doubleQuoted, singleQuoted, bare, media) => {
-      const target = doubleQuoted || singleQuoted || bare || "";
-      if (_cssImportApplies(media || "")) {
-        try {
-          imports.push(new URL(target, url).href);
-        } catch(e) {}
-      }
-      return "";
+  // rbrowser: only leading rules count, so an @import inside a comment stays a comment.
+  const importHead = /^(?:\s+|\/\*[\s\S]*?\*\/|@charset[^;{]*;|@layer\s[^;{]*;)*/i;
+  const importRule = /^@import(?=[\s"'])\s*(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^'"\s;)]+))\s*\)?\s*([^;]*);/i;
+  let head = "";
+  for (;;) {
+    const skipped = importHead.exec(css)[0];
+    head += skipped;
+    css = css.slice(skipped.length);
+    const rule = importRule.exec(css);
+    if (!rule) break;
+    css = css.slice(rule[0].length);
+    if (_cssImportApplies(rule[4] || "")) {
+      try {
+        imports.push(new URL(rule[1] || rule[2] || rule[3], responseUrl).href);
+      } catch(e) {}
     }
-  );
+  }
+  css = head + css;
   const imported = await Promise.all(imports.map(importUrl =>
     _fetchLinkedCss(importUrl, pageOrigin, depth + 1, new Set(seen))
   ));
-  const responseUrl = parsed.url || url;
   const parts = imported.map(result => result.css).filter(Boolean);
   parts.push(_rebaseCssUrls(css, responseUrl));
   let ownOriginClean = false;
@@ -766,10 +776,8 @@ async function _loadLinkedStylesheet(c) {
     else c.removeAttribute('disabled');
   }
   const fullUrl = _resolveResourceUrl(href);
-  let pageOrigin = "";
-  try { pageOrigin = new URL(_domParse("document_url") || "about:blank").origin; } catch(e) {}
   try {
-    const loaded = await _fetchLinkedCss(fullUrl, pageOrigin);
+    const loaded = await _fetchLinkedCss(fullUrl, _realmOrigin());
     __obscuraCore.ops.op_external_stylesheet_set(
       c._nid, loaded.css, loaded.responseUrl, loaded.originClean,
       globalThis.__obscura_frameId || 0
@@ -968,6 +976,9 @@ const _consoleObjectId = (value) => {
   const objectId = "console-" + (globalThis.__obscura_frameId >>> 0) + "-" + (++_consoleOid);
   const store = globalThis.__obscura_objects || (globalThis.__obscura_objects = {});
   store[objectId] = value;
+  // rbrowser: as many as the host keeps (MAX_CONSOLE_OBJECTS in runtime.rs); each logged object
+  // stayed alive for the life of the page.
+  delete store["console-" + (globalThis.__obscura_frameId >>> 0) + "-" + (_consoleOid - 1000)];
   return objectId;
 };
 const _consoleRemoteObject = (value) => {
@@ -2497,7 +2508,8 @@ function __prepareInsertedScript(script) {
     }
     return;
   }
-  if (scriptType && !isModule && scriptType !== 'text/javascript' && scriptType !== 'application/javascript') {
+  // rbrowser: the same list as is_javascript_mime in module_loader.rs.
+  if (scriptType && !isModule && !/^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(scriptType)) {
     return;
   }
   // HTML "prepare the script element": classic scripts with `nomodule` do not
@@ -2528,12 +2540,10 @@ function __prepareInsertedScript(script) {
       console.error('Dynamic script URL resolve failed (' + src + '):', e.message);
       fullUrl = src;
     }
-    const pageOrigin = (function() { try { return new URL(baseUrl).origin; } catch(e) { return ""; } })();
     const task = {
       url: fullUrl,
       isModule,
       nid: script._nid,
-      pageOrigin,
       charset: script.getAttribute('charset') || '',
       fireEvent: (type) => _fireResourceEvent(script, type),
     };
@@ -2577,7 +2587,6 @@ function __prepareInsertedScript(script) {
       url: dataUrl,
       isModule: true,
       nid: script._nid,
-      pageOrigin: "",
       fireEvent: (type) => _fireResourceEvent(script, type),
       delaysLoad: globalThis.document?.readyState !== 'complete',
     };
@@ -4330,7 +4339,7 @@ class Animation {
   }
   _native(action, value = 0) {
     try {
-      const changed = !!__obscuraCore.ops.op_waapi_control?.(this._nativeId, action, Number(value) || 0);
+      const changed = !!__obscuraCore.ops.op_waapi_control?.(this._nativeId, action, Number(value) || 0, _realmFrameId);
       if (changed) _domMutationEpoch++;
       return changed;
     }
@@ -4350,7 +4359,7 @@ class Animation {
         : this.effect._timing.iterations,
       iterationsInfinite: this.effect._timing.iterations === Infinity,
     };
-    try { this._registered = !!__obscuraCore.ops.op_waapi_create?.(JSON.stringify(input)); }
+    try { this._registered = !!__obscuraCore.ops.op_waapi_create?.(JSON.stringify(input), _realmFrameId); }
     catch (_) { this._registered = false; }
     if (this._registered) {
       _waapiAnimations.add(this);
@@ -5778,9 +5787,8 @@ class Element extends Node {
     if (!submission && _attr('hasAttribute', this, 'srcdoc')) { this._loadIframeSrcdoc(); return; }
     if (url === 'about:blank' || !url) { this._resetIframeFrame(); if (submission) _ensureInitialFrameRealm(this); return; }
     let fullUrl = url;
-    if (!url.includes('://')) {
-      try { fullUrl = new URL(url, _domParse("document_url") || "about:blank").href; } catch(e) {}
-    }
+    // rbrowser: against the base URL, and "a?u=http://x" is relative as well.
+    try { fullUrl = new URL(url, _documentBase() || "about:blank").href; } catch(e) {}
     // Both the src setter and the parser sweep in __obscura_init reach here, so
     // a frame the page assigned before init must not be fetched a second time.
     if (!submission && this._iframeLoadingUrl === fullUrl) return;
@@ -5806,19 +5814,21 @@ class Element extends Node {
           return JSON.stringify({ status: 200, body: html, url: fullUrl });
         })
       : __obscuraCore.ops.op_fetch_url(
-      fullUrl, method, headers, body, pageOrigin,
+      fullUrl, method, headers, body, _realmFrameId,
       'no-cors', submission ? 'include' : 'same-origin', 'Document'
     );
-    load.then(raw => {
+    // rbrowser: awaited, not .then(): the page could replace that and read another origin's document.
+    (async () => {
+      const raw = await _ownPromise(load);
       if (el._iframeRequest !== request) return;
       const response = JSON.parse(raw);
       _recordResourceTiming(fullUrl, 'iframe', iframeStart, _performanceNow(), pageOrigin, response);
-      if (!response.blocked && response.status > 0 && response.status < 400) {
+      // rbrowser: an error page is a document as well.
+      if (!response.blocked && response.status > 0) {
         const html = response.body || '';
         const loadedUrl = response.url || fullUrl;
         el._iframeLoadedUrl = loadedUrl;
-        el._iframeOpaque = _sandboxOpaqueOrigin;
-        try { el._iframeOpaque ||= new URL(loadedUrl).origin !== pageOrigin; } catch (_) { el._iframeOpaque = true; }
+        el._iframeOpaque = _sandboxOpaqueOrigin || !__obscuraCore.ops.op_url_same_origin(loadedUrl, _realmFrameId);
         // The host fires load after creating the realm and running its scripts.
         const box = el.getBoundingClientRect();
         if (el._frameId) globalThis.__obscura_forgetFrame(el._frameId);
@@ -5851,7 +5861,7 @@ class Element extends Node {
       // addEventListener('load', ...) listeners all run. Calling el.onload()
       // directly bypasses listeners registered via addEventListener.
       el.dispatchEvent(new Event('load'));
-    }).catch(() => {
+    })().catch(() => {
       if (el._iframeRequest !== request) return;
       el._iframeLoadedUrl = fullUrl;
       el._iframeDoc = new _IframeDocument('<!DOCTYPE html><html><head></head><body></body></html>', fullUrl, el);
@@ -6121,8 +6131,8 @@ class Element extends Node {
     const enctype = (submitter?.getAttribute('formenctype') || _attr('getAttribute', this, 'enctype') || '').trim().toLowerCase();
     const multipart = method === 'POST' && enctype === 'multipart/form-data';
     if (method !== 'POST') {
-      const sep = targetUrl.includes('?') ? '&' : '?';
-      targetUrl += encoded ? sep + encoded : '';
+      // rbrowser: the fields replace the action's query and stay in front of its fragment.
+      try { const url = new URL(targetUrl); url.search = encoded; targetUrl = url.href; } catch (e) {}
     }
     const owner = this.ownerDocument || document;
     const target = submitter?.getAttribute('formtarget') ?? _attr('getAttribute', this, 'target') ??
@@ -6150,6 +6160,7 @@ class Element extends Node {
       }
       return;
     }
+    if (!multipart && _navigateAncestor(targetName, targetUrl, method === 'POST' ? 'POST' : 'GET', method === 'POST' ? encoded : '')) return;
     if (multipart && _realmFrameId) {
       throw new DOMException('Multipart form submission from frames is not supported.', 'NotSupportedError');
     }
@@ -8425,16 +8436,27 @@ function _mediaStartClock(el, s) {
   _mediaSettle(s, ([resolve]) => resolve());
   _mediaSchedule(el, s);
 }
+// rbrowser: a player keeps its whole file. Those of elements outside the document (new
+// Audio(url).play()) end here; the last 32 stay for a replay, older ones close and load again.
+const _mediaEnded = [];
 function _mediaEnd(el, s, t) {
   if (el.loop) { el.currentTime = 0; return; }
   s.base = Number.isFinite(s.duration) ? s.duration : t;
   s.paused = true; s.ended = true; s.running = false;
   if (s.id) _mediaOp('op_media_set_playing')(s.id, false, s.base);
+  if (s.id && !s.source && !el.isConnected) {
+    _mediaEnded.push(s);
+    const old = _mediaEnded.length > 32 ? _mediaEnded.shift() : null;
+    if (old && old.ended && old.id && !_mediaEnded.includes(old)) { _mediaOp('op_media_close')(old.id); old.id = 0; }
+  }
   _mediaFire(el, 'timeupdate');
   _mediaFire(el, 'pause');
   _mediaFire(el, 'ended');
 }
 function _mediaTick(el, s) {
+  // rbrowser: an element taken out of the document pauses, as in HTML; one never inserted plays on.
+  if (el.isConnected) s.connected = true;
+  else if (s.connected) { s.connected = false; if (!s.paused) { el.pause(); return; } }
   const t = _mediaTime(s);
   const r = _mediaPresent(el, s, t);
   if (r === 1 && !s.shown) { s.shown = true; }
@@ -8533,15 +8555,21 @@ function _mediaLoad(el) {
   if (source) { source._attach(el, s); return; }
   if (!_mediaOp('op_media_open')) { queueMicrotask(() => gen === s.gen && _mediaFail(el, s, 4, 'Media playback is not available.')); return; }
   // shortcut: the whole file is downloaded before playback (no Range requests); stream it when files get big.
-  _fetch(chosen.url, { credentials: el.crossOrigin === 'use-credentials' ? 'include' : 'same-origin', mode: 'no-cors' }, 'Media')
-    .then(async (response) => {
+  // rbrowser: not through fetch() and Response: the page can replace their methods, and a file of
+  // another origin plays without being readable.
+  (async () => {
+      const start = _performanceNow();
+      const response = JSON.parse(await _ownPromise(__obscuraCore.ops.op_fetch_url(chosen.url, 'GET', '{}', new Uint8Array(0),
+        _realmFrameId, 'no-cors', el.crossOrigin === 'use-credentials' ? 'include' : 'same-origin', 'Media')));
+      _recordResourceTiming(chosen.url, 'Media', start, _performanceNow(), _realmOrigin(), response);
+      const bytes = typeof response.bodyRid === 'number' ? await _ownPromise(__obscuraCore.ops.op_fetch_body(response.bodyRid))
+        : response.bodyBase64 ? _base64ToUint8Array(response.bodyBase64) : new TextEncoder().encode(response.body || '');
       if (gen !== s.gen) return;
+      if (response.blocked || response.corsBlocked) throw new Error('Failed to fetch');
       if (response.status && (response.status < 200 || response.status >= 300)) throw new Error('HTTP ' + response.status);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (gen !== s.gen) return;
-      const type = chosen.type || (response.headers.get('content-type') || '').split(';')[0].trim()
+      const type = chosen.type || String(response.headers?.['content-type'] || '').split(';')[0].trim()
         || _mediaGuessType(chosen.url, el.localName === 'audio' ? 'audio/mp4' : 'video/mp4');
-      const info = JSON.parse(await _mediaOp('op_media_open')(bytes, _mediaGuessType(chosen.url, type)));
+      const info = JSON.parse(await _mediaOp('op_media_open')(bytes, _mediaGuessType(chosen.url, type), _realmFrameId));
       if (gen !== s.gen) { _mediaOp('op_media_close')(info.id); return; }
       s.id = info.id; s.info = info;
       s.duration = info.duration == null ? NaN : info.duration;
@@ -8553,7 +8581,7 @@ function _mediaLoad(el) {
       _mediaFire(el, 'loadedmetadata');
       if (!info.hasVideo) { s.shown = true; _mediaReady(el, s); return; }
       _mediaSchedule(el, s, 0);
-    })
+    })()
     .catch((error) => {
       if (gen !== s.gen) return;
       _mediaFail(el, s, error instanceof SyntaxError || /HTTP/.test(error && error.message) ? 2 : 4, String(error && error.message || error));
@@ -8628,6 +8656,12 @@ class HTMLMediaElement extends Element {
       return Promise.reject(new DOMException('The element has no supported sources.', 'NotSupportedError'));
     }
     if (s.networkState === 0) _mediaLoad(this);
+    // rbrowser: its player was closed after it ended (see _mediaEnded).
+    else if (!s.id && !s.source && s.readyState >= 3) {
+      const from = s.ended ? 0 : s.base;
+      _mediaLoad(this);
+      s.base = from;
+    }
     if (s.ended) { s.ended = false; this.currentTime = 0; }
     const promise = new Promise((resolve, reject) => s.plays.push([resolve, reject]));
     if (s.paused) {
@@ -8861,10 +8895,12 @@ class SourceBuffer extends Node { // EventTarget is Node here, assigned later in
   }
   _run(work) {
     this._updating = true;
+    // rbrowser: abort() ends this run only; one started right after it has its own number.
+    const run = this._runs = (this._runs || 0) + 1;
     if (this._source._readyState === 'ended') { this._source._readyState = 'open'; _mediaFire(this._source, 'sourceopen'); }
     queueMicrotask(() => _mediaFire(this, 'updatestart'));
     setTimeout(() => {
-      if (!this._updating) return; // aborted
+      if (!this._updating || run !== this._runs) return; // aborted
       let failed = false;
       try { work(); } catch (error) { failed = true; console.error(error); }
       this._updating = false;
@@ -8888,7 +8924,14 @@ class SourceBuffer extends Node { // EventTarget is Node here, assigned later in
       this._ranges = JSON.parse(_mediaOp('op_mse_remove')(this._source._id, this._id, Number(start), Number(end)));
     });
   }
-  abort() { this._updating = false; _mediaFire(this, 'abort'); }
+  // rbrowser: also forgets a half appended segment, and tells players that wait for updateend.
+  abort() {
+    if (this._source._id) _mediaOp('op_mse_abort')(this._source._id, this._id);
+    if (!this._updating) return;
+    this._updating = false;
+    _mediaFire(this, 'abort');
+    _mediaFire(this, 'updateend');
+  }
   changeType(type) { this._type = String(type); }
 }
 _defineHandlers(SourceBuffer.prototype, ['updatestart', 'update', 'updateend', 'error', 'abort']);
@@ -8970,7 +9013,7 @@ class MediaSource extends Node {
   clearLiveSeekableRange() {}
   _attach(el, s) {
     const create = _mediaOp('op_mse_create');
-    this._id = create ? create() : 0;
+    this._id = create ? create(_realmFrameId) : 0;
     if (!this._id) { queueMicrotask(() => _mediaFail(el, s, 4, 'MediaSource is not available.')); return; }
     this._el = el; this._state = s; s.source = this;
     // The id is shared with the player that op_mse_player opens once every buffer has its init segment.
@@ -9950,9 +9993,6 @@ globalThis.outerWidth = 1920; globalThis.outerHeight = 1080;
 globalThis.scrollX = 0; globalThis.scrollY = 0;
 globalThis.pageXOffset = 0; globalThis.pageYOffset = 0;
 
-globalThis.__fetchInterceptEnabled = false;
-globalThis.__fetchInterceptCallback = null; // Set by CDP to handle paused requests
-
 // charCode -> 6-bit value reverse table for base64 decode. -1 for any byte not
 // in the standard alphabet, which mirrors String.indexOf's miss exactly, so the
 // bitmath below stays byte-identical to the old indexOf path including on
@@ -10184,7 +10224,6 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   if (fetchCredentials !== "omit" && fetchCredentials !== "same-origin" && fetchCredentials !== "include") {
     throw new TypeError("Failed to execute 'fetch': '" + fetchCredentials + "' is not a valid RequestCredentials value");
   }
-  const pageOrigin = (function() { try { const u = new URL(_domParse("document_url") || "about:blank"); return u.origin; } catch(e) { return ""; } })();
   const initSignal = init.signal;
   const inputSignal = initSignal !== undefined ? initSignal : (request ? request.signal : null);
   if (inputSignal != null && !_abortSignalState(inputSignal)) {
@@ -10205,15 +10244,15 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   let raw;
   const fetchStart = _performanceNow();
   try {
-    raw = await __obscuraCore.ops.op_fetch_url(url, method, hdrs, body, pageOrigin, fetchMode, fetchCredentials,
-      signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType);
+    raw = await _ownPromise(__obscuraCore.ops.op_fetch_url(url, method, hdrs, body, _realmFrameId, fetchMode, fetchCredentials,
+      signal ? { cancel_rid: cancelRid, destination: resourceType } : resourceType));
   } catch (error) {
     cleanup();
     throw signalState && signalState.aborted ? signalState.reason : error;
   }
   if (signalState && signalState.aborted) { cleanup(); throw signalState.reason; }
   const parsed = JSON.parse(raw);
-  _recordResourceTiming(url, resourceType, fetchStart, _performanceNow(), pageOrigin, parsed);
+  _recordResourceTiming(url, resourceType, fetchStart, _performanceNow(), _realmOrigin(), parsed);
   if (parsed.blocked) {
     cleanup();
     const err = new TypeError('net::ERR_FAILED');
@@ -10224,6 +10263,10 @@ const _fetch = (async function _fetch(input, init = {}, resourceType = "Fetch") 
   if (parsed.corsBlocked) {
     cleanup();
     throw new TypeError('Failed to fetch: ' + (parsed.corsError || 'CORS error'));
+  }
+  if (fetchRedirect === 'error' && parsed.redirected) {
+    cleanup();
+    throw new TypeError('Failed to fetch');
   }
   const respType = parsed.status === 0 || parsed.opaque ? "opaque" : (parsed.cors ? "cors" : "basic");
   const exposeRedirectMetadata = respType !== "opaque" && fetchRedirect === "follow";
@@ -10357,7 +10400,9 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   #url = "";
   #headers = {};
   #responseHeaders = {};
-  #aborted = false;
+  // rbrowser: open() and abort() end the request in flight. A flag was reset by the next open(),
+  // so the old response arrived in the new request.
+  #generation = 0;
   #overrideMime = null;
   #async = true;
 
@@ -10383,7 +10428,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
     this.#async = async_ === undefined || !!async_;
     this.#headers = {};
     this.#responseHeaders = {};
-    this.#aborted = false;
+    this.#generation++;
     this.#status = 0;
     this.#statusText = "";
     this.#responseText = "";
@@ -10414,9 +10459,8 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
   send(body) {
     if (this.#readyState !== 1) return;
-    if (this.#aborted) return;
 
-    const xhr = this;
+    const xhr = this, generation = this.#generation;
     this._fireEvent('loadstart');
 
     // Same rule as fetch: always resolve through the URL parser.
@@ -10432,7 +10476,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       mode: 'cors',
       credentials: this.#withCredentials ? 'include' : 'same-origin',
     }, 'XHR').then(async (resp) => {
-      if (xhr.#aborted) return;
+      if (xhr.#generation !== generation) return;
 
       xhr.#status = resp.status;
       xhr.#statusText = resp.statusText || '';
@@ -10452,7 +10496,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       // Emscripten loaders fetch .wasm and data files this way, so they saw
       // corrupted assets while fetch() was byte-correct.
       const buffer = await resp.arrayBuffer();
-      if (xhr.#aborted) return;
+      if (xhr.#generation !== generation) return;
 
       const wantsText = xhr.#responseType === '' || xhr.#responseType === 'text'
                      || xhr.#responseType === 'json' || xhr.#responseType === 'document';
@@ -10465,6 +10509,7 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
 
       xhr.#responseText = text;
       xhr._setReadyState(3); // LOADING
+      if (xhr.#generation !== generation) return;
 
       switch (xhr.#responseType) {
         case 'json':
@@ -10488,15 +10533,16 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
       }
 
       xhr._setReadyState(4); // DONE
+      if (xhr.#generation !== generation) return;
       xhr._fireEvent('load');
       xhr._fireEvent('loadend');
     }).catch((err) => {
-      if (xhr.#aborted) return;
+      if (xhr.#generation !== generation) return;
       xhr.#status = 0;
       xhr.#readyState = 4;
       xhr._fireEvent('readystatechange');
       if (err && err.__aborted) {
-        xhr.#aborted = true;
+        xhr.#generation++;
         xhr._fireEvent('abort');
         xhr._fireEvent('loadend');
       } else {
@@ -10509,17 +10555,16 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   #sendSync(url, body) {
     const headers = _filterRequestHeaders(this.#headers);
     const bytes = _serializeBody(body, headers);
-    const pageOrigin = (() => { try { return new URL(_domParse("document_url") || "about:blank").origin; } catch (e) { return ""; } })();
     let parsed;
     const syncStart = _performanceNow();
     try {
       parsed = JSON.parse(__obscuraCore.ops.op_fetch_url_sync(url, String(this.#method).toUpperCase(), JSON.stringify(headers),
-        bytes, pageOrigin, this.#withCredentials ? 'include' : 'same-origin', this.#timeout >>> 0));
+        bytes, _realmFrameId, this.#withCredentials ? 'include' : 'same-origin', this.#timeout >>> 0));
     } catch (error) {
       parsed = { failed: String(error && error.message || error) };
     }
     if (parsed.syncUnavailable) return false;
-    _recordResourceTiming(url, 'xmlhttprequest', syncStart, _performanceNow(), pageOrigin, parsed);
+    _recordResourceTiming(url, 'xmlhttprequest', syncStart, _performanceNow(), _realmOrigin(), parsed);
     if (parsed.failed !== undefined || parsed.blocked || parsed.corsBlocked) {
       this.#status = 0;
       this.#readyState = 4;
@@ -10546,13 +10591,14 @@ globalThis.XMLHttpRequest = class XMLHttpRequest extends XMLHttpRequestEventTarg
   }
 
   abort() {
-    this.#aborted = true;
+    this.#generation++;
     if (this.#readyState > 0 && this.#readyState < 4) {
       this._setReadyState(4);
       this._fireEvent('abort');
       this._fireEvent('loadend');
     }
-    this.#readyState = 0;
+    // A handler may have opened the next request.
+    if (this.#readyState === 4) this.#readyState = 0;
   }
 
   _setReadyState(state) {
@@ -10723,12 +10769,16 @@ if (typeof Request === 'undefined') {
         cache: this.cache,
       });
     }
-    async text() { return this.body ? String(this.body) : ''; }
+    // rbrowser: the bytes fetch() would send; String() made "[object ArrayBuffer]" of binary bodies.
+    async #bytes(headers = {}) {
+      return _serializeBody(this.body instanceof ReadableStream ? await _readResponseStream(this.body) : this.body, headers);
+    }
+    async arrayBuffer() { return _arrayBufferFromBytes(await this.#bytes()); }
+    async text() { return new TextDecoder().decode(await this.arrayBuffer()); }
     async json() { return JSON.parse(await this.text()); }
-    async arrayBuffer() { return new TextEncoder().encode(await this.text()).buffer; }
     async blob() {
-      const ct = this.headers && this.headers.get ? (this.headers.get('content-type') || '') : '';
-      return new Blob(this.body != null ? [this.body] : [], { type: ct });
+      const headers = {}, bytes = await this.#bytes(headers);
+      return new Blob([bytes], { type: this.headers.get('content-type') || headers['Content-Type'] || '' });
     }
   };
 }
@@ -10798,6 +10848,12 @@ if (typeof Response === 'undefined') {
       this._bodyUsed = true;
       if (this._bodyAborted) throw this._bodyAbortReason;
     }
+    async _allBytes() {
+      this._consumeBody();
+      // rbrowser: once `.body` started streaming, the bytes come from that stream only.
+      const stream = this._streamSource || (this._bodyChunks && this._bodyStream);
+      return stream ? _readResponseStream(stream) : this._fetchBody ? this._fetchBody.promise : this._bodyBytes;
+    }
     get body() {
       if (this._streamSource) return this._streamSource;
       if (this._bodyNull) return null;
@@ -10816,25 +10872,26 @@ if (typeof Response === 'undefined') {
             const chunks = fetchBody && fetchBody.resource.consumers === 1
               ? __obscuraCore.ops.op_fetch_body_stream(fetchBody.resource.rid) : 0;
             if (chunks) {
-              this._bodyChunks = chunks;
-              (async () => {
-                try {
-                  for (;;) {
-                    const bytes = await __obscuraCore.ops.op_fetch_body_chunk(chunks);
-                    if (!bytes.length) break;
-                    controller.enqueue(bytes);
-                  }
-                  deliver(await fetchBody.promise);
-                } catch (error) {
-                  try { controller.error(error); } catch (e) {}
-                } finally {
-                  __obscuraCore.ops.op_try_close(chunks);
-                }
-              })();
+              this._bodyChunks = chunks; // read by pull()
               return;
             }
             if (fetchBody) fetchBody.promise.then(deliver, error => controller.error(error));
             else deliver(this._bodyBytes);
+          },
+          // rbrowser: one chunk per pull, so an unread stream stops the download (backpressure).
+          pull: async (controller) => {
+            const chunks = this._bodyChunks;
+            if (!chunks) return;
+            try {
+              const bytes = await __obscuraCore.ops.op_fetch_body_chunk(chunks);
+              if (bytes.length) { controller.enqueue(bytes); return; }
+              const rest = await this._fetchBody.promise;
+              if (rest.length) controller.enqueue(rest);
+              controller.close();
+            } catch (error) {
+              try { controller.error(this._bodyAborted ? this._bodyAbortReason : error); } catch (e) {}
+            }
+            __obscuraCore.ops.op_try_close(chunks);
           },
           cancel: () => {
             this._bodyUsed = true;
@@ -10851,24 +10908,28 @@ if (typeof Response === 'undefined') {
         stream.getReader = function () {
           const reader = getReader();
           const read = reader.read.bind(reader), cancel = reader.cancel.bind(reader);
-          reader.read = function () { response._bodyUsed = true; return read(); };
-          reader.cancel = function (reason) { response._bodyUsed = true; return cancel(reason); };
+          reader.read = function () { if (response._bodyStream === stream) response._bodyUsed = true; return read(); }; // not after clone()
+          reader.cancel = function (reason) { if (response._bodyStream === stream) response._bodyUsed = true; return cancel(reason); };
           return reader;
         };
         stream.releaseLock = function () {
-          response._bodyUsed = true;
+          if (response._bodyStream === stream) response._bodyUsed = true;
           stream.locked = false;
         };
       }
       return this._bodyStream;
     }
     get bodyUsed() { return this._bodyUsed || !!this._streamSource?._disturbed; }
-    async text() { this._consumeBody(); return _decodeBodyWithCharset(this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes, this.headers); }
-    async json() { this._consumeBody(); return JSON.parse(await _decodeBodyWithCharset(this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes, this.headers)); }
-    async arrayBuffer() { this._consumeBody(); return _arrayBufferFromBytes(this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes); }
-    async blob() { this._consumeBody(); return new Blob([this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes]); }
+    async text() { return _decodeBodyWithCharset(await this._allBytes(), this.headers); }
+    async json() { return JSON.parse(await _decodeBodyWithCharset(await this._allBytes(), this.headers)); }
+    async arrayBuffer() { return _arrayBufferFromBytes(await this._allBytes()); }
+    async blob() { return new Blob([await this._allBytes()]); }
     clone() {
       if (this.bodyUsed || this._streamSource?.locked || this._bodyStream?.locked) throw new TypeError('Body is already consumed or locked');
+      if (this._bodyChunks && !this._streamSource) { // rbrowser: already streaming: both copies read that stream
+        this._streamSource = this._bodyStream;
+        this._bodyStream = null;
+      }
       if (this._streamSource) {
         const [left, right] = this._streamSource.tee();
         this._streamSource = left;
@@ -13523,28 +13584,15 @@ const _eventSetAdd = Function.prototype.call.bind(WeakSet.prototype.add);
 const _eventSetHas = Function.prototype.call.bind(WeakSet.prototype.has);
 const _eventSetDelete = Function.prototype.call.bind(WeakSet.prototype.delete);
 globalThis.__obscura_dispatchDomEvent = _dispatchDomEvent;
-let _hasStickyActivation = false;
-// rbrowser: when the last activation-triggering input event arrived (transient activation).
-let _lastActivationAt = -Infinity;
-const _activationClock = Date.now;
+// rbrowser: grants no user activation: any script can call this. The host notes real input.
 globalThis.__obscura_markTrusted = function(ev) {
-  try {
-    if (ev) {
-      _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, ev);
-      if ((ev.type === 'keydown' && ev.key !== 'Escape') || ev.type === 'mousedown'
-          || (ev.type === 'pointerdown' && ev.pointerType === 'mouse')
-          || (ev.type === 'pointerup' && ev.pointerType !== 'mouse') || ev.type === 'touchend') {
-        _hasStickyActivation = true;
-        _lastActivationAt = _activationClock();
-      }
-    }
-  } catch (_e) {}
+  try { if (ev) _eventSetAdd(__obscuraCore.ops.__obscura_eventTrust, ev); } catch (_e) {}
   return ev;
 };
 
 // rbrowser: opens a new window for http(s) or about:blank and returns the window this page can
 // reach (null when refused or noopener). Like Chrome's popup blocker it needs transient user
-// activation, 5 s after a click or key press, and consumes it.
+// activation, 5 s after a click or key press, and consumes it; Rust checks that and the scheme.
 // rbrowser: noreferrer (rel=noreferrer, referrerpolicy=no-referrer, the window.open feature) drops
 // the Referer of the new window's request (see server.rs take_live_pending_popups).
 function _relNoReferrer(element) {
@@ -13552,21 +13600,24 @@ function _relNoReferrer(element) {
     || String(element.getAttribute('referrerpolicy') || '').trim().toLowerCase() === 'no-referrer';
 }
 function _openWindow(url, opener, post, noreferrer) {
-  if (!(_activationClock() - _lastActivationAt < 5000)) return null;
   const href = _resolveUrl(url === undefined || url === null || String(url) === '' ? 'about:blank' : url);
-  if (!/^(https?:\/\/|about:blank$)/i.test(href)) return null;
-  _lastActivationAt = -Infinity;
   if (post) {
-    __obscuraCore.ops.op_open_window_post(href, post.body, post.type, !noreferrer);
+    __obscuraCore.ops.op_open_window_post(href, post.body, post.type, !noreferrer, _realmFrameId);
     return null;
   }
-  const token = __obscuraCore.ops.op_open_window(href, !!opener, !noreferrer);
+  const token = __obscuraCore.ops.op_open_window(href, !!opener, !noreferrer, _realmFrameId);
   return token ? _openedWindow(token, href) : null;
 }
 
 // rbrowser: follows an activated link to its target: a new window for `_blank` or a name no frame
 // has, a child frame of that name, or this document. A `_blank` link without user activation does
 // nothing, as in Chrome.
+// rbrowser: _top and _parent name an embedding document, not this frame.
+function _navigateAncestor(target, url, method = 'GET', body = '') {
+  if (_realmFrameId === 0 || (target !== '_top' && target !== '_parent')) return false;
+  __obscuraCore.ops.op_navigate_ancestor(url, method, body, _realmFrameId, target === '_top');
+  return true;
+}
 globalThis.__obscura_followHyperlink = function(link, href) {
   const owner = link.ownerDocument || document;
   const target = String(link.getAttribute('target') ?? owner.querySelector('base[target]')?.getAttribute('target') ?? '').trim();
@@ -13583,7 +13634,7 @@ globalThis.__obscura_followHyperlink = function(link, href) {
     _openWindow(href, false, undefined, _relNoReferrer(link));
     return;
   }
-  location.assign(href);
+  if (!_navigateAncestor(name, _resolveUrl(href))) location.assign(href);
 };
 
 // Write value/checked through the element's *prototype* accessor, skipping any
@@ -13714,7 +13765,7 @@ globalThis.__obscura_fireBeforeUnload = function() {
   Object.setPrototypeOf(event, BeforeUnloadEvent.prototype);
   globalThis.__obscura_markTrusted(event);
   const allowed = _eventTargetDispatch(globalThis, event);
-  return _hasStickyActivation && (!allowed || event.returnValue !== '');
+  return __obscuraCore.ops.op_had_user_activation(_realmFrameId) && (!allowed || event.returnValue !== '');
 };
 _markNative(BeforeUnloadEvent);
 _markNative(Event);
@@ -14012,6 +14063,7 @@ function _abortResponseBody(response, reason) {
   response._bodyAborted = true;
   response._bodyAbortReason = reason;
   if (response._bodyStream) response._bodyStream._controller.error(reason);
+  if (response._bodyChunks) __obscuraCore.ops.op_try_close(response._bodyChunks); // rbrowser: no pull() follows
 }
 function _attachResponseAbort(response, signal) {
   if (signal && !response._bodyNull) {
@@ -15208,10 +15260,16 @@ function _structuredClone(value, seen, crossRealm = false) {
     throw new DOMException("Failed to execute 'structuredClone': value could not be cloned.", "DataCloneError");
   }
   if (value === null || typeof value !== "object") return value;
+  // rbrowser: `seen` first: a worker message lists its transferred ports there.
+  if (seen.has(value)) return seen.get(value);
   if (_messagePortState.has(value)) {
     throw new DOMException("Failed to execute 'structuredClone': MessagePort requires transfer.", "DataCloneError");
   }
-  if (seen.has(value)) return seen.get(value);
+  // rbrowser: immutable, so the clone is the object itself (it became an empty plain object).
+  // A page may have removed either global.
+  const WasmModule = globalThis.WebAssembly?.Module, BlobClass = globalThis.Blob;
+  if (typeof WasmModule === 'function' && value instanceof WasmModule
+      || typeof BlobClass === 'function' && value instanceof BlobClass) return value;
   const tag = crossRealm ? Object.prototype.toString.call(value) : null;
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
@@ -15595,7 +15653,6 @@ globalThis.atob = globalThis.atob || ((s) => {
       }
     }
     pushState(state, _title, url) {
-      const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'pushState');
       ensureInitialUrlCaptured();
       // Truncate forward entries (real Chrome drops the forward stack on a
@@ -15604,16 +15661,13 @@ globalThis.atob = globalThis.atob || ((s) => {
       stack.push({state: state ?? null, url: resolved});
       idx = stack.length - 1;
       forwardCleared = true;
-      applyVirtual('push');
-      fireHashChangeIfNeeded(prevUrl);
+      applyVirtual('push'); // rbrowser: no hashchange here or in replaceState, as the HTML spec says.
     }
     replaceState(state, _title, url) {
-      const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'replaceState');
       ensureInitialUrlCaptured();
       stack[idx] = {state: state ?? null, url: resolved};
       applyVirtual('replace');
-      fireHashChangeIfNeeded(prevUrl);
     }
     go(n) {
       n = (n | 0);
@@ -15755,13 +15809,13 @@ globalThis.atob = globalThis.atob || ((s) => {
     return changed(old);
   };
   nav.navigate = (url, options) => {
-    const old = entry;
-    const state = options && Object.prototype.hasOwnProperty.call(options, "state")
-      ? options.state : null;
-    if (options && options.history === "replace") history.replaceState(state, "", url);
-    else history.pushState(state, "", url);
-    const next = changed(old);
-    const done = Promise.resolve(next);
+    // rbrowser: a real navigation; rewriting the URL alone left the old page up. Another document
+    // ends this one before the promises settle.
+    const old = entry, before = __currentUrl();
+    __locationNavigate(String(url), !!options && options.history === "replace");
+    const sameDocument = __currentUrl() !== before;
+    if (sameDocument && options && "state" in options) history.replaceState(options.state, "", __currentUrl());
+    const done = sameDocument ? Promise.resolve(changed(old)) : new Promise(() => {});
     return { committed: done, finished: done };
   };
   nav.reload = () => {
@@ -18880,16 +18934,6 @@ function _serializeFrameMessage(data, transferIndexes) {
   return json;
 }
 
-function _postMessageTargetOrigin(value) {
-  const options = value !== null && typeof value === 'object';
-  if (options) value = value.targetOrigin;
-  if (value === undefined || (value === null && !options)) return '/';
-  value = String(value);
-  if (value === '*' || value === '/') return value;
-  try { return new URL(value).origin; }
-  catch (_) { throw new DOMException('Invalid target origin.', 'SyntaxError'); }
-}
-
 function _sendContextMessage(contextId, data, targetOrigin, transfer) {
   const frameId = __obscuraCore.ops.op_frame_relation(contextId, 5, 0, '');
   if (frameId >= 0) return _sendRealmMessage(frameId, data, targetOrigin, transfer);
@@ -19902,10 +19946,12 @@ class _Canvas2D {
     this._markPaintDamage();
   }
   createImageData(w, h) { return { data: new Uint8ClampedArray(w*h*4), width: w, height: h }; }
-  drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh) {
+  drawImage(img, x, y, ...rest) {
     if (img && img._ctx && img._ctx._buf) {
       const src = img._ctx;
-      dx = dx ?? sx; dy = dy ?? sy; dw = dw ?? (sw ?? src._w); dh = dh ?? (sh ?? src._h);
+      // rbrowser: three, five or nine arguments; the first two were read as a source rectangle.
+      const [sx, sy, sw, sh, dx, dy, dw, dh] = rest.length > 2 ? [x, y, ...rest]
+        : [0, 0, src._w, src._h, x, y, rest[0] ?? src._w, rest[1] ?? src._h];
       for (let py = 0; py < dh; py++) {
         for (let px = 0; px < dw; px++) {
           const srcX = Math.floor((sx||0) + px * (sw||src._w) / dw);
@@ -20598,6 +20644,13 @@ const WORKER_GLOBALS = [
   'TransformStream', 'XMLHttpRequest', 'WebSocket', 'indexedDB', 'navigator', 'DOMException',
 ];
 
+// rbrowser: structured clone of a worker message. Transferred objects other than buffers move as they
+// are. shortcut: a transferred ArrayBuffer is copied and stays usable by the sender.
+function _workerClone(data, transfer) {
+  if (transfer && !Array.isArray(transfer)) transfer = transfer.transfer;
+  const moved = Array.from(transfer || []).filter(object => !(object instanceof ArrayBuffer));
+  return _structuredClone(data, new Map(moved.map(object => [object, object])));
+}
 globalThis.Worker = class Worker {
   constructor(url) {
     if (arguments.length === 0) throw new TypeError("Worker requires a script URL");
@@ -20614,6 +20667,7 @@ globalThis.Worker = class Worker {
     this._scope = null;
     this._url = url;
     this._pendingMessages = [];
+    this._timers = new Set();
     const worker = this;
 
     const blob = globalThis.__blobStore?.[url];
@@ -20639,6 +20693,17 @@ globalThis.Worker = class Worker {
     const fetchImpl = globalThis.fetch;
     const RequestImpl = globalThis.Request;
     let workerLocation;
+    // rbrowser: the worker's own timers, so terminate() ends them.
+    const timer = (start) => _markNative(function(fn, delay, ...args) {
+      const once = start === globalThis.setTimeout;
+      const id = start(typeof fn !== 'function' ? fn : (...values) => {
+        if (once) worker._timers.delete(id);
+        return fn.apply(scope, values);
+      }, delay, ...args);
+      worker._timers.add(id);
+      return id;
+    });
+    const clearTimer = _markNative(function(id) { worker._timers.delete(id); clearTimeout(id); });
     const scope = {
       get location() {
         if (!workerLocation) {
@@ -20654,29 +20719,34 @@ globalThis.Worker = class Worker {
       onmessage: null,
       WorkerGlobalScope: function WorkerGlobalScope() {},
       DedicatedWorkerGlobalScope: function DedicatedWorkerGlobalScope() {},
-      postMessage: (msg) => {
+      postMessage: (msg, transfer) => {
         if (worker._terminated) return;
-        const evt = { data: msg };
-        if (worker.onmessage) worker.onmessage(evt);
-        const ls = worker._listeners['message'] || [];
-        for (const h of ls) h(evt);
+        // rbrowser: a copy, in a task of its own, as between threads.
+        const evt = { data: _workerClone(msg, transfer) };
+        setTimeout(() => {
+          if (worker._discarded) return;
+          if (worker.onmessage) worker.onmessage(evt);
+          const ls = worker._listeners['message'] || [];
+          for (const h of ls) h(evt);
+        }, 0);
       },
       addEventListener: (type, fn) => {
         if (!scope._ev) scope._ev = {};
         if (!scope._ev[type]) scope._ev[type] = [];
         scope._ev[type].push(fn);
       },
-      close: () => { worker.terminate(); },
+      // What the worker posted before still arrives.
+      close: () => { worker._stop(); },
       crypto: globalThis.crypto,
       Crypto: globalThis.Crypto,
       TextEncoder: globalThis.TextEncoder,
       TextDecoder: globalThis.TextDecoder,
       atob: globalThis.atob,
       btoa: globalThis.btoa,
-      setTimeout: globalThis.setTimeout,
-      setInterval: globalThis.setInterval,
-      clearTimeout: globalThis.clearTimeout,
-      clearInterval: globalThis.clearInterval,
+      setTimeout: timer(globalThis.setTimeout),
+      setInterval: timer(globalThis.setInterval),
+      clearTimeout: clearTimer,
+      clearInterval: clearTimer,
       scheduler: globalThis.scheduler,
       Scheduler: globalThis.Scheduler,
       // Only URL resolution is worker-local; transport and its security policy stay shared.
@@ -20766,6 +20836,7 @@ globalThis.Worker = class Worker {
       if (e === NEED) {
         const url = NEED.url;
         restart = true;
+        this._clearTimers();
         fetch(url).then((r) => r.ok ? r.text() : null, () => null)
           .then((code) => { loaded.set(url, code); worker._autoRun(); });
         return;
@@ -20775,12 +20846,14 @@ globalThis.Worker = class Worker {
     } finally {
       if (!this._terminated && !restart) {
         this._scope = scope;
-        for (const data of this._pendingMessages.splice(0)) this.postMessage(data);
+        for (const data of this._pendingMessages.splice(0)) this._deliver(data);
       }
     }
   }
-  postMessage(data) {
-    if (this._terminated) return;
+  postMessage(data, transfer) {
+    if (!this._terminated) this._deliver(_workerClone(data, transfer));
+  }
+  _deliver(data) {
     if (!this._scope) {
       this._pendingMessages.push(data);
       return;
@@ -20801,9 +20874,18 @@ globalThis.Worker = class Worker {
     }, 0);
   }
   terminate() {
+    this._discarded = true;
+    this._stop();
+  }
+  _stop() {
     this._terminated = true;
     this._pendingMessages.length = 0;
     this._scope = null;
+    this._clearTimers();
+  }
+  _clearTimers() {
+    for (const id of this._timers) clearInterval(id);
+    this._timers.clear();
   }
   addEventListener(type, fn) {
     if (!this._listeners[type]) this._listeners[type] = [];
@@ -20964,7 +21046,8 @@ globalThis.prompt = function() { return null; }; _markNative(globalThis.prompt);
 globalThis.open = function open() {
   const url = arguments[0], target = arguments.length > 1 ? String(arguments[1]).trim().toLowerCase() : '';
   if (target === '_self' || target === '_top' || target === '_parent') {
-    if (url !== undefined && url !== null && String(url) !== '') __locationNavigate(String(url), false);
+    if (url !== undefined && url !== null && String(url) !== ''
+        && !_navigateAncestor(target, _resolveUrl(String(url)))) __locationNavigate(String(url), false);
     return globalThis;
   }
   const features = arguments.length > 2 ? String(arguments[2]).toLowerCase().split(/[\s,]+/) : [];
@@ -21547,7 +21630,8 @@ if (!globalThis.crypto.subtle) {
       const alg = normalizeAlgo(algorithm);
       let bytes;
       if (format === "raw") {
-        bytes = toBytes(keyData);
+        // rbrowser: a copy: a page that wipes or reuses its buffer changed the key.
+        bytes = toBytes(keyData).slice();
       } else if (format === "jwk") {
         if (!keyData || keyData.kty !== "oct" || typeof keyData.k !== "string") {
           throw new DOMException("Only symmetric 'oct' JWK keys are supported", "NotSupportedError");
@@ -22070,7 +22154,7 @@ globalThis.CloseEvent = class CloseEvent extends Event {
   };
   async function run(socket, state, protocols) {
     let opened;
-    try { opened = await ops.op_ws_connect(state.url, protocols, String(globalThis.location?.origin ?? 'null')); }
+    try { opened = await ops.op_ws_connect(state.url, protocols, _realmFrameId); }
     catch (e) { opened = { error: String(e) }; }
     if (opened.error || state.readyState !== 0) {
       if (opened.rid != null) ops.op_ws_release(opened.rid);

@@ -140,6 +140,8 @@ impl MediaSourceBuffers for Source {
     }
     fn append(&self, buffer: u32, data: &[u8]) -> Result<Vec<(f64, f64)>, String> {
         let (_, b) = self.buffer(buffer)?;
+        // shortcut: data ahead of the playhead has no limit, so a page may keep a whole film in
+        // memory; let appendBuffer throw QuotaExceededError when a real page does that.
         // Played data may go once the buffer is over Chromium's limits; keep a few seconds for
         // small seeks back.
         let playhead = self.player.lock().ok().and_then(|p| p.as_ref().map(|p| p.0.clock_us() as f64 / 1e6));
@@ -160,6 +162,11 @@ impl MediaSourceBuffers for Source {
         let Ok(mut b) = b.lock() else { return Vec::new() };
         b.remove(start, end);
         b.buffered()
+    }
+    fn abort(&self, buffer: u32) {
+        if let Some(mut b) = self.buffer(buffer).ok().as_ref().and_then(|(_, b)| b.lock().ok()) {
+            b.reset_parser();
+        }
     }
     fn set_timestamp_offset(&self, buffer: u32, offset: f64) {
         if let Ok((_, b)) = self.buffer(buffer) {

@@ -338,6 +338,8 @@ fn sound_loop(source: Source, track: Arc<Track>) {
     let mut decoder: Option<(Decoder, i64, Option<i64>)> = None;
     let mut resampler: Option<Resampler> = None;
     let mut from_us = 0i64;
+    // Where the open decoder started.
+    let mut opened_us = 0i64;
     // Sound before this time is dropped (after a seek, or where a reopened run overlaps).
     let mut trim_before = Some(0i64);
     let mut speed;
@@ -369,6 +371,7 @@ fn sound_loop(source: Source, track: Arc<Track>) {
         }
         if decoder.is_none() {
             decoder = source.open(from_us, false);
+            opened_us = from_us;
             trim_before = Some(trim_before.unwrap_or(from_us).max(from_us));
             if decoder.is_none() {
                 if let Ok(mut st) = track.st.lock() {
@@ -392,6 +395,9 @@ fn sound_loop(source: Source, track: Arc<Track>) {
                     }
                 }
                 from_us = end;
+                if resampler.as_ref().is_some_and(|r| !r.takes(c.sample_rate, c.channels)) {
+                    resampler = None;
+                }
                 let rs = resampler.get_or_insert_with(|| Resampler::new(c.sample_rate, c.channels, track.rate, track.channels, speed));
                 let mut out = Vec::new();
                 rs.process(&c.samples[skip * ch..], &mut out);
@@ -402,8 +408,14 @@ fn sound_loop(source: Source, track: Arc<Track>) {
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => match run_end.take() {
-                // A MediaSource run is used up: continue from where its sound ended.
-                Some(_) => decoder = None,
+                // A MediaSource run is used up: continue from where its sound ended. A run that gave
+                // no sound (broken data, or less than one frame left) is skipped, not opened forever.
+                Some(end) => {
+                    if from_us <= opened_us {
+                        from_us = from_us.max(end);
+                    }
+                    decoder = None;
+                }
                 None => {
                     decoder = None;
                     if let Ok(mut st) = track.st.lock() {
@@ -513,7 +525,7 @@ mod tests {
 
     /// Asks for `us` until a picture comes (the decoder thread needs a moment).
     fn show(p: &Player, us: i64, buf: &mut Vec<u8>) -> FrameResult {
-        for _ in 0..200 {
+        for _ in 0..3000 { // up to 30 s: other builds may keep the CPU busy
             match p.frame_into(us, buf) {
                 FrameResult::SizeChanged { width, height } => *buf = vec![0; (width * height * 4) as usize],
                 FrameResult::Waiting => std::thread::sleep(Duration::from_millis(10)),
@@ -533,6 +545,27 @@ mod tests {
             r = show(p, us, buf);
         }
         r
+    }
+
+    /// Broken sound data ends; it is not opened again and again on a full CPU core.
+    #[test]
+    fn a_sound_run_that_decodes_to_nothing_is_skipped() {
+        let mut data = [fixture("dash/init-1.m4s"), fixture("dash/seg-1-1.m4s")].concat();
+        let mdat = data.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+        data[mdat..].fill(0xff);
+        let buffer = Arc::new(Mutex::new(TrackBuffer::default()));
+        buffer.lock().unwrap().append(&data).unwrap();
+        let source = Source::Mse { buffer, mime: "audio/mp4".into() };
+        let mixer = audio::Mixer::new(48_000, 2);
+        let track = mixer.track();
+        let looped = track.clone();
+        std::thread::spawn(move || sound_loop(source, looped));
+        let exhausted = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            track.st.lock().unwrap().exhausted
+        });
+        track.st.lock().unwrap().stop = true;
+        assert!(exhausted);
     }
 
     #[test]

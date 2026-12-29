@@ -12,7 +12,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Community templates, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, root Apache-2.0 `LICENSE`, and GitHub Actions workflows.
 - Optional `PROBE_WIDTH` and `PROBE_HEIGHT` overrides in `tests/zz_probe.rs`.
 
+### Security
+- A page can no longer read other sites by forging its origin or using odd fetch modes, open popups without a real click, or receive messages meant for another site.
+- Hostile CSS, SVG, selectors, console output and stored data can no longer use up all memory and end the browser.
+
+### Changed
+- One rBrowser per profile: a second start hands its address or add-on file to the running window. Two at once overwrote each other's bookmarks, cookies and add-ons.
+- Releases are tested before they are published, and CI also runs the UI, end-to-end, media, DOM and network tests.
+- Quiet tabs wake up far less often.
+
 ### Fixed
+- Add-ons: extensions with a translated name no longer replace each other, a broken update keeps the installed version, and `storage.sync` / `storage.session` are apart from `storage.local`.
+- Sound continues on the new device when headphones are unplugged, and video plays without any sound device.
+- Video: quality switches keep what is already buffered, `SourceBuffer.abort()` works, and broken streams neither hang nor stop the tab.
+- `Ctrl+Shift+Tab` goes to the previous tab.
+- Clicks in menus and the add-ons window no longer also hit the page below.
+- Typing in the address bar survives page loads and closing other tabs; iframes no longer change the shown address; local paths and IPv6 addresses open instead of being searched.
+- Pages are drawn again at the right scale after moving to a screen with another display scaling.
+- `RBROWSER_RUSTLS` works in the real app; settings saved with a byte order mark are read.
+- "Restart to update" saves the profile before the new version starts.
+- Pages: `background` with position and colour in any order, `@import` with `layer` or `;` in the URL (Google Fonts), `inherit`, percent opacity, icons with framework attributes, iframe error pages, `_top`/`_parent` links, search forms, canvas `drawImage`, workers, and duplicate ids.
+- Network: answers that stream longer than 30 seconds are no longer cut off, an unread download stops filling memory, one broken cookie no longer blocks a whole site, and cookies, redirects, repeated headers and non-ASCII headers follow the standards.
+- Input: Enter presses the focused button or link, a page can cancel Enter, and Delete removes a whole emoji.
 - Deferred signed `calc()` insets on `position: absolute` and `position: relative` elements and pseudos.
 - Text baseline alignment for single-line `<input>` and `<select>` controls, plus UA `overflow: auto` on `<textarea>`.
 - HTML `[popover]` UA hiding rule and live `:popover-open` pseudo-class synchronization across DOM, JS, and render.

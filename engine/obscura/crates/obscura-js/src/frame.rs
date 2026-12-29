@@ -234,6 +234,10 @@ impl FrameRealm {
         parent: &mut ObscuraJsRuntime,
         message: &crate::ops::PendingFrameMessage,
     ) -> Result<(), String> {
+        // rbrowser: checked here: the document's script could replace the function called below.
+        let Some(state) = self.realms.borrow().by_frame_id(self.frame_id) else { return Ok(()) };
+        let receiver = crate::ops::document_origin(&state.borrow());
+        if !crate::ops::target_origin_allows(&message.target_origin, &message.origin, &receiver) { return Ok(()); }
         self.execute_script(parent, &format!(
             "globalThis.__obscura_deliverMessage({}, {}, {}, {}, {}, {});",
             encode_json_argument(&message.data_json),
@@ -513,10 +517,7 @@ impl DocumentScript {
     /// else is data or a module.
     fn is_classic(&self) -> bool {
         self.type_attribute.is_empty()
-            || matches!(
-                self.type_attribute.as_str(),
-                "text/javascript" | "application/javascript" | "text/ecmascript"
-            )
+            || crate::module_loader::is_javascript_mime(self.type_attribute.trim()) // rbrowser: full list
     }
 }
 
@@ -2335,5 +2336,76 @@ mod tests {
             ]
         "#).unwrap();
         assert_eq!(result_c, serde_json::json!([true, 2, false]));
+    }
+
+    /// A function of a removed frame ran with the page's state: cookies, storage and DOM of another origin.
+    #[test]
+    fn a_removed_frames_code_does_not_act_as_the_page() {
+        let mut parent = page("https://parent.example/", "<html><body><p id=secret>x</p></body></html>");
+        parent.evaluate("localStorage.setItem('token', 'secret')").unwrap();
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/", "<html><body></body></html>").unwrap();
+        let probe = "(() => { const read = f => { try { return String(f()); } catch (e) { return e.name; } };\
+            return [read(() => localStorage.getItem('token')), read(() => document.getElementById('secret')), read(() => document.URL)].join('|'); })()";
+        assert_eq!(frame.evaluate(&mut parent, probe).unwrap(), "null|null|https://child.example/");
+        parent.forget_frame_state(1);
+        let after = frame.evaluate(&mut parent, probe).map(|value| value.to_string()).unwrap_or_default();
+        assert!(!after.contains("secret") && !after.contains("[object") && !after.contains("parent.example"), "{after}");
+        assert_eq!(parent.evaluate(probe).unwrap(), "secret|[object HTMLParagraphElement]|https://parent.example/");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_removed_frames_streams_are_disconnected() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/", listener.local_addr().unwrap());
+        let stage = std::sync::Arc::new(AtomicU8::new(0)); // 1: connected, 2: disconnected
+        let seen = stage.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+            seen.store(1, Ordering::SeqCst);
+            while stream.write_all(b"x").is_ok() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            seen.store(2, Ordering::SeqCst);
+        });
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        parent.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/", "<html><body></body></html>").unwrap();
+        frame.execute_script(&mut parent, &format!(
+            "fetch({target:?}).then(async r => {{ window.got = 0; const reader = r.body.getReader(); \
+             for (;;) {{ const {{done}} = await reader.read(); if (done) break; window.got++; }} }});")).unwrap();
+        for _ in 0..50 {
+            let _ = parent.run_event_loop_bounded(100).await;
+            if frame.evaluate(&mut parent, "window.got > 3").unwrap() == serde_json::json!(true) { break; }
+        }
+        assert_eq!(frame.evaluate(&mut parent, "window.got > 3").unwrap(), serde_json::json!(true), "the stream works");
+        assert_eq!(stage.load(Ordering::SeqCst), 1);
+        parent.forget_frame_state(1);
+        for _ in 0..50 {
+            let _ = parent.run_event_loop_bounded(100).await;
+            if stage.load(Ordering::SeqCst) == 2 { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await; // an idle loop returns at once
+        }
+        panic!("still connected");
+    }
+
+    #[test]
+    fn a_frame_navigates_its_embedder_only_after_input_or_from_the_same_origin() {
+        let html = "<html><body><a id=a href='https://next.example/' target=_top>x</a></body></html>";
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let foreign = FrameRealm::new(&mut parent, 1, 0, "https://child.example/", html).unwrap();
+        let own = FrameRealm::new(&mut parent, 2, 0, "https://parent.example/frame", html).unwrap();
+        let click = "document.getElementById('a').click()";
+        foreign.execute_script(&mut parent, click).unwrap();
+        foreign.execute_script(&mut parent, "void open('https://next.example/', '_parent')").unwrap();
+        assert!(parent.take_pending_navigation_request().is_none());
+        parent.note_user_activation(1);
+        foreign.execute_script(&mut parent, click).unwrap();
+        assert_eq!(parent.take_pending_navigation_request().map(|n| n.url), Some("https://next.example/".to_string()));
+        own.execute_script(&mut parent, click).unwrap();
+        assert_eq!(parent.take_pending_navigation_request().map(|n| n.url), Some("https://next.example/".to_string()));
     }
 }

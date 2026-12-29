@@ -21,12 +21,16 @@ COPY crates/obscura-mcp/Cargo.toml       crates/obscura-mcp/Cargo.toml
 COPY crates/obscura-render/Cargo.toml    crates/obscura-render/Cargo.toml
 COPY crates/obscura-cli/Cargo.toml       crates/obscura-cli/Cargo.toml
 COPY crates/obscura/Cargo.toml           crates/obscura/Cargo.toml
+# rbrowser: every workspace member must be here, or cargo cannot load the workspace and nothing is cached.
+COPY crates/obscura-ssrf/Cargo.toml      crates/obscura-ssrf/Cargo.toml
+COPY crates/obscura-webgl/Cargo.toml     crates/obscura-webgl/Cargo.toml
 
 # Create stub src files so cargo can resolve the dependency graph
-RUN for crate in obscura-dom obscura-net obscura-browser obscura-cdp obscura-js obscura-mcp obscura-render obscura; do \
+RUN for crate in obscura-dom obscura-net obscura-browser obscura-cdp obscura-js obscura-mcp obscura-render obscura-ssrf obscura-webgl obscura; do \
         mkdir -p crates/$crate/src && echo "// stub" > crates/$crate/src/lib.rs; \
     done && \
     mkdir -p crates/obscura-cli/src && \
+    echo "fn main() {}" > crates/obscura-webgl/src/main.rs && \
     echo "fn main() {}" > crates/obscura-cli/src/main.rs && \
     echo "fn main() {}" > crates/obscura-cli/src/worker.rs
 

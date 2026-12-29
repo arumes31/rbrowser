@@ -60,7 +60,10 @@ impl ServerCertVerifier for AiaFallback {
 pub fn client_config() -> Option<rustls::ClientConfig> {
     #[cfg(windows)]
     {
-        if std::env::var_os("SSL_CERT_FILE").is_some() || std::env::var_os("SSL_CERT_DIR").is_some() {
+        // rbrowser: set but empty is unset, as on the other transport.
+        if crate::client::custom_cert_store_requested(
+            std::env::var_os("SSL_CERT_FILE").as_deref(), std::env::var_os("SSL_CERT_DIR").as_deref(),
+        ) {
             return None;
         }
         #[allow(deprecated)] // the same ring provider reqwest falls back to

@@ -107,6 +107,9 @@ impl obscura_render::CanvasSurfaceSource for RuntimeCanvasSurfaceSource<'_> {
     }
 }
 
+/// rbrowser: logged objects kept for the DevTools client; bootstrap.js keeps as many.
+const MAX_CONSOLE_OBJECTS: usize = 1_000;
+
 static SNAPSHOT: &[u8] = include_bytes!(env!("OBSCURA_SNAPSHOT_PATH"));
 
 /// Serialize first initialization (#430), then allow a bounded number of
@@ -447,6 +450,7 @@ struct CdpObjectRecord {
 pub struct ObscuraJsRuntime {
     state: Rc<RefCell<ObscuraState>>,
     object_store: HashMap<String, CdpObjectRecord>,
+    console_objects: std::collections::VecDeque<String>,
     evaluation_recipes: HashMap<String, String>,
     object_namespace: u128,
     cdp_context_id: i64,
@@ -956,6 +960,7 @@ impl ObscuraJsRuntime {
         let mut instance = ObscuraJsRuntime {
             state,
             object_store: HashMap::new(),
+            console_objects: Default::default(),
             evaluation_recipes: HashMap::new(),
             object_namespace: (u128::from(std::process::id()) << 64)
                 | u128::from(NEXT_CDP_OBJECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
@@ -1304,6 +1309,10 @@ impl ObscuraJsRuntime {
 
     pub fn forget_frame_state(&mut self, frame_id: u32) {
         self.realm_states().borrow_mut().forget_frame(frame_id);
+        // rbrowser: its players would play on with nothing left to pause them.
+        let state = self.runtime().op_state();
+        crate::media::close_frame_players(&mut state.borrow_mut(), frame_id);
+        crate::ops::close_frame_fetches(&mut state.borrow_mut(), frame_id);
     }
 
     /// Pending initial realms can already own children before Page adopts them.
@@ -1318,6 +1327,22 @@ impl ObscuraJsRuntime {
         let watchdog = self.arm_watchdog(std::time::Duration::from_secs(5));
         self.runtime().v8_isolate().perform_microtask_checkpoint();
         self.disarm_watchdog(watchdog);
+    }
+
+    /// rbrowser: real input reached the document of `frame_id` (0: the page). Allows it to open one
+    /// window within 5 s; only the host's input path may call this.
+    pub fn note_user_activation(&self, frame_id: u32) {
+        let state = if frame_id == 0 { Some(self.state.clone()) } else { self.realm_states().borrow().by_frame_id(frame_id) };
+        if let Some(state) = state {
+            let mut state = state.borrow_mut();
+            state.last_user_activation = Some(std::time::Instant::now());
+            state.had_user_activation = true;
+        }
+    }
+
+    /// rbrowser: the page document's serialized origin, "null" when opaque.
+    pub fn document_origin(&self) -> String {
+        crate::ops::document_origin(&self.state.borrow())
     }
 
     pub(crate) fn page_state(&self) -> Rc<RefCell<ObscuraState>> {
@@ -1732,7 +1757,9 @@ impl ObscuraJsRuntime {
     }
 
     pub fn take_pending_binding_calls(&self) -> Vec<(String, String)> {
-        std::mem::take(&mut self.state.borrow_mut().pending_binding_calls)
+        let mut state = self.state.borrow_mut();
+        state.pending_binding_bytes = 0;
+        std::mem::take(&mut state.pending_binding_calls)
     }
 
     pub fn take_pending_runtime_events(&mut self) -> Vec<RuntimeEvent> {
@@ -1802,6 +1829,11 @@ impl ObscuraJsRuntime {
             let key = v8::String::new(scope, object_id).ok_or("Console object key allocation failed")?;
             let value = v8::Local::new(scope, value);
             if objects.set(scope, key.into(), value) != Some(true) { return Err("Cannot retain console object".into()); }
+        }
+        // rbrowser: a page that logs objects must not keep every one alive; the oldest go.
+        self.console_objects.push_back(object_id.to_string());
+        if self.console_objects.len() > MAX_CONSOLE_OBJECTS {
+            if let Some(oldest) = self.console_objects.pop_front() { self.release_object(&oldest); }
         }
         self.object_store.insert(object_id.to_string(), CdpObjectRecord {
             retrieval: format!("globalThis.__obscura_objects[{}]", js_string_literal(object_id)), frame,
@@ -5705,20 +5737,27 @@ mod tests {
     async fn new_windows_need_user_activation_and_follow_link_targets() {
         let mut rt = setup_runtime("<a id=blank href='/next' target=_blank>x</a><a id=self href='/here'>y</a>\
             <iframe name=side></iframe><a id=named href='/in-frame' target=side>z</a>");
-        let activate = "__obscura_markTrusted(new MouseEvent('mousedown')),";
         // Without activation the popup blocker refuses, and a _blank link does nothing.
         assert_eq!(rt.evaluate("String(window.open('https://example.org/a'))").unwrap(), serde_json::json!("null"));
+        // Script cannot make its own, not with the host's helper nor with the clock and RegExp replaced.
+        assert_eq!(rt.evaluate("(() => { __obscura_markTrusted(new MouseEvent('mousedown')); const now = Date.now, test = RegExp.prototype.test;\
+            Date.now = () => -Infinity; RegExp.prototype.test = () => true;\
+            try { return String(window.open('https://example.org/a')); } finally { Date.now = now; RegExp.prototype.test = test; } })()").unwrap(), serde_json::json!("null"));
+        assert_eq!(rt.evaluate("(() => { addEventListener('beforeunload', e => e.preventDefault(), {once: true}); return __obscura_fireBeforeUnload(); })()").unwrap(), serde_json::json!(false));
         rt.evaluate("document.getElementById('blank').click()").unwrap();
         assert!(rt.take_pending_popups().is_empty());
         assert!(rt.take_pending_navigation_request().is_none());
         // One activation opens one window.
-        rt.evaluate(&format!("{activate} window.open('/b'), window.open('/c')")).unwrap();
+        rt.note_user_activation(0);
+        rt.evaluate("window.open('/b'), window.open('/c')").unwrap();
         assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.url).collect::<Vec<_>>(), vec!["http://example.com/b".to_string()]);
-        rt.evaluate(&format!("{activate} document.getElementById('blank').click()")).unwrap();
+        rt.note_user_activation(0);
+        rt.evaluate("document.getElementById('blank').click()").unwrap();
         assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.url).collect::<Vec<_>>(), vec!["http://example.com/next".to_string()]);
         assert!(rt.take_pending_navigation_request().is_none(), "a _blank link keeps the page");
         // Other schemes are not opened; _self navigates this page.
-        rt.evaluate(&format!("{activate} window.open('javascript:alert(1)')")).unwrap();
+        rt.note_user_activation(0);
+        rt.evaluate("window.open('javascript:alert(1)')").unwrap();
         assert!(rt.take_pending_popups().is_empty());
         assert_eq!(rt.evaluate("window.open('/self', '_self') === window").unwrap(), serde_json::json!(true));
         assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/self".to_string()));
@@ -5730,7 +5769,8 @@ mod tests {
         assert_eq!(rt.evaluate("[window.open.length, window.open.name].join()").unwrap(), serde_json::json!("0,open"));
         // A GET form with a new-window target opens its submission there; the page stays.
         rt.evaluate("document.body.insertAdjacentHTML('beforeend', \"<form id=f action='/search' target=_blank><input name=q value='a b'></form>\")").unwrap();
-        rt.evaluate(&format!("{activate} document.getElementById('f').requestSubmit()")).unwrap();
+        rt.note_user_activation(0);
+        rt.evaluate("document.getElementById('f').requestSubmit()").unwrap();
         assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.url).collect::<Vec<_>>(), vec!["http://example.com/search?q=a+b".to_string()]);
         assert!(rt.take_pending_navigation_request().is_none());
     }
@@ -5739,11 +5779,12 @@ mod tests {
     async fn opened_windows_and_openers_reach_each_other_through_the_cdp_layer() {
         use crate::ops::WindowRequest;
         let mut rt = setup_runtime("<p>x</p>");
-        let activate = "__obscura_markTrusted(new MouseEvent('mousedown')),";
+        rt.note_user_activation(0);
         // noopener keeps returning null; the tab still opens, unreachable (token 0).
-        assert_eq!(rt.evaluate(&format!("{activate} String(window.open('/a', '', 'noopener'))")).unwrap(), serde_json::json!("null"));
+        assert_eq!(rt.evaluate("String(window.open('/a', '', 'noopener'))").unwrap(), serde_json::json!("null"));
         assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.token).collect::<Vec<_>>(), vec![0]);
-        rt.evaluate(&format!("{activate} globalThis.w = window.open('/b')")).unwrap();
+        rt.note_user_activation(0);
+        rt.evaluate("globalThis.w = window.open('/b')").unwrap();
         assert_eq!(rt.take_pending_popups().into_iter().map(|popup| popup.token).collect::<Vec<_>>(), vec![1]);
         assert_eq!(rt.evaluate("[w.closed, w.location.href, w === w.self, String(window.opener)].join()").unwrap(),
             serde_json::json!("false,http://example.com/b,true,null"));
@@ -10266,6 +10307,22 @@ mod tests {
         );
         rt.evaluate("history.back()").unwrap();
         assert_eq!(rt.evaluate("location.hash").unwrap(), serde_json::json!("#two"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn push_and_replace_state_fire_no_hashchange_but_traversal_does() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("push-state-hash", r#"
+            globalThis.__count = 0;
+            addEventListener('hashchange', () => __count++);
+            history.pushState(null, '', '#one');
+            history.replaceState(null, '', '#two');
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("[location.hash, __count]").unwrap(), serde_json::json!(["#two", 0]));
+        rt.evaluate("history.back()").unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("[location.hash, __count]").unwrap(), serde_json::json!(["", 1]));
     }
 
     #[test]
@@ -20687,7 +20744,7 @@ mod tests {
                 (() => {
                     navigation.updateCurrentEntry({state: {route: 'home'}});
                     const first = navigation.currentEntry;
-                    navigation.navigate('/docs', {state: {route: 'docs'}});
+                    navigation.navigate('#docs', {state: {route: 'docs'}});
                     return [
                         typeof navigation.updateCurrentEntry,
                         first.getState().route,
@@ -20700,7 +20757,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            serde_json::json!(["function", "home", "docs", "http://example.com/docs"])
+            serde_json::json!(["function", "home", "docs", "http://example.com/test#docs"])
         );
     }
 
@@ -27123,6 +27180,75 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn an_unread_body_stream_stops_the_download() {
+        const TOTAL: usize = 64 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/resource", listener.local_addr().unwrap());
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = sent.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let listener = listener.into_std().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\n\
+                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").as_bytes());
+            // What arrives before the page asks for the stream is kept whole, so let it ask first.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let chunk = vec![b'x'; 64 * 1024];
+            while counter.load(std::sync::atomic::Ordering::SeqCst) < TOTAL && stream.write_all(&chunk).is_ok() {
+                counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.execute_script("unread-stream", &format!(
+            "globalThis.reader = null; fetch({target:?}).then(r => {{ reader = r.body.getReader(); }});")).unwrap();
+        assert!(rt.resolve_promises_until(|rt| rt.evaluate("reader !== null").unwrap() == serde_json::json!(true), 5_000).await);
+        let _ = rt.run_event_loop_bounded(1_000).await;
+        let ahead = sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(ahead < TOTAL / 2, "{ahead} bytes were downloaded for a reader that never read");
+        let read = rt.call_function_on_for_cdp("async () => { let total = 0; for (;;) { \
+            const {value, done} = await reader.read(); if (done) return total; total += value.length; } }",
+            None, &[], true, true).await.unwrap();
+        assert_eq!(read.value.unwrap().as_f64(), Some(TOTAL as f64));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_body_that_started_streaming_can_still_be_cloned_and_read_whole() {
+        const TOTAL: usize = 24 * 1024 * 1024; // more than the channel holds
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/resource", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\n\
+                    Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").as_bytes());
+                std::thread::sleep(std::time::Duration::from_millis(300)); // let the page ask for the stream first
+                let _ = stream.write_all(&vec![b'x'; TOTAL]);
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        let script = format!("async () => {{ \
+            const one = await fetch({target:?}); one.body; const whole = (await one.text()).length; \
+            const two = await fetch({target:?}); two.body; const copy = two.clone(); const unread = two.bodyUsed; \
+            const both = await Promise.all([two.arrayBuffer(), copy.arrayBuffer()]); \
+            return [whole, unread, both[0].byteLength, both[1].byteLength]; }}");
+        let read = rt.call_function_on_for_cdp(&script, None, &[], true, true);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await.expect("the body never ended").unwrap();
+        assert_eq!(read.value.unwrap(), serde_json::json!([TOTAL, false, TOTAL, TOTAL]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn repeated_fetch_clone_cancellation_preserves_the_other_body() {
         let (mut rt, release, server) = held_fetch_body_runtime().await;
         let headers_first = rt.resolve_promises_until(
@@ -32735,5 +32861,120 @@ mod tests {
                 "hiddenMatch": true,
             })
         );
+    }
+
+    async fn run_async(rt: &mut ObscuraJsRuntime, body: &str) -> serde_json::Value {
+        rt.call_function_on_for_cdp(&format!("async () => {{ {body} }}"), None, &[], true, true)
+            .await.unwrap().value.unwrap_or(serde_json::Value::Null)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reused_xhr_never_gets_the_aborted_response() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(run_async(&mut rt, r#"
+            const ops = __obscura_test_ops, original = ops.op_fetch_url, answer = {}, got = [];
+            ops.op_fetch_url = url => new Promise(done => { answer[url.slice(-1)] = () =>
+                done(JSON.stringify({status: 200, headers: {}, body: url.slice(-1), url})); });
+            const wait = () => new Promise(done => setTimeout(done, 5));
+            try {
+                const xhr = new XMLHttpRequest();
+                xhr.onload = () => got.push(xhr.responseText);
+                xhr.open('GET', '/a'); xhr.send(); xhr.abort();
+                xhr.open('GET', '/b'); xhr.send();
+                answer.a(); await wait(); answer.b(); await wait();
+                return got;
+            } finally { ops.op_fetch_url = original; }
+        "#).await, serde_json::json!(["b"]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn worker_messages_are_copies_and_terminate_ends_its_timers() {
+        let mut rt = setup_runtime("<p>x</p>");
+        assert_eq!(run_async(&mut rt, r#"
+            const url = URL.createObjectURL(new Blob([`
+                onmessage = e => { e.data.list.push(2); const reply = {list: e.data.list, blob: e.data.blob instanceof Blob};
+                    postMessage(reply); reply.list.push(3); };
+                globalThis.ticks ??= 0; setInterval(() => postMessage('tick'), 1);
+                for (let i = 0; i < 9; i++) clearTimeout(setTimeout(() => 0, 1e6));`]));
+            const worker = new Worker(url), sent = {list: [1], blob: new Blob(['x'])}, got = [];
+            let ticks = 0, reply;
+            const answered = new Promise(done => { worker.onmessage = e => { if (e.data === 'tick') ticks++; else { reply = e.data; done(); } }; });
+            worker.postMessage(sent);
+            sent.list.push('late');
+            await answered;
+            while (!ticks) await new Promise(done => setTimeout(done, 2));
+            let refused;
+            try { worker.postMessage(() => 0); } catch (e) { refused = e.name; }
+            const before = worker._timers.size; // the interval; not the cleared ones
+            worker.terminate();
+            return [sent.list, reply.list, reply.blob, refused, before, worker._timers.size];
+        "#).await, serde_json::json!([[1, "late"], [1, 2], true, "DataCloneError", 1, 0]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_web_api_results_match_chrome() {
+        let mut rt = setup_runtime("<form id=f action='/find?old=1#end'><input name=q value='a b'></form>");
+        rt.evaluate("document.getElementById('f').submit()").unwrap();
+        assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/find?q=a+b#end".to_string()));
+        rt.evaluate("(globalThis.savedWasm = WebAssembly, globalThis.WebAssembly = undefined, 1)").unwrap();
+        assert_eq!(rt.evaluate("structuredClone({a: 'b'}).a").unwrap(), serde_json::json!("b"));
+        rt.evaluate("globalThis.WebAssembly = savedWasm").unwrap();
+        // navigate() loads the document; it left the old page under a new URL.
+        assert_eq!(rt.evaluate("(() => { navigation.navigate('/other'); return location.pathname; })()").unwrap(), serde_json::json!("/test"));
+        assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/other".to_string()));
+        assert_eq!(run_async(&mut rt, r#"
+            const out = {};
+            const source = document.createElement('canvas'), target = document.createElement('canvas');
+            source.width = source.height = target.width = target.height = 8;
+            const from = source.getContext('2d'), to = target.getContext('2d');
+            from.fillStyle = '#ff0000'; from.fillRect(0, 0, 8, 8);
+            to.drawImage(source, 4, 4, 2, 2);
+            const alpha = (x, y) => to.getImageData(x, y, 1, 1).data[3];
+            out.draw = [alpha(0, 0), alpha(4, 4), alpha(5, 5), alpha(6, 6)];
+            const request = new Request('/x', {method: 'POST', body: new Uint8Array([1, 255, 0])});
+            out.bytes = Array.from(new Uint8Array(await request.arrayBuffer()));
+            out.form = await new Request('/x', {method: 'POST', body: new URLSearchParams({a: 'b c'})}).text();
+            const bytes = new Uint8Array([1, 2, 3, 4]);
+            const key = await crypto.subtle.importKey('raw', bytes, {name: 'HMAC', hash: 'SHA-256'}, true, ['sign']);
+            bytes.fill(0);
+            out.key = Array.from(new Uint8Array(await crypto.subtle.exportKey('raw', key)));
+            const link = document.createElement('link');
+            link.setAttribute('rel', 'stylesheet');
+            const ops = __obscura_test_ops, original = ops.op_fetch_url;
+            out.urls = [];
+            ops.op_fetch_url = url => { out.urls.push(url); return JSON.stringify({status: 200, headers: {}, body: '', url, redirected: true}); };
+            try {
+                link.href = 'httpfoo/a.css'; document.head.append(link);
+                out.redirect = await fetch('/r', {redirect: 'error'}).then(() => 'ok', e => e.name);
+            } finally { ops.op_fetch_url = original; }
+            return out;
+        "#).await, serde_json::json!({
+            "draw": [0, 255, 255, 0], "bytes": [1, 255, 0], "form": "a=b+c", "key": [1, 2, 3, 4],
+            "urls": ["http://example.com/httpfoo/a.css", "http://example.com/r"], "redirect": "TypeError",
+        }));
+    }
+
+    #[test]
+    fn a_page_cannot_fill_the_hosts_queues() {
+        let mut rt = setup_runtime("<p>x</p>");
+        rt.set_console_messages_enabled(true);
+        rt.evaluate("console.log('é'.repeat(200000))").unwrap();
+        let messages = rt.take_pending_console_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].len() < 200_000, "{}", messages[0].len());
+        // 40 calls of 4 MiB: the first ones arrive whole, the rest is dropped, and a drain makes room.
+        rt.evaluate("(() => { const big = 'x'.repeat(4 << 20); for (let i = 0; i < 40; i++) __obscura_test_ops.op_binding_called('b', big); })()").unwrap();
+        let calls = rt.take_pending_binding_calls();
+        assert_eq!((calls.len(), calls[0].1.len()), (15, 4 << 20));
+        rt.evaluate("__obscura_test_ops.op_binding_called('b', 'again')").unwrap();
+        assert_eq!(rt.take_pending_binding_calls().len(), 1);
+        // Messages to another window: 8 MiB wait at most.
+        rt.note_user_activation(0);
+        rt.evaluate("(() => { const w = window.open('/b'), big = 'x'.repeat(3 << 20); for (let i = 0; i < 9; i++) w.postMessage(big, '*'); })()").unwrap();
+        assert_eq!(rt.take_pending_window_requests().len(), 2);
+        // Logged objects: the newest 1,000 stay.
+        rt.set_runtime_events_enabled(true);
+        rt.evaluate("(() => { for (let i = 0; i < 1500; i++) console.log({i}); })()").unwrap();
+        assert_eq!(rt.evaluate("Object.keys(globalThis.__obscura_objects).filter(id => id.startsWith('console-')).length === 1000").unwrap(), serde_json::json!(true));
     }
 }

@@ -1119,3 +1119,40 @@ Every change is marked with an `rbrowser:` comment.
   when clearing percentage floats lift an `extra_px` margin onto their wrapper, flow siblings
   now use `calc((fp/rem)*100% + (fp*extra_px/rem)px)` capped at `max-width: 100%` so they keep
   their exact parent-relative percentage width (fixing The Verge `.ot-dpd-container` `410 -> 424 px`).
+- **Limits against hostile CSS** (`obscura-render`): `var()` expansion 2 MiB per value, nested selectors
+  64 KiB, flattened rules 256 MiB, block nesting 64, 1000 grid tracks and lines, font size 4096 px,
+  layout depth 2048, live paint layers 512 MiB. Inline SVG and conic or tiled gradients paint only the
+  visible part or a bounded raster. Beyond a limit content is left out; before, a page could end the browser.
+- **CSS reading** (`css.rs`, `style.rs`): strings, escapes and unquoted `url()` are text to the sheet
+  parser, and the end of the sheet closes open blocks. The `background` shorthand reads position and
+  colour in any order; `inherit`/`unset`, `%` alpha and opacity, every angle unit and upper-case
+  keywords work. External SVG images use the raster cache.
+- **SourceBuffer.abort()** (`bootstrap.js`, `media.rs` `op_mse_abort`): ends only the running append,
+  fires `updateend`, and the next append starts a new segment.
+- **MCP, WebDriver, CLI** (not used by rBrowser): waits no longer lose a slow navigation; notifications
+  get 202; event streams count as connections; navigations from scripts and timers are followed; special
+  keys are pressed; `scrape --eval` reports errors; a failed accept does not end a server.
+- **Origin checks in Rust** (`ops.rs`): fetch, sync XHR, WebSocket, postMessage targets and iframe access
+  use the calling document's origin from Rust, not values the page can forge. Code of a removed frame
+  gets an empty opaque document.
+- **User activation from the host** (`op_open_window`, `op_navigate_ancestor`): only CDP mouse and key input
+  allows a popup (one per input, within 5 s), beforeunload dialogs and `_top`/`_parent` navigation from
+  frames of another origin.
+- **Limits on page data**: console 64 KiB per message and 1,000 objects, 64 MiB queued binding calls, 8 MiB
+  window messages, response bodies 16 MiB (scripts) and 32 MiB (page) per tab, IndexedDB 256 MiB with
+  64 MiB per origin, expanded author CSS 64 MiB, selectors 128 levels.
+- **Media lifetime**: removed frames close their players; elements removed from the document pause.
+- **Stylesheets and documents** (`page.rs`): `@import` honours `layer` and `supports()` and counts only before
+  the first rule; stylesheets and frame scripts with an HTTP error are ignored; 204/205 keep the page
+  (`net::ERR_ABORTED`); `data:` URLs follow the Fetch standard (a raw `#` starts the fragment); only
+  `file:` documents import `file:` modules.
+- **Scripted responses**: the 30 s limit covers the wait for the headers only; bodies may run up to 24 h, except
+  loads the page itself waits for. `Response.body` has backpressure: at most 32 unread chunks (about 0.5 MiB
+  each) are held, then the socket is left alone. Repeated header lines combine.
+- **Redirects**: 301/302 turn only POST into GET, the fragment is kept, and `Cookie` / `Proxy-Authorization`
+  set by the caller do not cross origins.
+- **Cookies**: those with control characters are dropped, also on import; the `Cookie` header is ordered by
+  path length, then age; two-digit expiry years count.
+- **`wss:`** uses `SSL_CERT_FILE`/`SSL_CERT_DIR` on rustls and repairs incomplete chains on the Chrome-like
+  transport.
+- **`history.pushState`/`replaceState`** fire no `hashchange`; a clicked hash link navigates like `location.hash`.

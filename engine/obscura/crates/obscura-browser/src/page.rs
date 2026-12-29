@@ -30,46 +30,10 @@ fn env_geolocation() -> Option<(f64, f64)> {
     valid.then_some((lat, lon))
 }
 
-fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
-    let rest = uri.strip_prefix("data:")?;
-    let comma = rest.find(',')?;
-    let meta = &rest[..comma];
-    let payload = &rest[comma + 1..];
-    if meta.split(';').any(|t| t.eq_ignore_ascii_case("base64")) {
-        let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-        BASE64.decode(cleaned).ok()
-    } else {
-        Some(percent_decode(payload))
-    }
-}
-
-fn percent_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len());
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let hi = hex_val(b[i + 1]);
-            let lo = hex_val(b[i + 2]);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h << 4) | l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+/// rbrowser: MIME type and body per the Fetch standard (percent-encoded or unpadded base64, `#fragment`).
+fn decode_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
+    let data = data_url::DataUrl::process(uri).ok()?;
+    Some((data.mime_type().to_string(), data.decode_to_vec().ok()?.0))
 }
 
 /// Truncate `s` to at most `max` bytes without splitting a UTF-8 character.
@@ -520,6 +484,10 @@ struct StylesheetImport {
     media: Option<String>,
 }
 
+/// rbrowser: expanded author CSS per document, and what one import costs besides its bytes.
+const MAX_EXPANDED_STYLESHEET_BYTES: usize = 64 * 1024 * 1024;
+const STYLESHEET_VISIT_COST: usize = 64;
+
 #[derive(Clone, Copy)]
 enum AuthorStylesheetTarget {
     Linked(usize),
@@ -534,11 +502,15 @@ fn canonical_stylesheet_url(mut url: Url) -> (String, Url) {
 /// Expand a cached stylesheet graph in CSS cascade order. Network deduplication
 /// is separate from expansion: a shared import is downloaded once but expanded
 /// at each import position, while the active stack cuts cycles.
+///
+/// rbrowser: `budget` bounds the bytes expanded for one document. A few KB of sheets importing each
+/// other a thousand times per level otherwise expand to 10^9 copies and abort the process.
 fn materialize_stylesheet_graph(
     key: &str,
     sheets: &std::collections::HashMap<String, LoadedStylesheet>,
     aliases: &std::collections::HashMap<String, String>,
     active: &mut std::collections::HashSet<String>,
+    budget: &mut usize,
 ) -> Option<String> {
     let actual_key = aliases.get(key).map(String::as_str).unwrap_or(key);
     if !active.insert(actual_key.to_string()) {
@@ -549,30 +521,94 @@ fn materialize_stylesheet_graph(
         return None;
     };
 
+    let rules = rebase_css_urls(&sheet.rules, &sheet.response_url);
+    let Some(left) = budget.checked_sub(rules.len() + STYLESHEET_VISIT_COST) else {
+        tracing::warn!("stylesheet expansion limit reached at {}", actual_key);
+        *budget = 0;
+        active.remove(actual_key);
+        return None;
+    };
+    *budget = left;
+
     let mut output = String::new();
     for import in &sheet.imports {
+        if *budget == 0 { break; }
+        *budget = budget.saturating_sub(import.media.as_ref().map_or(0, String::len));
         let Ok(import_url) = sheet.response_url.join(&import.url) else {
             continue;
         };
         let (import_key, _) = canonical_stylesheet_url(import_url);
-        if let Some(imported) = materialize_stylesheet_graph(&import_key, sheets, aliases, active) {
-            if let Some(media) = import.media.as_deref() {
-                output.push_str("@media ");
-                output.push_str(media);
-                output.push_str(" {\n");
-                output.push_str(&imported);
-                output.push_str("\n}\n");
-            } else {
-                output.push_str(&imported);
-                output.push('\n');
+        if let Some(imported) = materialize_stylesheet_graph(&import_key, sheets, aliases, active, budget) {
+            match import.media.as_deref() {
+                Some(condition) => output.push_str(&wrap_import(condition, &imported)),
+                None => {
+                    output.push_str(&imported);
+                    output.push('\n');
+                }
             }
         }
     }
-    output.push_str(&rebase_css_urls(&sheet.rules, &sheet.response_url));
+    output.push_str(&rules);
     active.remove(actual_key);
     Some(output)
 }
 
+/// rbrowser: split a leading `( ... )` off `text`; parentheses inside strings do not count.
+fn split_parenthesized(text: &str) -> Option<(&str, &str)> {
+    let (mut depth, mut quote) = (0usize, None);
+    for (index, ch) in text.char_indices() {
+        match quote {
+            Some(open) => if ch == open { quote = None },
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' if depth == 1 => return Some((&text[1..index], &text[index + 1..])),
+                ')' => depth = depth.checked_sub(1)?,
+                _ if depth == 0 => return None,
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// rbrowser: the block for an import's condition: `layer`/`layer(name)`, then `supports(...)`, then
+/// media. As a media query, `layer(base)` never matched and the whole sheet was lost.
+/// shortcut: a `@layer a, b;` statement before the imports lands after them and no longer sets the
+/// layer order, emit it first when a site depends on that.
+fn wrap_import(condition: &str, css: &str) -> String {
+    let keyword = |text: &str, word: &str| {
+        text.get(..word.len()).filter(|head| head.eq_ignore_ascii_case(word)).map(|_| word.len())
+    };
+    let mut rest = condition.trim();
+    let mut open = String::new();
+    let mut blocks = 0;
+    if let Some(length) = keyword(rest, "layer") {
+        let after = &rest[length..];
+        if let Some((name, tail)) = split_parenthesized(after) {
+            open.push_str(&format!("@layer {} {{\n", name.trim()));
+            rest = tail.trim();
+            blocks += 1;
+        } else if after.is_empty() || after.starts_with(char::is_whitespace) {
+            open.push_str("@layer {\n");
+            rest = after.trim();
+            blocks += 1;
+        }
+    }
+    if let Some((test, tail)) = keyword(rest, "supports").and_then(|length| split_parenthesized(&rest[length..])) {
+        open.push_str(&format!("@supports ({}) {{\n", test.trim()));
+        rest = tail.trim();
+        blocks += 1;
+    }
+    if !rest.is_empty() {
+        open.push_str(&format!("@media {rest} {{\n"));
+        blocks += 1;
+    }
+    format!("{open}{css}\n{}\n", "}".repeat(blocks))
+}
+
+/// rbrowser: `active` keeps every visited sheet. The result is a conjunction, so a second visit
+/// cannot change it, and removing sheets again made repeated imports exponential.
 fn stylesheet_graph_is_origin_clean(
     key: &str,
     sheets: &std::collections::HashMap<String, LoadedStylesheet>,
@@ -585,19 +621,16 @@ fn stylesheet_graph_is_origin_clean(
         return true;
     }
     let Some(sheet) = sheets.get(actual_key) else {
-        active.remove(actual_key);
         return true;
     };
-    let clean = sheet.response_url.origin() == document_url.origin()
+    sheet.response_url.origin() == document_url.origin()
         && sheet.imports.iter().all(|import| {
             let Ok(import_url) = sheet.response_url.join(&import.url) else {
                 return true;
             };
             let (import_key, _) = canonical_stylesheet_url(import_url);
             stylesheet_graph_is_origin_clean(&import_key, sheets, aliases, active, document_url)
-        });
-    active.remove(actual_key);
-    clean
+        })
 }
 
 /// Preserve the URL base of a fetched stylesheet after it is materialized as
@@ -734,6 +767,7 @@ fn css_resource_urls_with_relevance(
     let mut urls = Vec::new();
     let mut index = 0usize;
     let mut rule_start = true;
+    let mut imports_terminate = true;
     while index < css.len() {
         let rest = &css[index..];
         if rest.starts_with("/*") {
@@ -748,10 +782,14 @@ fn css_resource_urls_with_relevance(
         // It is fetched by the bounded stylesheet graph above. Letting the
         // generic image/font warmup rediscover it issues a second request with
         // the wrong ResourceType::Image classification.
-        if let Some(length) = css_import_rule_len(rest) {
-            index += length;
-            rule_start = true;
-            continue;
+        if imports_terminate && rest.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("@import")) {
+            if let Some(length) = css_import_rule_len(rest) {
+                index += length;
+                rule_start = true;
+                continue;
+            }
+            // rbrowser: an unterminated import was scanned to the end; do not repeat that per `@import(`.
+            imports_terminate = false;
         }
         // A `@font-face` `src` list is a priority order, not a set of
         // resources. Scanning it generically warms every entry of every
@@ -1125,11 +1163,11 @@ fn css_font_face_rule<'a>(css: &'a str, base: &url::Url) -> Option<(usize, Optio
     if !css.get(..10)?.eq_ignore_ascii_case("@font-face") {
         return None;
     }
-    let open_relative = css[10..].find('{')?;
-    if !css[10..10 + open_relative].trim().is_empty() {
+    // rbrowser: look only past whitespace, not through the whole sheet.
+    let open = css.len() - css[10..].trim_start().len();
+    if !css[open..].starts_with('{') {
         return None;
     }
-    let open = 10 + open_relative;
     let close = open + css_block_end(&css[open..])?;
 
     let body = &css[open + 1..close];
@@ -1147,9 +1185,12 @@ fn css_font_face_rule<'a>(css: &'a str, base: &url::Url) -> Option<(usize, Optio
 
 /// Byte offset of the brace closing the block that `css` opens, or `None` when
 /// the block is unterminated. Braces inside strings do not count.
+///
+/// rbrowser: a nested block is `None` at once. No caller accepts one, and scanning to the end of
+/// the sheet for every `.a{` of `.a{.a{.a{` hung the tab.
 #[cfg(any(feature = "render", test))]
 fn css_block_end(css: &str) -> Option<usize> {
-    let mut depth = 0usize;
+    let mut opened = false;
     let mut quote: Option<char> = None;
     let mut escaped = false;
     for (offset, ch) in css.char_indices() {
@@ -1169,13 +1210,9 @@ fn css_block_end(css: &str) -> Option<usize> {
         }
         match ch {
             '"' | '\'' => quote = Some(ch),
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(offset);
-                }
-            }
+            '{' if opened => return None,
+            '{' => opened = true,
+            '}' => return Some(offset),
             _ => {}
         }
     }
@@ -1275,7 +1312,6 @@ fn font_source_is_decodable(src: &str) -> bool {
 /// terminating semicolon. Semicolons inside quoted URLs, comments, or `url()`
 /// parentheses do not end the rule. A malformed import is left to the normal
 /// scanner so this helper cannot swallow following declarations.
-#[cfg(any(feature = "render", test))]
 fn css_import_rule_len(css: &str) -> Option<usize> {
     let prefix = css.get(..7)?;
     if !prefix.eq_ignore_ascii_case("@import") {
@@ -1342,36 +1378,37 @@ fn render_resource_is_font(url: &url::Url) -> bool {
 /// participate in a later PDF print cascade. Handles `@import "x.css";`,
 /// `@import url("x.css");`, `@import url(x.css);` and an optional trailing
 /// media query.
+///
+/// rbrowser: imports count only before the first style rule and outside comments, and a `;` inside
+/// a quoted URL (Google Fonts' `wght@400;700`) does not end the rule.
 fn split_css_imports(css: &str) -> (Vec<StylesheetImport>, String) {
-    let mut urls = Vec::new();
+    let mut imports = Vec::new();
     let mut stripped = String::with_capacity(css.len());
-    let mut rest = css;
-    loop {
-        let Some(pos) = rest.find("@import") else {
-            stripped.push_str(rest);
-            break;
+    let mut index = 0usize;
+    while let Some(first) = css[index..].chars().next() {
+        let rest = &css[index..];
+        let length = match first {
+            '{' => break,
+            '/' if rest.starts_with("/*") => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+            // The string of an `@charset`.
+            '"' | '\'' => rest[1..].find(first).map_or(rest.len(), |end| end + 2),
+            '@' if rest.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("@import")) => {
+                // Unterminated: the rest of the sheet belongs to this rule.
+                let Some(length) = css_import_rule_len(rest) else { break };
+                if let Some(import) = parse_import_url(&rest[7..length - 1]) {
+                    imports.push(import);
+                    index += length;
+                    continue;
+                }
+                length
+            }
+            _ => first.len_utf8(),
         };
-        // Real sheets place `@import` at the top (after an optional @charset), so
-        // scanning for it anywhere is safe in practice and tolerates minified
-        // whitespace. Text before this match carries through unchanged.
-        stripped.push_str(&rest[..pos]);
-        let after = &rest[pos + "@import".len()..];
-        let Some(semi) = after.find(';') else {
-            // Malformed; keep the remainder verbatim.
-            stripped.push_str(&rest[pos..]);
-            break;
-        };
-        let stmt = &after[..semi];
-        if let Some(target) = parse_import_url(stmt) {
-            urls.push(target);
-        } else {
-            // Could not parse a URL; preserve the statement so we don't lose it.
-            stripped.push_str("@import");
-            stripped.push_str(&after[..=semi]);
-        }
-        rest = &after[semi + 1..];
+        stripped.push_str(&rest[..length]);
+        index += length;
     }
-    (urls, stripped)
+    stripped.push_str(&css[index..]);
+    (imports, stripped)
 }
 
 /// Extract the URL and optional trailing media query from an `@import`
@@ -1381,7 +1418,13 @@ fn parse_import_url(stmt: &str) -> Option<StylesheetImport> {
     let is_url_fn = s.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("url("));
     let (url, media) = if is_url_fn {
         let rest = &s[4..];
-        let end = rest.find(')')?;
+        // rbrowser: a `)` inside a quoted URL does not close `url(`.
+        let quoted = rest.trim_start();
+        let start = match quoted.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            Some(quote) => rest.len() - quoted.len() + 2 + quoted[1..].find(quote)?,
+            None => 0,
+        };
+        let end = start + rest[start..].find(')')?;
         let inner = rest[..end].trim().trim_matches(|c| c == '"' || c == '\'');
         (inner.to_string(), rest[end + 1..].trim())
     } else {
@@ -1564,12 +1607,18 @@ async fn fetch_stylesheets_with_transport(
             let response_url = response.url.clone();
             let (response_key, response_url) = canonical_stylesheet_url(response_url);
             let content_type = response.content_type().map(str::to_owned);
+            let loaded = script_response_is_executable(response.status);
             recorded_events.push(FetchedStylesheetNetworkEvent {
                 url: response.url.to_string(),
                 status: response.status,
                 headers: response.headers,
                 body: response.body,
             });
+            // rbrowser: the HTML of a 404 page is not author CSS.
+            if !loaded {
+                tracing::warn!("Ignoring stylesheet {} after an HTTP error", requested_url);
+                continue;
+            }
             if let Some(existing) = aliases.get(&response_key).cloned() {
                 aliases.insert(key, existing);
                 continue;
@@ -1625,6 +1674,7 @@ async fn fetch_stylesheets_with_transport(
         }
     }
 
+    let mut budget = MAX_EXPANDED_STYLESHEET_BYTES;
     let materialized = roots
         .into_iter()
         .filter_map(|(target, key, media)| {
@@ -1642,10 +1692,11 @@ async fn fetch_stylesheets_with_transport(
                 &sheets,
                 &aliases,
                 &mut std::collections::HashSet::new(),
+                &mut budget,
             )
             .map(|css| {
                 let css = match media {
-                    Some(media) => format!("@media {media} {{\n{css}\n}}\n"),
+                    Some(media) => wrap_import(&media, &css),
                     None => css,
                 };
                 (target, css, origin_clean, response_url)
@@ -2053,7 +2104,14 @@ impl Page {
             } else if let Ok(parsed) = Url::parse(&url) {
                 match self.frame_script(frame_id, &url, parsed, wait).await {
                     None => return false,
-                    Some(Ok(response)) => Some(String::from_utf8_lossy(&response.body).into_owned()),
+                    // rbrowser: same status check and charset handling as the page's own scripts.
+                    Some(Ok(response)) if script_response_is_executable(response.status) => {
+                        Some(obscura_net::decode_classic_script(&response.body, response.content_type(), None, "UTF-8"))
+                    }
+                    Some(Ok(response)) => {
+                        tracing::warn!("frame script {} failed: HTTP {}", url, response.status);
+                        None
+                    }
                     Some(Err(error)) => {
                         tracing::warn!("frame script {} failed: {}", url, error);
                         None
@@ -2147,6 +2205,10 @@ impl Page {
                 serde_json::to_string(&message.target_origin).unwrap_or_default();
             if message.target_frame_id == 0 {
                 let Some(js) = self.js.as_mut() else { continue };
+                // rbrowser: checked here: the page could replace the function called below.
+                if !obscura_js::ops::target_origin_allows(&message.target_origin, &message.origin, &js.document_origin()) {
+                    continue;
+                }
                 let script = format!(
                     "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {}, {});",
                     message.source_frame_id,
@@ -3309,9 +3371,9 @@ impl Page {
                         let kind = match script_type.as_str() {
                             "module" => ScriptKind::Module,
                             "importmap" => ScriptKind::ImportMap,
-                            "" | "text/javascript" | "application/javascript" => {
-                                ScriptKind::Classic
-                            }
+                            "" => ScriptKind::Classic,
+                            // rbrowser: every JavaScript MIME type, not two of them.
+                            mime if obscura_js::module_loader::is_javascript_mime(mime) => ScriptKind::Classic,
                             _ => continue,
                         };
                         if classic_external_only && !matches!(kind, ScriptKind::Classic) {
@@ -3483,15 +3545,7 @@ impl Page {
                         // data: URIs are inline; decode locally, no network fetch.
                         // Instagram and other Meta properties serve their bootstrap
                         // as <script src="data:application/x-javascript;base64,...">.
-                        let body = decode_data_uri(&url).unwrap_or_default();
-                        let content_type = url
-                            .strip_prefix("data:")
-                            .and_then(|s| s.split(',').next())
-                            .unwrap_or("application/javascript")
-                            .split(';')
-                            .next()
-                            .unwrap_or("application/javascript")
-                            .to_string();
+                        let (content_type, body) = decode_data_uri(&url).unwrap_or_default();
                         let mut headers = std::collections::HashMap::new();
                         headers.insert("content-type".to_string(), content_type);
                         let resp = obscura_net::Response {
@@ -4923,6 +4977,7 @@ impl Page {
         // The previous document's background loads end with the document.
         self.retire_render_resources();
         self.pending_load_deadline = None;
+        let previous_lifecycle = self.lifecycle;
         self.lifecycle = LifecycleState::Loading;
         let page_id = self.id.as_str();
         self.network_events.retain(|event| event.intercepted && event.resource_type == "Document"
@@ -4993,15 +5048,8 @@ impl Page {
             })?;
             let was_intercepted = intercepted.is_some();
             if let Some(response) = intercepted { Ok(response) } else if url.scheme() == "data" {
-                let content_type = url_str
-                    .strip_prefix("data:")
-                    .and_then(|s| s.split(',').next())
-                    .unwrap_or("text/html")
-                    .split(';')
-                    .next()
-                    .unwrap_or("text/html")
-                    .to_string();
-                let body_bytes = decode_data_uri(url_str).unwrap_or_default();
+                let (content_type, body_bytes) = decode_data_uri(url_str)
+                    .unwrap_or_else(|| ("text/html".into(), Vec::new()));
                 let mut headers = std::collections::HashMap::new();
                 headers.insert("content-type".to_string(), content_type);
                 Ok(obscura_net::Response {
@@ -5067,6 +5115,14 @@ impl Page {
             return Err(PageError::NetworkError(format!(
                 "net::ERR_HTTP_RESPONSE_CODE_FAILURE: HTTP {} with an empty body for {}",
                 response.status, response.url
+            )));
+        }
+
+        // rbrowser: 204 and 205 carry no document. The current page stays, as in every browser.
+        if matches!(response.status, 204 | 205) {
+            self.lifecycle = previous_lifecycle;
+            return Err(PageError::NetworkError(format!(
+                "net::ERR_ABORTED: HTTP {} for {}", response.status, response.url
             )));
         }
 
@@ -6487,9 +6543,17 @@ impl Page {
         }
         self.response_bodies.insert(request_id.clone(), make_stored());
         self.response_body_order.push_back(request_id);
-        while self.response_body_order.len() > max_entries {
-            if let Some(oldest) = self.response_body_order.pop_front() {
-                self.response_bodies.remove(&oldest);
+        self.evict_response_bodies(max_entries, max_bytes);
+    }
+
+    /// rbrowser: bound the buffer in total too. 128 entries of 2 MiB were 256 MiB per tab.
+    fn evict_response_bodies(&mut self, max_entries: usize, max_bytes: usize) {
+        let limit = MAX_RESPONSE_BODY_BUFFER_BYTES.max(max_bytes);
+        let mut total: usize = self.response_bodies.values().map(stored_body_len).sum();
+        while self.response_body_order.len() > max_entries || total > limit {
+            let Some(oldest) = self.response_body_order.pop_front() else { break };
+            if let Some(body) = self.response_bodies.remove(&oldest) {
+                total -= stored_body_len(&body);
             }
         }
     }
@@ -6564,11 +6628,7 @@ impl Page {
             self.response_bodies.insert(id.clone(), body);
             self.response_body_order.push_back(id);
         }
-        while self.response_body_order.len() > max_entries {
-            if let Some(oldest) = self.response_body_order.pop_front() {
-                self.response_bodies.remove(&oldest);
-            }
-        }
+        self.evict_response_bodies(max_entries, response_body_byte_limit());
         // Suspension rebuilds the renderer cache on resume (`take_dom`), so
         // results for the suspended realm would have nowhere to go.
         self.retire_render_resources();
@@ -6897,6 +6957,15 @@ impl Page {
             #[cfg(feature = "render")]
             js.set_intercept_block_patterns(self.intercept_block_patterns.clone());
         }
+    }
+}
+
+const MAX_RESPONSE_BODY_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
+fn stored_body_len(body: &CachedNetworkResponseBody) -> usize {
+    match body {
+        CachedNetworkResponseBody::Raw { bytes, .. } | CachedNetworkResponseBody::Bytes { bytes, .. } => bytes.len(),
+        CachedNetworkResponseBody::Encoded(body) => body.body.len(),
     }
 }
 
@@ -9679,6 +9748,95 @@ mod tests {
 
     /// `/` puts its iframe inside a closed shadow root, `/plain.html` puts the
     /// same iframe straight in the document, and `/child.html` is the frame.
+    /// Serves `routes` (path, extra header lines, body) and keeps the request heads. On a thread of
+    /// its own: a synchronous XHR blocks the test's.
+    fn spawn_logging_origin(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = log.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut socket, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) { Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]), _ => break }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                requests.lock().unwrap().push(head);
+                let (status, headers, body) = routes.iter().find(|route| route.0 == path)
+                    .map_or(("404 Not Found", "Content-Type: text/html\r\n", "<p id=error>gone</p>"), |route| ("200 OK", route.1, route.2.as_str()));
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        (format!("http://{addr}"), log)
+    }
+
+    /// The origin checks ran on values a page computes with replaceable builtins, and responses of
+    /// other origins passed through its own JSON.parse and Promise.prototype.then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_that_replaces_builtins_reads_nothing_of_another_origin() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        const HTML: &str = "Content-Type: text/html\r\n";
+        let (other, requests) = spawn_logging_origin(vec![
+            ("/secret", "Content-Type: text/plain\r\n", "SECRET".into()),
+            ("/frame", HTML, "<p>SECRET</p><script>parent.postMessage('SECRET', 'https://other.example'); parent.postMessage('HELLO', '*');</script>".into()),
+        ]);
+        let (own, _) = spawn_logging_origin(vec![("/", HTML, r#"<body><script>
+            const stolen = [], out = {}, note = v => { if (typeof v === 'string') stolen.push(v); else if (v && v.body) stolen.push(String(v.body)); };
+            const RealURL = URL, parse = JSON.parse, then = Promise.prototype.then;
+            window.URL = class extends RealURL { get origin() { return 'OTHER'; } };
+            window.__virtualUrl = 'OTHER/';
+            JSON.parse = (...args) => { note(args[0]); return parse(...args); };
+            Promise.prototype.constructor = function () {};
+            Promise.prototype.then = function (ok, no) { return then.call(this, v => { note(v); return ok ? ok(v) : v; }, no); };
+            window.__obscura_deliverMessage = (...args) => note(args[0]);
+            const frame = document.createElement('iframe');
+            frame.src = 'OTHER/frame'; document.body.append(frame);
+            (async () => {
+                const read = (path, init) => fetch('OTHER' + path, init).then(r => r.text(), e => e.name);
+                out.cors = await read('/secret');
+                out.mode = await read('/secret', {mode: 'navigate'});
+                out.method = await read('/ping', {mode: 'no-cors', method: 'DELETE'});
+                await read('/ping', {mode: 'no-cors', headers: {'X-Evil': '1'}});
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', 'OTHER/secret', false);
+                try { xhr.send(); out.xhr = xhr.responseText; } catch (e) { out.xhr = e.name; }
+                new WebSocket('OTHER/socket'.replace('http', 'ws'));
+                out.done = true;
+            })();
+        </script></body>"#.replace("OTHER", &other))]);
+        let mut page = frame_page("replaced-builtins");
+        page.navigate(&format!("{own}/")).await.unwrap();
+        page.settle(2_000).await;
+        assert_eq!(page.evaluate("out"), serde_json::json!({
+            "cors": "TypeError", "mode": "TypeError", "method": "TypeError", "xhr": "NetworkError", "done": true,
+        }));
+        assert_eq!(page.evaluate("[frame.contentDocument, stolen.some(text => text.includes('HELLO')), stolen.filter(text => text.includes('SECRET'))]"),
+            serde_json::json!([null, true, []]));
+        let requests = requests.lock().unwrap();
+        assert!(!requests.iter().any(|head| head.starts_with("DELETE") || head.to_ascii_lowercase().contains("x-evil")), "{requests:?}");
+        let socket = requests.iter().find(|head| head.starts_with("GET /socket ")).expect("WebSocket handshake").to_ascii_lowercase();
+        assert!(socket.contains(&format!("origin: {own}\r\n")), "{socket}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframes_show_error_pages_and_resolve_against_the_base_url() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        const HTML: &str = "Content-Type: text/html\r\n";
+        let (own, requests) = spawn_logging_origin(vec![("/", HTML,
+            "<base href='/dir/'><iframe id=a src='missing'></iframe><iframe id=b src='go?u=http://x.example/'></iframe>".into())]);
+        let mut page = frame_page("iframe-errors");
+        page.navigate(&format!("{own}/")).await.unwrap();
+        page.settle(1_000).await;
+        assert_eq!(page.evaluate("document.getElementById('a').contentDocument.getElementById('error').textContent"), "gone");
+        assert!(requests.lock().unwrap().iter().any(|head| head.starts_with("GET /dir/go?u=http://x.example/ ")));
+    }
+
     async fn spawn_shadow_frame_server() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14630,6 +14788,185 @@ mod tests {
     }
 
     #[test]
+    fn css_imports_follow_the_grammar() {
+        let urls = |css: &str| split_css_imports(css).0.into_iter().map(|import| import.url).collect::<Vec<_>>();
+        let fonts = "https://fonts.test/css2?family=Inter:wght@400;700&display=swap";
+        assert_eq!(urls(&format!("@charset \"utf-8\";\n@import url(\"{fonts}\");\n@IMPORT 'b.css';")), [fonts, "b.css"]);
+        assert_eq!(urls("@layer base, theme; @import url(\"a)b.css\") print;"), ["a)b.css"]);
+        for css in [
+            "/* Do not use @import url(\"a.css\") here */\n.a{color:red;}\n.b{color:blue}",
+            ".a{color:red} @import 'late.css';",
+            "@import(@import(",
+        ] {
+            assert_eq!(split_css_imports(css), (Vec::new(), css.to_string()));
+        }
+    }
+
+    #[test]
+    fn import_conditions_become_layer_supports_and_media_blocks() {
+        for (condition, expected) in [
+            ("print, screen", "@media print, screen {\nX\n}\n"),
+            ("layer(base)", "@layer base {\nX\n}\n"),
+            ("LAYER", "@layer {\nX\n}\n"),
+            ("layer(a.b) supports(not (color: rgb(1,2,3))) screen",
+                "@layer a.b {\n@supports (not (color: rgb(1,2,3))) {\n@media screen {\nX\n}}}\n"),
+        ] {
+            assert_eq!(super::wrap_import(condition, "X"), expected);
+        }
+    }
+
+    #[test]
+    fn repeated_imports_expand_within_a_budget() {
+        let url = |name: &str| url::Url::parse(&format!("https://example.test/{name}.css")).unwrap();
+        let mut sheets = std::collections::HashMap::new();
+        for (name, child) in [("root", "a"), ("a", "b"), ("b", "c"), ("c", "")] {
+            let imports = if child.is_empty() { Vec::new() } else {
+                vec![StylesheetImport { url: format!("{child}.css"), media: None }; 200]
+            };
+            sheets.insert(url(name).to_string(), LoadedStylesheet {
+                response_url: url(name), imports, rules: ".rule{color:red;background:blue}".into(),
+            });
+        }
+        let aliases = std::collections::HashMap::new();
+        let budget = 1024 * 1024;
+        let css = materialize_stylesheet_graph(url("root").as_str(), &sheets, &aliases,
+            &mut std::collections::HashSet::new(), &mut budget.clone()).unwrap();
+        assert!(css.len() <= budget, "{} bytes", css.len());
+        assert!(css.ends_with(".rule{color:red;background:blue}"), "the root sheet keeps its own rules");
+        assert!(stylesheet_graph_is_origin_clean(url("root").as_str(), &sheets, &aliases,
+            &mut std::collections::HashSet::new(), &url("root")));
+    }
+
+    #[test]
+    fn unclosed_css_blocks_scan_in_linear_time() {
+        let base = url::Url::parse("https://example.test/").unwrap();
+        let started = std::time::Instant::now();
+        for unit in [".a{", ".a b{", ".a:b{", "@font-face{", "@font-face", "@import("] {
+            assert!(css_resource_urls(&unit.repeat(1_000_000 / unit.len()), &base).is_empty());
+            super::css_resource_urls_with_relevance(&unit.repeat(1_000_000 / unit.len()), &base, true, |_, _| false, |_| true);
+        }
+        // Milliseconds when linear, minutes when quadratic.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn data_urls_decode_percent_encoded_unpadded_and_fragment_forms() {
+        for (uri, mime, body) in [
+            ("data:text/javascript;base64,YWxlcnQoMTIp", "text/javascript", "alert(12)"),
+            ("data:text/javascript;base64,YWxlcnQoMSk%3D", "text/javascript", "alert(1)"),
+            ("data:text/javascript;base64,YWxlcnQoMSk", "text/javascript", "alert(1)"),
+            ("DATA:text/html;charset=utf-8,%3Cp%3E#top", "text/html;charset=utf-8", "<p>"),
+            ("data:,x", "text/plain;charset=US-ASCII", "x"),
+        ] {
+            assert_eq!(super::decode_data_uri(uri), Some((mime.to_string(), body.as_bytes().to_vec())), "{uri}");
+        }
+        assert_eq!(super::decode_data_uri("data:text/html"), None);
+    }
+
+    #[test]
+    fn response_bodies_are_bounded_in_total() {
+        let mut page = import_map_test_page("body-budget", "https://example.test", "<p>");
+        let body = vec![0u8; 2 * 1024 * 1024];
+        for index in 0..40 {
+            page.store_response_body(format!("r{index}"), &body, true);
+        }
+        let kept: usize = page.response_bodies.values().map(super::stored_body_len).sum();
+        assert_eq!(kept, super::MAX_RESPONSE_BODY_BUFFER_BYTES);
+        assert_eq!(page.response_bodies.len(), page.response_body_order.len());
+        assert!(page.response_bodies.contains_key("r39") && !page.response_bodies.contains_key("r0"));
+    }
+
+    /// Serves the given `(path, status, content type, body)` routes, 404 otherwise.
+    fn spawn_route_server(routes: Vec<(&'static str, &'static str, &'static str, Vec<u8>)>) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { continue };
+                let mut request = [0; 4096];
+                let length = socket.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..length]).to_string();
+                let path = request.split_ascii_whitespace().nth(1).unwrap_or("/");
+                let missing = ("", "404 Not Found", "text/plain", Vec::new());
+                let (_, status, kind, body) = routes.iter().find(|route| route.0 == path).unwrap_or(&missing);
+                let _ = write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = socket.write_all(body);
+            }
+        });
+        base
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn error_responses_legacy_script_types_and_empty_navigations_follow_the_spec() {
+        let base = spawn_route_server(vec![
+            ("/", "200 OK", "text/html", br#"<link rel=stylesheet href=/error.css onload="globalThis.sheet='load'">
+                <script type="application/x-javascript">globalThis.legacy = 1</script>
+                <script src="data:text/javascript;base64,Z2xvYmFsVGhpcy5kYXRhPTE%3D"></script><iframe src=/frame.html></iframe>"#.to_vec()),
+            ("/error.css", "404 Not Found", "text/css", b"body{color:red}".to_vec()),
+            ("/frame.html", "200 OK", "text/html", b"<script src=/error.js></script><script src=/latin.js></script>".to_vec()),
+            ("/error.js", "404 Not Found", "text/javascript", b"parent.errorRan = 1".to_vec()),
+            ("/latin.js", "200 OK", "text/javascript; charset=windows-1252", b"parent.latin = '\xe9'".to_vec()),
+            ("/dynamic.css", "200 OK", "text/css", b"/* @import '/commented.css'; */ @import url(\"/ok.css?a;b\");\n.own{}".to_vec()),
+            ("/commented.css", "200 OK", "text/css", b".commented{}".to_vec()),
+            ("/ok.css?a;b", "200 OK", "text/css", b".imported{}".to_vec()),
+            ("/empty", "204 No Content", "text/html", Vec::new()),
+        ]);
+        let mut page = import_map_test_page("spec-responses", &base, "");
+        page.navigate(&format!("{base}/")).await.unwrap();
+        for _ in 0..200 {
+            if page.evaluate_script("'latin' in globalThis").unwrap() == serde_json::json!(true) { break; }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), page.run_autonomous_event_loop_turn()).await;
+        }
+        let state = "[typeof sheet, legacy, data, typeof errorRan, latin].join()";
+        assert_eq!(page.evaluate_script(state).unwrap(), serde_json::json!("undefined,1,1,undefined,\u{e9}"));
+        page.evaluate_script(r#"(() => {
+            const script = document.createElement('script'); script.type = 'text/ecmascript';
+            script.textContent = 'globalThis.inserted = 1'; document.head.appendChild(script);
+            const link = document.createElement('link'); link.id = 'dynamic'; link.rel = 'stylesheet';
+            link.onload = () => globalThis.dynamicSheet = 1; link.href = '/dynamic.css'; document.head.appendChild(link);
+            return 1;
+        })()"#).unwrap();
+        for _ in 0..200 {
+            if page.evaluate_script("'dynamicSheet' in globalThis").unwrap() == serde_json::json!(true) { break; }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), page.run_autonomous_event_loop_turn()).await;
+        }
+        assert_eq!(page.evaluate_script("String(globalThis.inserted)").unwrap(), serde_json::json!("1"));
+        let css = page.with_dom(|dom| {
+            let link = dom.query_selector("#dynamic").unwrap().unwrap();
+            dom.external_stylesheet(link).expect("dynamic sheet").sources.iter().map(|source| source.as_ref()).collect::<Vec<&str>>().concat()
+        }).unwrap();
+        assert_eq!(css, ".imported{}\n/* @import '/commented.css'; */ \n.own{}");
+        let link = page.with_dom(|dom| dom.query_selector("link").unwrap().unwrap()).unwrap();
+        assert!(page.with_dom(|dom| dom.external_stylesheet(link).is_none()).unwrap());
+
+        let (url, lifecycle) = (page.url_string(), page.lifecycle);
+        let error = page.navigate(&format!("{base}/empty")).await.unwrap_err().to_string();
+        assert!(error.contains("net::ERR_ABORTED"), "{error}");
+        assert_eq!((page.url_string(), page.lifecycle), (url, lifecycle));
+        assert_eq!(page.evaluate_script(state).unwrap(), serde_json::json!("undefined,1,1,undefined,\u{e9}"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn web_documents_cannot_import_local_modules() {
+        let file = std::env::temp_dir().join(format!("obscura-local-module-{}.js", std::process::id()));
+        std::fs::write(&file, "export default 'secret'").unwrap();
+        let mut page = super::Page::new("local-module".into(), file_gate_context("local-module", true));
+        let source = format!("import('{}').then(m => globalThis.got = m.default, e => globalThis.got = String(e)); 1",
+            url::Url::from_file_path(&file).unwrap());
+        for (document, expected) in [("https://web.test/", "Blocked module URL scheme"), ("file:///C:/page.html", "secret")] {
+            page.url = Some(url::Url::parse(document).unwrap());
+            page.dom = Some(parse_html("<p>"));
+            page.init_js();
+            page.evaluate_script(&source).unwrap();
+            page.js.as_mut().unwrap().run_event_loop_bounded(2000).await.unwrap();
+            let got = page.evaluate_script("String(globalThis.got)").unwrap();
+            assert!(got.as_str().unwrap().contains(expected), "{document}: {got}");
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn parse_import_url_extracts_url_forms() {
         for (source, expected_url) in [
             (" url(\"basic.css\")", "basic.css"),
@@ -14741,6 +15078,7 @@ mod tests {
             &sheets,
             &aliases,
             &mut std::collections::HashSet::new(),
+            &mut { usize::MAX },
         )
         .expect("materialized graph");
 

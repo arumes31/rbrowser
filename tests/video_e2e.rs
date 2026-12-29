@@ -37,6 +37,10 @@ ms.addEventListener('sourceopen', async () => {
   const append = (sb, data) => new Promise((done) => { sb.addEventListener('updateend', done, { once: true }); sb.appendBuffer(data); });
   const video = ms.addSourceBuffer('video/mp4; codecs=\"avc1.4D400D\"');
   const audio = ms.addSourceBuffer('audio/mp4; codecs=\"mp4a.40.2\"');
+  // Players abort on seeks: neither the running append nor half a segment may stay.
+  video.appendBuffer(await get('/dash/init-1.m4s')); video.abort();
+  await append(video, await get('/dash/init-0.m4s'));
+  await append(video, (await get('/dash/seg-0-1.m4s')).slice(0, 2000)); video.abort();
   for (const u of ['init-0', 'seg-0-1', 'seg-0-2']) await append(video, await get('/dash/' + u + '.m4s'));
   for (const u of ['init-1', 'seg-1-1', 'seg-1-2', 'seg-1-3']) await append(audio, await get('/dash/' + u + '.m4s'));
   window.ranges = [video.buffered.length, video.buffered.end(0), audio.buffered.end(0)];

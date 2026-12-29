@@ -261,7 +261,7 @@ class IDBTransaction {
   constructor(token, db, names, mode, id = null, schema = null) {
     const d = _idbSlot(db);
     _idbInitialize(this,token,{db, names, mode, error:null, state:'active', task:__obscuraCore.ops.op_indexed_db_task(), started:!!schema, schema,
-      requests:[], stores:new Map(), scheduled:false, autoCommit:false, committing:false,
+      requests:[], writes:0, stores:new Map(), scheduled:false, autoCommit:false, committing:false,
       id:id ?? _idbOp('begin',{name:d.name,connection:d.connection,stores:names,mode})});
     d.transactions.add(this);
     _idbTask(() => { const s = _idbSlot(this); s.autoCommit = true; _idbRun(this); });
@@ -391,12 +391,13 @@ class IDBObjectStore {
     const range = _idbRange(query,true);
     return _idbRequestFor(this,() => {
       const t = _idbSlot(this.transaction);
+      t.writes++;
       for (const [key] of _idbRecords(this,range)) _idbOp('remove',{id:t.id,store:this.name,key:JSON.stringify(key)});
     });
   }
   clear() {
     _idbStoreSchema(this,true);
-    return _idbRequestFor(this,() => { _idbOp('clear',{id:_idbSlot(this.transaction).id,store:this.name}); });
+    return _idbRequestFor(this,() => { const t = _idbSlot(this.transaction); t.writes++; _idbOp('clear',{id:t.id,store:this.name}); });
   }
   index(name) {
     const schema = _idbStoreSchema(this), h = _idbSlot(this); name = String(name);
@@ -457,6 +458,7 @@ function _idbWrite(store, value, key, add) {
         if (_idbIndexKeys(index,_idbDeserialize(data)).some(k => wanted.some(w => _idbCompare(k,w) === 0))) throw _idbError('ConstraintError');
       }
     }
+    t.writes++;
     _idbOp('put',{id:t.id,store:store.name,key:rawKey,value:payload});
     live.nextKey = nextKey;
     return _idbKeyValue(encoded);
@@ -574,20 +576,26 @@ function _idbCursor(source, query, direction, keysOnly) {
 }
 function _idbCursorNext(cursor, sought, count) {
   const s = _idbSlot(cursor), reverse = s.direction.startsWith('prev');
-  let rows = s.source instanceof IDBIndex ? _idbIndexRows(s.source,s.range)
-    : _idbRecords(s.source,s.range).map(([key,value]) => [key,key,value]);
-  if (reverse) rows.reverse();
-  if (s.direction.endsWith('unique')) rows = rows.filter((row,i) => !i || _idbCompare(row[0],rows[i-1][0]));
-  rows = rows.filter(row => {
-    if (s.row) {
+  const t = _idbSlot(_idbSlot(s.request).transaction);
+  // rbrowser: the store is read once per walk, not once per step (10,000 records took minutes).
+  // shortcut: a write in the transaction reads it again; keep the rows in step when a site that
+  // updates through its cursor gets slow.
+  if (!s.rows || s.writes !== t.writes) {
+    let rows = s.source instanceof IDBIndex ? _idbIndexRows(s.source,s.range)
+      : _idbRecords(s.source,s.range).map(([key,value]) => [key,key,value]);
+    if (reverse) rows.reverse();
+    if (s.direction.endsWith('unique')) rows = rows.filter((row,i) => !i || _idbCompare(row[0],rows[i-1][0]));
+    if (s.row) rows = rows.filter(row => {
       const cmp = _idbCompare(row[0],s.row[0]) || (s.direction.endsWith('unique') ? 0 : _idbCompare(row[1],s.row[1]));
-      if (reverse ? cmp >= 0 : cmp <= 0) return false;
-    }
-    return !sought || (reverse ? _idbCompare(row[0],sought) <= 0 : _idbCompare(row[0],sought) >= 0);
-  });
-  const next = rows[count-1];
+      return reverse ? cmp < 0 : cmp > 0;
+    });
+    s.rows = rows; s.writes = t.writes; s.at = 0;
+  }
+  while (sought && s.at < s.rows.length && (reverse ? _idbCompare(s.rows[s.at][0],sought) > 0 : _idbCompare(s.rows[s.at][0],sought) < 0)) s.at++;
+  s.at += count;
+  const next = s.rows[s.at-1];
   s.positioned = !!next;
-  if (!next) return null;
+  if (!next) { s.rows = null; return null; }
   s.row = next;
   if (!s.keysOnly) s.value = _idbDeserialize(next[2]);
   return cursor;
@@ -633,6 +641,7 @@ class IDBDatabase {
     if (!_idbActive(t)) throw _idbError('TransactionInactiveError');
     const at = t.schema.findIndex(s => s.name === name);
     if (at < 0) throw _idbError('NotFoundError');
+    t.writes++;
     _idbOp('clear',{id:t.id,store:name});
     t.schema.splice(at,1); t.stores.delete(name);
   }

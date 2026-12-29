@@ -1056,7 +1056,7 @@ fn run_connection(
                 merge_cookie_delta(
                     &persistence_context.cookie_jar,
                     &initial_cookies,
-                    &persisted_context.cookie_jar.get_all_cookies(),
+                    &persisted_context.cookie_jar.get_all_cookies_with_scope(),
                 );
                 merge_local_storage_delta(
                     &persistence_context.local_storage,
@@ -1108,10 +1108,10 @@ fn cookie_values_match(
 fn merge_cookie_delta(
     destination: &obscura_net::CookieJar,
     initial: &[obscura_net::CookieInfo],
-    current: &[obscura_net::CookieInfo],
+    current: &[(obscura_net::CookieInfo, bool)], // with host-only scope
 ) {
     let initial: HashMap<_, _> = initial.iter().map(|cookie| (cookie_key(cookie), cookie)).collect();
-    let current: HashMap<_, _> = current.iter().map(|cookie| (cookie_key(cookie), cookie)).collect();
+    let current: HashMap<_, _> = current.iter().map(|cookie| (cookie_key(&cookie.0), cookie)).collect();
 
     for (key, cookie) in &initial {
         if !current.contains_key(key) {
@@ -1126,11 +1126,12 @@ fn merge_cookie_delta(
     let changed: Vec<_> = current
         .iter()
         .filter_map(|(key, cookie)| match initial.get(key) {
-            Some(previous) if cookie_values_match(previous, cookie) => None,
+            Some(previous) if cookie_values_match(previous, &cookie.0) => None,
             _ => Some((*cookie).clone()),
         })
         .collect();
-    destination.set_cookies_from_cdp(changed);
+    // rbrowser: a host-only cookie must not come back as a domain cookie, sent to every subdomain.
+    destination.set_cookies_from_cdp_with_scope(changed);
 }
 
 /// Turn away a connection that arrived while the server was at its limit.
@@ -1992,7 +1993,12 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
                     if let Some((target, source)) = resolve(&ctx.window_links, &page.id, token) {
                         let script = format!("globalThis.__obscura_windowMessage?.({source}, {}, {}, {})",
                             json!(data_json), json!(origin), json!(target_origin));
-                        deliveries.push((target, script));
+                        // rbrowser: checked here: the page could replace the function the script calls.
+                        let receiver = ctx.pages.iter().find(|page| page.id == target)
+                            .and_then(|page| page.js.as_ref()).map(|js| js.document_origin()).unwrap_or_default();
+                        if obscura_js::ops::target_origin_allows(&target_origin, &origin, &receiver) {
+                            deliveries.push((target, script));
+                        }
                     }
                 }
                 WindowRequest::Close { token } => {
@@ -2563,16 +2569,13 @@ async fn process_with_interception(
                                 }
                             }
                         }
-                        if msg.text.contains("Fetch.continueRequest")
-                            || msg.text.contains("Fetch.fulfillRequest")
-                            || msg.text.contains("Fetch.failRequest")
-                        {
-                            // Safe: only flips a oneshot to resume the parked
-                            // op inside the spawned nav task. No V8 enter on
-                            // this side; the actual V8 work happens back on
-                            // the nav task's thread.
-                            handle_fetch_resolution(&msg.text, &msg.reply_tx, intercepted_paused);
-                        } else {
+                        // Safe: only flips a oneshot to resume the parked
+                        // op inside the spawned nav task. No V8 enter on
+                        // this side; the actual V8 work happens back on
+                        // the nav task's thread.
+                        // rbrowser: other commands that merely mention these methods are deferred
+                        // below; they used to get no answer.
+                        if !handle_fetch_resolution(&msg.text, &msg.reply_tx, intercepted_paused) {
                             // UNSAFE during nav: would route through dispatch,
                             // which can `suspend_js` other pages and trip the
                             // V8 invariant. Defer until nav completes —
@@ -2986,7 +2989,10 @@ async fn handle_connection_ws(
                 let _ = ws_sender.close().await;
                 break;
             }
-            if msg.contains("\"__init\"") {
+            // rbrowser: only the internal message itself; page text may contain the same word.
+            if msg.contains("\"__init\"")
+                && serde_json::from_str::<serde_json::Value>(&msg).is_ok_and(|msg| msg.get("__init").is_some())
+            {
                 continue;
             }
             if ws_sender.send(Message::Text(msg.into())).await.is_err() {
@@ -4395,7 +4401,7 @@ mod tests {
         let destination = CookieJar::new();
         destination.set_cookies_from_cdp(vec![cookie("sid", "newer"), cookie("other", "kept")]);
         let initial = vec![cookie("sid", "old"), cookie("removed", "old")];
-        let current = vec![cookie("sid", "old"), cookie("added", "value")];
+        let current = vec![(cookie("sid", "old"), false), (cookie("added", "value"), true)];
 
         merge_cookie_delta(&destination, &initial, &current);
 
@@ -4404,6 +4410,8 @@ mod tests {
         assert!(cookies.iter().any(|c| c.name == "other"));
         assert!(cookies.iter().any(|c| c.name == "added"));
         assert!(!cookies.iter().any(|c| c.name == "removed"));
+        let scopes = destination.get_all_cookies_with_scope();
+        assert!(scopes.iter().any(|(c, host_only)| c.name == "added" && *host_only), "scope lost: {scopes:?}");
     }
 
     #[cfg(feature = "render")]
@@ -5112,7 +5120,8 @@ mod tests {
             for (id, session) in [(2, "other-session"), (3, "raw-session")] {
                 server_tx.send(ServerMessage::Cdp(CdpMessage {
                     text: json!({"id": id, "method": if id == 2 { "Page.stopLoading" } else { method },
-                        "sessionId": session, "params": {"targetId": page_id}}).to_string(),
+                        // Naming a Fetch method in a parameter must not swallow the command.
+                        "sessionId": session, "params": {"targetId": page_id, "note": "Fetch.continueRequest"}}).to_string(),
                     reply_tx: reply_tx.clone(),
                 })).unwrap();
             }
@@ -5432,7 +5441,10 @@ mod tests {
         let session = Some(format!("{opener}-session"));
         ctx.sessions.insert(session.clone().unwrap(), opener.clone());
         crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title>"}), &mut ctx, &session).await.unwrap();
-        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("(() => { __obscura_markTrusted(new MouseEvent('mousedown'));\
+        ctx.get_page_mut(&opener).unwrap().js.as_ref().unwrap().note_user_activation(0);
+        // The page sees every call the host makes, so a message for another origin must not be one.
+        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("(() => { const deliver = __obscura_windowMessage; globalThis.calls = [];\
+            globalThis.__obscura_windowMessage = (...args) => { calls.push(args[1]); return deliver(...args); };\
             globalThis.w = window.open('about:blank'); globalThis.got = [];\
             addEventListener('message', e => got.push([e.data, e.origin, e.source === w].join())); return typeof w; })()"), json!("object"));
         let create = crate::server::take_live_pending_popups(&mut ctx);
@@ -5461,6 +5473,7 @@ mod tests {
             }
         }).await.unwrap();
         assert_eq!(delivered, (json!("from-popup,null,true"), json!("from-opener,true")));
+        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("calls.join()"), json!("{\"v\":\"from-popup\"}"));
         // The popup closes itself; the opener sees `closed`.
         ctx.get_page_mut(&popup).unwrap().evaluate("close()");
         let closes = crate::server::take_live_pending_popups(&mut ctx);
@@ -5485,7 +5498,9 @@ mod tests {
             crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title><form method=post enctype=multipart/form-data action=https://example.org/p target=_blank><input name=q value=ab></form>"}), &mut ctx, &session).await.unwrap();
             for open in ["window.open('https://example.org/a', '', 'noopener')", "window.open('about:blank')", "document.forms[0].submit()"] {
                 // One activation per window: opening a popup consumes it, as in Chrome.
-                ctx.get_page_mut(&opener).unwrap().evaluate(&format!("(() => {{ __obscura_markTrusted(new MouseEvent('mousedown')); return String({open}); }})()"));
+                let page = ctx.get_page_mut(&opener).unwrap();
+                page.js.as_ref().unwrap().note_user_activation(0);
+                page.evaluate(&format!("String({open})"));
             }
             let create = crate::server::take_live_pending_popups(&mut ctx);
             let opens: Vec<_> = ctx.pending_events.iter().filter(|event| event.method == "Page.windowOpen").collect();

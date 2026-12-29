@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! Decodes the red-then-blue fixture made with ffmpeg (see README).
+//! Decodes the red-then-blue fixture made with ffmpeg.
 
 use rbrowser_media::Decoder;
 

@@ -98,7 +98,7 @@ fn extension_and_userscript_run_in_the_engine() {
     };
     assert_eq!(title, "ok|rgb(1, 2, 3)|42|filedata|undefined/undefined/undefined|Hi X|us1function");
 
-    let stored = app.addons_mut().storage_call("demo@rbrowser.test", "get", &[Value::Null]).unwrap().0;
+    let stored = app.addons_mut().storage_call("demo@rbrowser.test", "local", "get", &[Value::Null]).unwrap().0;
     assert_eq!(stored, json!({ "n": 41 }), "the page's forged call must not reach storage");
     let _ = std::fs::remove_dir_all(&root);
 }

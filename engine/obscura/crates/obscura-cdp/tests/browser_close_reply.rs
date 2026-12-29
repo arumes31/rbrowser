@@ -49,6 +49,17 @@ async fn close_connection(check_parameter: bool) {
             .await.unwrap();
         assert!(reply(&mut ws, 2).await["result"]["product"].is_string());
 
+        // Only the server's internal message is held back, not every text that names it.
+        ws.send(Message::Text(json!({"id":6,"method":"Target.createTarget","params":{"url":"about:blank"}}).to_string().into()))
+            .await.unwrap();
+        let target = reply(&mut ws, 6).await["result"]["targetId"].clone();
+        ws.send(Message::Text(json!({"id":7,"method":"Target.attachToTarget","params":{"targetId":target,"flatten":true}})
+            .to_string().into())).await.unwrap();
+        let session = reply(&mut ws, 7).await["result"]["sessionId"].clone();
+        ws.send(Message::Text(json!({"id":8,"method":"Runtime.evaluate","sessionId":session,
+            "params":{"expression":"'__init'"}}).to_string().into())).await.unwrap();
+        assert_eq!(reply(&mut ws, 8).await["result"]["result"]["value"], "__init");
+
         for method in [r#""Browser.close""#, r#""Browser.\u0063lose""#] {
             ws.send(Message::Text(format!(r#"{{"id":3,"method":{method}}}"#).into())).await.unwrap();
             assert_eq!(reply(&mut ws, 3).await, json!({"id":3,"result":{}}));

@@ -50,6 +50,11 @@ pub async fn handle(
                         .iter()
                         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string()))
                         .collect();
+                    // rbrowser: the Chrome-like client sends the requests when it is there.
+                    #[cfg(feature = "stealth")]
+                    if let Some(client) = &page.stealth_client {
+                        client.set_extra_headers(header_map.clone()).await;
+                    }
                     page.http_client.set_extra_headers(header_map).await;
                 }
             }

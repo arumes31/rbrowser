@@ -8,6 +8,7 @@
 //! fragments whose init has one. Its offset is applied here instead.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 /// A track as described by the init segment.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +71,7 @@ impl Splitter {
         let mut items = Vec::new();
         let mut at = 0;
         while let Some((kind, len)) = box_at(&self.pending[at..]) {
-            if at + len > self.pending.len() {
+            if len > self.pending.len() - at {
                 break; // the rest of this box comes in a later append
             }
             let b = &self.pending[at..at + len];
@@ -96,65 +97,89 @@ impl Splitter {
     }
 }
 
+/// A fragment as appended.
+struct Buffered {
+    fragment: Fragment,
+    /// `timestampOffset` then, in seconds.
+    offset: f64,
+    /// The init segment it belongs to: a quality switch appends another one while older
+    /// fragments still wait to be played.
+    init: Arc<Init>,
+}
+
+impl Buffered {
+    fn track(&self) -> Option<&Track> {
+        self.init.tracks.iter().find(|t| t.id == self.fragment.track_id)
+    }
+
+    /// Presentation time range, in seconds.
+    fn seconds(&self) -> Range<f64> {
+        let (scale, edit) = self.track().map_or((1.0, 0), |t| (t.timescale.max(1) as f64, t.edit_offset));
+        let at = |t: i64| (t - edit) as f64 / scale + self.offset;
+        at(self.fragment.presentation.start)..at(self.fragment.presentation.end)
+    }
+
+    /// Whether one decoder can go on from `self` to `next`.
+    fn joins(&self, next: &Self) -> bool {
+        self.offset == next.offset && Arc::ptr_eq(&self.init, &next.init)
+    }
+}
+
 /// The buffer of one `SourceBuffer` (one track).
 #[derive(Default)]
 pub struct TrackBuffer {
     splitter: Splitter,
-    pub init: Option<Init>,
-    fragments: Vec<Fragment>,
+    /// The newest init segment.
+    pub init: Option<Arc<Init>>,
+    fragments: Vec<Buffered>,
     /// `SourceBuffer.timestampOffset`, in seconds, applied to fragments as they arrive.
     pub timestamp_offset: f64,
-    offsets: Vec<f64>,
 }
 
 impl TrackBuffer {
     pub fn append(&mut self, data: &[u8]) -> Result<(), String> {
-        for item in self.splitter.push(data)? {
+        let items = self.splitter.push(data);
+        if items.is_err() {
+            self.reset_parser();
+        }
+        for item in items? {
             match item {
-                Item::Init(i) => self.init = Some(i),
-                Item::Fragment(f) => {
-                    let start = self.seconds(&f).start;
+                // Players append the same init segment again; only another one ends a decoder run.
+                Item::Init(i) => {
+                    if self.init.as_ref().is_none_or(|old| old.bytes != i.bytes) {
+                        self.init = Some(Arc::new(i));
+                    }
+                }
+                Item::Fragment(fragment) => {
+                    let init = self.init.clone().ok_or("media without an init segment")?;
+                    let added = Buffered { fragment, offset: self.timestamp_offset, init };
                     // A fragment replaces what it overlaps, as a re-download after a quality switch does.
                     // One that starts earlier and only overlaps with its end stays: its frames before
                     // the new start are still buffered (MSE removes from the new start on). Players
                     // trim the overlap where a run reopens (see media_from).
-                    let new = self.seconds(&f);
-                    let keep: Vec<bool> = self.fragments.iter().enumerate().map(|(i, g)| {
-                        let r = self.seconds_at(g, self.offsets[i]);
+                    let new = added.seconds();
+                    self.fragments.retain(|g| {
+                        let r = g.seconds();
                         r.end <= new.start + 0.001 || r.start >= new.end - 0.001 || (r.start < new.start - 0.001 && r.end < new.end)
-                    }).collect();
-                    let mut k = keep.iter();
-                    self.fragments.retain(|_| *k.next().unwrap());
-                    let mut k = keep.iter();
-                    self.offsets.retain(|_| *k.next().unwrap());
-                    let at = self.fragments.iter().enumerate().position(|(i, g)| self.seconds_at(g, self.offsets[i]).start > start).unwrap_or(self.fragments.len());
-                    self.fragments.insert(at, f);
-                    self.offsets.insert(at, self.timestamp_offset);
+                    });
+                    let at = self.fragments.iter().position(|g| g.seconds().start > new.start).unwrap_or(self.fragments.len());
+                    self.fragments.insert(at, added);
                 }
             }
         }
         Ok(())
     }
 
-    fn track(&self, id: u32) -> Option<&Track> {
-        self.init.as_ref()?.tracks.iter().find(|t| t.id == id)
-    }
-
-    fn seconds(&self, f: &Fragment) -> Range<f64> {
-        self.seconds_at(f, self.timestamp_offset)
-    }
-
-    /// Presentation time range of a fragment, in seconds.
-    fn seconds_at(&self, f: &Fragment, offset: f64) -> Range<f64> {
-        let (scale, edit) = self.track(f.track_id).map_or((1.0, 0), |t| (t.timescale.max(1) as f64, t.edit_offset));
-        ((f.presentation.start - edit) as f64 / scale + offset)..((f.presentation.end - edit) as f64 / scale + offset)
+    /// `SourceBuffer.abort()`: forgets a half appended box, so the next append starts afresh.
+    pub fn reset_parser(&mut self) {
+        self.splitter.pending.clear();
+        self.splitter.moof = None;
     }
 
     /// Buffered time ranges, merged where fragments touch (gaps under 0.1 s count as touching).
     pub fn buffered(&self) -> Vec<(f64, f64)> {
         let mut out: Vec<(f64, f64)> = Vec::new();
-        for (i, f) in self.fragments.iter().enumerate() {
-            let r = self.seconds_at(f, self.offsets[i]);
+        for r in self.fragments.iter().map(Buffered::seconds) {
             match out.last_mut() {
                 Some(last) if r.start <= last.1 + 0.1 => last.1 = last.1.max(r.end),
                 _ => out.push((r.start, r.end)),
@@ -165,19 +190,15 @@ impl TrackBuffer {
 
     /// `SourceBuffer.remove`: drops fragments that lie inside the range.
     pub fn remove(&mut self, start: f64, end: f64) {
-        let keep: Vec<bool> = self.fragments.iter().enumerate().map(|(i, f)| {
-            let r = self.seconds_at(f, self.offsets[i]);
+        self.fragments.retain(|f| {
+            let r = f.seconds();
             !(r.start >= start - 0.001 && r.end <= end + 0.001)
-        }).collect();
-        let mut k = keep.iter();
-        self.fragments.retain(|_| *k.next().unwrap());
-        let mut k = keep.iter();
-        self.offsets.retain(|_| *k.next().unwrap());
+        });
     }
 
     /// Bytes of media held (fragments, not the init segment).
     pub fn bytes(&self) -> usize {
-        self.fragments.iter().map(|f| f.bytes.len()).sum()
+        self.fragments.iter().map(|f| f.fragment.bytes.len()).sum()
     }
 
     /// Coded frame eviction: while more than `max_bytes` are held, drops the oldest fragments
@@ -186,10 +207,14 @@ impl TrackBuffer {
     /// keeps its whole back buffer by default. Without it a long stream grows without bound.
     pub fn evict(&mut self, max_bytes: usize, before: f64) {
         let mut held = self.bytes();
-        while held > max_bytes && !self.fragments.is_empty() && self.seconds_at(&self.fragments[0], self.offsets[0]).end <= before {
-            held -= self.fragments.remove(0).bytes.len();
-            self.offsets.remove(0);
-        }
+        let old = self.fragments.iter().take_while(|f| {
+            let drop = held > max_bytes && f.seconds().end <= before;
+            if drop {
+                held -= f.fragment.bytes.len();
+            }
+            drop
+        }).count();
+        self.fragments.drain(..old);
     }
 
     /// Bytes to decode from `time` on: the init segment and the contiguous fragments from the
@@ -197,31 +222,30 @@ impl TrackBuffer {
     /// decoder's timestamps (in microseconds) to get presentation time, and where the
     /// returned run ends (seconds): continue from there when the decoder runs out.
     pub fn media_from(&self, time: f64, max_seconds: f64) -> Option<(Vec<u8>, i64, f64)> {
-        let init = self.init.as_ref()?;
-        let mut first = self.fragments.iter().enumerate().position(|(i, f)| self.seconds_at(f, self.offsets[i]).end > time + 0.0005)?;
+        let all = &self.fragments;
+        let mut first = all.iter().position(|f| f.seconds().end > time + 0.0005)?;
         // Decoding starts at a key frame: go back to the part that begins with one, without
         // crossing a gap (the run would end before `time` and be chosen again).
         let mut k = first;
-        while !self.fragments[k].key && k > 0 {
-            let (prev, cur) = (self.seconds_at(&self.fragments[k - 1], self.offsets[k - 1]), self.seconds_at(&self.fragments[k], self.offsets[k]));
-            if self.offsets[k - 1] != self.offsets[k] || prev.end + 0.1 < cur.start {
+        while !all[k].fragment.key && k > 0 {
+            if !all[k - 1].joins(&all[k]) || all[k - 1].seconds().end + 0.1 < all[k].seconds().start {
                 break;
             }
             k -= 1;
         }
-        if self.fragments[k].key {
+        if all[k].fragment.key {
             first = k;
         }
-        let run_start = self.seconds_at(&self.fragments[first], self.offsets[first]).start;
+        let run_start = all[first].seconds().start;
         if run_start > time + 0.1 {
             return None; // a gap at `time`
         }
         let mut end = run_start;
         let mut last = first;
-        for (i, f) in self.fragments.iter().enumerate().skip(first) {
-            let r = self.seconds_at(f, self.offsets[i]);
+        for (i, f) in all.iter().enumerate().skip(first) {
+            let r = f.seconds();
             // A part that overlaps the run's end starts a new run, so the decoders drop the overlap.
-            if r.start > end + 0.1 || r.start < end - 0.001 || r.start - run_start > max_seconds || self.offsets[i] != self.offsets[first] {
+            if r.start > end + 0.1 || r.start < end - 0.001 || r.start - run_start > max_seconds || !all[first].joins(f) {
                 break;
             }
             end = r.end;
@@ -229,16 +253,16 @@ impl TrackBuffer {
         }
         // End the run where a later part starts with a key frame: the next run starts there,
         // instead of decoding the unfinished group of pictures again from its key frame.
-        if let Some(k) = (first + 1..=last).rev().find(|&i| self.fragments[i].key) {
+        if let Some(k) = (first + 1..=last).rev().find(|&i| all[i].fragment.key) {
             last = k - 1;
-            end = self.seconds_at(&self.fragments[k], self.offsets[k]).start;
+            end = all[k].seconds().start;
         }
-        let mut bytes = init.bytes.clone();
-        for f in &self.fragments[first..=last] {
-            bytes.extend_from_slice(&f.bytes);
+        let mut bytes = all[first].init.bytes.clone();
+        for f in &all[first..=last] {
+            bytes.extend_from_slice(&f.fragment.bytes);
         }
-        let track = self.track(self.fragments[first].track_id)?;
-        let shift_us = ((self.offsets[first] - track.edit_offset as f64 / track.timescale.max(1) as f64) * 1e6) as i64;
+        let track = all[first].track()?;
+        let shift_us = ((all[first].offset - track.edit_offset as f64 / track.timescale.max(1) as f64) * 1e6) as i64;
         Some((bytes, shift_us, end))
     }
 }
@@ -256,7 +280,7 @@ fn box_at(b: &[u8]) -> Option<([u8; 4], usize)> {
         0 => usize::MAX, // to the end: only valid for a last mdat; never complete while streaming
         n => n,
     };
-    (len >= 8).then_some((kind, len))
+    (len >= if size == 1 { 16 } else { 8 }).then_some((kind, len))
 }
 
 /// Child boxes of a container's body.
@@ -264,7 +288,7 @@ fn children(body: &[u8]) -> Vec<([u8; 4], &[u8])> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some((kind, len)) = box_at(&body[at..]) {
-        if at + len > body.len() {
+        if len > body.len() - at {
             break;
         }
         let header = if u32::from_be_bytes(body[at..at + 4].try_into().unwrap()) == 1 { 16 } else { 8 };
@@ -296,20 +320,20 @@ pub fn parse_init(data: &[u8]) -> Result<Init, String> {
         }
         let bad = || format!("broken trak in init segment");
         let tkhd = find(trak, b"tkhd").ok_or_else(bad)?;
-        let v1 = tkhd[0] == 1;
+        let v1 = tkhd.first() == Some(&1);
         let id = u32_at(tkhd, if v1 { 20 } else { 12 }).ok_or_else(bad)?;
         // 16.16 fixed point at the end of the box.
         let width = u32_at(tkhd, if v1 { 88 } else { 76 }).unwrap_or(0) >> 16;
         let height = u32_at(tkhd, if v1 { 92 } else { 80 }).unwrap_or(0) >> 16;
         let mdia = find(trak, b"mdia").ok_or_else(bad)?;
         let mdhd = find(mdia, b"mdhd").ok_or_else(bad)?;
-        let timescale = u32_at(mdhd, if mdhd[0] == 1 { 20 } else { 12 }).ok_or_else(bad)?;
+        let timescale = u32_at(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 }).ok_or_else(bad)?;
         let handler = find(mdia, b"hdlr").and_then(|h| h.get(8..12)).unwrap_or_default();
         // shortcut: only the first edit counts; an empty edit (media_time -1, a start delay) is ignored. Handle multi-edit lists if a site needs them.
         let edit_offset = find(trak, b"edts").and_then(|e| find(e, b"elst")).and_then(|elst| {
-            let v1 = elst[0] == 1;
+            let v1 = elst.first() == Some(&1);
             let entries = u32_at(elst, 4)?;
-            (0..entries as usize).find_map(|i| {
+            (0..(entries as usize).min(elst.len() / 12)).find_map(|i| {
                 let t = if v1 { u64_at(elst, 8 + i * 20 + 8)? as i64 } else { u32_at(elst, 8 + i * 12 + 4)? as i32 as i64 };
                 (t >= 0).then_some(t)
             })
@@ -331,22 +355,22 @@ pub fn parse_init(data: &[u8]) -> Result<Init, String> {
     if tracks.is_empty() {
         return Err("init segment has no tracks".into());
     }
-    Ok(Init { tracks, bytes: without(data, b"edts") })
+    Ok(Init { tracks, bytes: without_edits(data, &[b"moov", b"trak"]) })
 }
 
-/// Rebuilds boxes without any box of `kind`, fixing the sizes of the containers on the way.
-fn without(data: &[u8], kind: &[u8; 4]) -> Vec<u8> {
-    const CONTAINERS: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts"];
+/// Rebuilds boxes without the edit lists found down `path`, fixing the sizes of the containers on
+/// the way. Only that deep: a page could nest boxes until the stack overflows.
+fn without_edits(data: &[u8], path: &[&[u8; 4]]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     let mut at = 0;
     while let Some((k, len)) = box_at(&data[at..]) {
-        if at + len > data.len() {
+        if len > data.len() - at {
             break;
         }
         let b = &data[at..at + len];
-        if &k != kind {
-            if CONTAINERS.contains(&&k) && u32_at(b, 0) != Some(1) {
-                let body = without(&b[8..], kind);
+        if &k != b"edts" {
+            if path.first() == Some(&&k) && u32_at(b, 0) != Some(1) {
+                let body = without_edits(&b[8..], &path[1..]);
                 out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
                 out.extend_from_slice(&k);
                 out.extend_from_slice(&body);
@@ -385,7 +409,7 @@ fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range
         .or_else(|| tracks.iter().find(|t| t.id == track_id).map(|t| t.default_sample_flags))
         .unwrap_or(0);
     let mut first_flags = None;
-    let decode_start = find(traf, b"tfdt").and_then(|t| if t[0] == 1 { u64_at(t, 4) } else { u32_at(t, 4).map(u64::from) }).unwrap_or(0);
+    let decode_start = find(traf, b"tfdt").and_then(|t| if t.first() == Some(&1) { u64_at(t, 4) } else { u32_at(t, 4).map(u64::from) }).unwrap_or(0);
     let mut duration = 0u64;
     let (mut first, mut last) = (i64::MAX, i64::MIN);
     for (kind, trun) in children(traf) {
@@ -402,6 +426,10 @@ fn fragment_times(moof: &[u8], tracks: &[Track]) -> Result<(u32, u64, u64, Range
         // Where the sample flags sit inside each sample's fields.
         let flags_at = [0x100, 0x200].iter().filter(|f| flags & **f != 0).count() * 4;
         let per_sample = [0x100, 0x200, 0x400, 0x800].iter().filter(|f| flags & **f != 0).count() * 4;
+        // A count the box has no room for (or an absurd one, when samples take none) would loop for ages.
+        if count > 1 << 20 || count * per_sample > trun.len() {
+            return Err(bad());
+        }
         // Where the composition offset sits inside each sample's fields.
         let cto_at = [0x100, 0x200, 0x400].iter().filter(|f| flags & **f != 0).count() * 4;
         for _ in 0..count {
@@ -455,6 +483,56 @@ mod tests {
         let b = sb.buffered();
         assert!((b[0].0 - 1.0).abs() < 0.01, "first second removed: {b:?}");
         assert!(sb.media_from(0.5, 10.0).is_none(), "nothing buffered at 0.5 s");
+    }
+
+    /// Pages choose these bytes: odd boxes give an error or wait for more data, never a panic.
+    #[test]
+    fn broken_boxes_do_not_panic() {
+        let boxed = |kind: &[u8; 4], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+        let trak = boxed(b"moov", &boxed(b"trak", &boxed(b"tkhd", b"")));
+        assert!(TrackBuffer::default().append(&trak).is_err(), "an empty tkhd");
+        // Size 0 means "to the end of the file", here and as a 64-bit size next to usize::MAX.
+        for size in [&b"\0\0\0\0mdat"[..], &b"\0\0\0\x01mdat\xff\xff\xff\xff\xff\xff\xff\xff"[..]] {
+            let mut sb = TrackBuffer::default();
+            sb.append(&[&boxed(b"styp", b"")[..], size].concat()).unwrap();
+            assert!(sb.buffered().is_empty());
+        }
+        let mut nested = boxed(b"trak", b"");
+        for _ in 0..2000 {
+            nested = boxed(b"trak", &nested);
+        }
+        assert_eq!(without_edits(&boxed(b"moov", &nested), &[b"moov", b"trak"]).len(), nested.len() + 8);
+    }
+
+    #[test]
+    fn abort_and_errors_leave_the_parser_ready_for_the_next_append() {
+        let (init, seg) = (fixture("init-0.m4s"), fixture("seg-0-1.m4s"));
+        for broken in [&seg[..seg.len() / 2], &b"\0\0\0\x08mdat"[..]] {
+            let mut sb = TrackBuffer::default();
+            sb.append(&init).unwrap();
+            if sb.append(broken).is_ok() {
+                sb.reset_parser();
+            }
+            sb.append(&[&init[..], &seg].concat()).unwrap();
+            assert_eq!(sb.buffered().len(), 1);
+        }
+    }
+
+    /// A quality switch: what is buffered already still decodes with its own init segment.
+    #[test]
+    fn fragments_keep_the_init_segment_they_came_with() {
+        let (first, second) = (fixture("init-0.m4s"), fixture("init-1.m4s"));
+        let mut sb = TrackBuffer::default();
+        sb.append(&[first.clone(), fixture("seg-0-1.m4s"), first].concat()).unwrap();
+        let (old, before) = (sb.init.clone().unwrap(), sb.buffered());
+        sb.append(&second).unwrap();
+        assert_eq!(sb.buffered(), before);
+        sb.timestamp_offset = before[0].1;
+        sb.append(&fixture("seg-1-1.m4s")).unwrap();
+        let (bytes, _, end) = sb.media_from(0.0, 30.0).unwrap();
+        assert!(bytes.starts_with(&old.bytes) && (end - before[0].1).abs() < 0.001, "the run ends at the switch: {end}");
+        let (bytes, _, _) = sb.media_from(end + 0.01, 30.0).unwrap();
+        assert!(bytes.starts_with(&sb.init.as_ref().unwrap().bytes));
     }
 
     /// An endless stream that is never `remove()`d stays bounded: played data goes first.
@@ -511,7 +589,7 @@ mod tests {
         let mut sb = TrackBuffer::default();
         sb.append(&[fixture("init-1.m4s"), fixture("seg-1-1.m4s"), fixture("seg-1-2.m4s")].concat()).unwrap();
         let scale = sb.init.as_ref().unwrap().tracks[0].timescale as i64;
-        sb.fragments[1].presentation.start -= scale / 50;
+        sb.fragments[1].fragment.presentation.start -= scale / 50;
         let (_, _, a) = sb.media_from(0.0, 30.0).unwrap();
         let (_, _, b) = sb.media_from(a, 30.0).unwrap();
         assert!(b > a + 0.5, "{a} then {b}");

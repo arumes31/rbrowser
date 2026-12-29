@@ -62,6 +62,8 @@ pub trait MediaSourceBuffers: Send + Sync {
     /// Returns the buffer's buffered ranges after the append.
     fn append(&self, buffer: u32, data: &[u8]) -> Result<Vec<(f64, f64)>, String>;
     fn remove(&self, buffer: u32, start: f64, end: f64) -> Vec<(f64, f64)>;
+    /// `SourceBuffer.abort()`: the next append starts a new segment.
+    fn abort(&self, buffer: u32);
     fn set_timestamp_offset(&self, buffer: u32, offset: f64);
     fn end_of_stream(&self, ended: bool);
     /// The player of the element this source is attached to.
@@ -92,6 +94,8 @@ struct MediaTable {
     next: u32,
     players: HashMap<u32, Arc<dyn MediaPlayer>>,
     sources: HashMap<u32, Arc<dyn MediaSourceBuffers>>,
+    /// rbrowser: the frame each id belongs to.
+    frames: HashMap<u32, u32>,
 }
 
 impl MediaTable {
@@ -105,6 +109,23 @@ impl MediaTable {
         self.next += 1;
         self.next
     }
+}
+
+/// rbrowser: stops what a removed frame was playing.
+pub(crate) fn close_frame_players(state: &mut OpState, frame_id: u32) {
+    let table = MediaTable::of(state);
+    let (closed, kept) = std::mem::take(&mut table.frames).into_iter().partition(|(_, frame)| *frame == frame_id);
+    table.frames = kept;
+    let closed: HashMap<u32, u32> = closed;
+    for id in closed.keys() {
+        table.players.remove(id);
+        table.sources.remove(id);
+    }
+}
+
+/// rbrowser: whether `frame_id` still has a document that can control a player or read a response.
+pub(crate) fn frame_is_live(state: &OpState, frame_id: u32) -> bool {
+    frame_id == 0 || state.borrow::<Rc<RefCell<crate::ops::RealmStates>>>().borrow().by_frame_id(frame_id).is_some()
 }
 
 fn info_json(id: u32, info: &MediaInfo) -> String {
@@ -141,6 +162,7 @@ pub async fn op_media_open(
     state: Rc<RefCell<OpState>>,
     #[buffer] bytes: JsBuffer,
     #[string] mime: String,
+    frame_id: u32,
 ) -> Result<String, deno_error::JsErrorBox> {
     let backend = backend().ok_or_else(|| deno_error::JsErrorBox::generic("no media backend"))?;
     let bytes = bytes.to_vec();
@@ -150,8 +172,10 @@ pub async fn op_media_open(
         .map_err(deno_error::JsErrorBox::generic)?;
     let info = player.info();
     let mut st = state.borrow_mut();
+    if !frame_is_live(&st, frame_id) { return Err(deno_error::JsErrorBox::generic("the document is gone")); }
     let table = MediaTable::of(&mut st);
     let id = table.id();
+    table.frames.insert(id, frame_id);
     table.players.insert(id, player);
     Ok(info_json(id, &info))
 }
@@ -230,16 +254,19 @@ pub fn op_media_close(state: &mut OpState, id: u32) {
     let table = MediaTable::of(state);
     table.players.remove(&id);
     table.sources.remove(&id);
+    table.frames.remove(&id);
 }
 
 /// A new MediaSource; returns its id, or 0 without a backend.
 #[op2(fast)]
-pub fn op_mse_create(state: &mut OpState) -> u32 {
+pub fn op_mse_create(state: &mut OpState, frame_id: u32) -> u32 {
+    if !frame_is_live(state, frame_id) { return 0; }
     let Some(backend) = backend() else { return 0 };
     let Some(source) = guarded(None, || Some(backend.media_source())) else { return 0 };
     let table = MediaTable::of(state);
     let id = table.id();
     table.sources.insert(id, source);
+    table.frames.insert(id, frame_id);
     id
 }
 
@@ -268,6 +295,13 @@ pub fn op_mse_append(state: &mut OpState, id: u32, buffer: u32, #[buffer] data: 
 pub fn op_mse_remove(state: &mut OpState, id: u32, buffer: u32, start: f64, end: f64) -> Result<String, deno_error::JsErrorBox> {
     let source = source(state, id)?;
     Ok(ranges_json(&guarded(Vec::new(), || source.remove(buffer, start, end))))
+}
+
+#[op2(fast)]
+pub fn op_mse_abort(state: &mut OpState, id: u32, buffer: u32) -> Result<(), deno_error::JsErrorBox> {
+    let source = source(state, id)?;
+    guarded((), || source.abort(buffer));
+    Ok(())
 }
 
 #[op2(fast)]
@@ -312,6 +346,7 @@ pub fn declarations() -> Vec<deno_core::OpDecl> {
         op_mse_add_buffer(),
         op_mse_append(),
         op_mse_remove(),
+        op_mse_abort(),
         op_mse_set_offset(),
         op_mse_end_of_stream(),
         op_mse_player(),

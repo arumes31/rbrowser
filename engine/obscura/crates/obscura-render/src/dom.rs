@@ -1281,6 +1281,7 @@ impl DomLayout {
     /// box into exactly that owner. A nested scroller's own border box thus
     /// contributes to the outer area, while its hidden inner overflow only
     /// contributes to the nested area.
+    #[cfg(test)]
     pub(crate) fn scroll_tree(
         &self,
         tree: &DomTree,
@@ -6190,6 +6191,8 @@ fn layout_dom_once(
         // Top-down inheritance of the properties CSS inherits by default.
         #[derive(Clone)]
         struct Inherited {
+            /// rbrowser: levels below the layout root.
+            depth: u32,
             display: crate::Display,
             direction: taffy::Direction,
             display_contents: bool,
@@ -6253,6 +6256,7 @@ fn layout_dom_once(
         impl Default for Inherited {
             fn default() -> Self {
                 Inherited {
+                    depth: 0,
                     // CSS Display's initial outer/inner value is inline flow.
                     // The root is blockified after computed values settle.
                     display: crate::Display::Inline,
@@ -6345,6 +6349,7 @@ fn layout_dom_once(
         let mut child_buf = Vec::new();
         let mut queue = vec![(root_id, root_inh)];
         while let Some((id, mut inh)) = queue.pop() {
+            inh.depth += 1;
             // Default the child containing-block width to this element's own
             // (updated to its content width inside the block below).
             let mut child_cb_width = inh.cb_width;
@@ -6647,6 +6652,14 @@ fn layout_dom_once(
                     }
                     style.display_inherit = false;
                 }
+                // rbrowser: box building, taffy and paint recurse per level, and a native stack
+                // overflow ends the whole browser.
+                // shortcut: content below 2048 levels has no box, make those walks iterative
+                // when a real page nests deeper.
+                if inh.depth > 2048 {
+                    style.display = crate::Display::None;
+                    style.display_contents = false;
+                }
                 inh.display = style.display;
                 match style.direction {
                     Some(direction) => inh.direction = direction,
@@ -6682,6 +6695,7 @@ fn layout_dom_once(
                     };
                     style.font_size = Some(resolved);
                 }
+                style.font_size = crate::style::bounded_font_size(style.font_size);
                 match style.font_size {
                     Some(s) => inh.font_size = Some(s),
                     None => style.font_size = inh.font_size,
@@ -7259,6 +7273,7 @@ fn layout_dom_once(
                     } else if pseudo.font_size.is_none() {
                         pseudo.font_size = Some(host_font_size);
                     }
+                    pseudo.font_size = crate::style::bounded_font_size(pseudo.font_size);
                     let pseudo_em = pseudo.font_size.unwrap_or(host_font_size);
                     crate::style::set_grid_calc_context(pseudo, pseudo_em, root_fs, vw, vh);
                     if let Some(expression) = pseudo.letter_spacing_expression.as_deref() {
@@ -10070,11 +10085,12 @@ fn resolve_named_placement(
         }
         if let Some(n) = t.strip_prefix("span") {
             if let Ok(s) = n.trim().parse::<u16>() {
-                return Some(span(s));
+                // rbrowser: same clamp as parse_grid_placement.
+                return Some(span(s.min(1000)));
             }
         }
         if let Ok(i) = t.parse::<i16>() {
-            return Some(line(i));
+            return Some(line(i.clamp(-1000, 1000)));
         }
         map.get(t)
             .or_else(|| map.get(&format!("{t}-{}", if is_start { "start" } else { "end" })))

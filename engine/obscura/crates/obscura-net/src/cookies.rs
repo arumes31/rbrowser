@@ -189,7 +189,7 @@ impl CookieJar {
             Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
             None => return,
         };
-        if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES {
+        if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES || has_control(&name) || has_control(&value) {
             return;
         }
 
@@ -209,12 +209,14 @@ impl CookieJar {
                     match key.trim().to_lowercase().as_str() {
                         "domain" => {
                             if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
-                                domain_attr = Some(canonical_domain(val));
+                                // rbrowser: an empty Domain is ignored, so the cookie is host-only.
+                                domain_attr = Some(canonical_domain(val)).filter(|domain| !domain.is_empty());
                             }
                         }
                         "path" => {
                             if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
-                                path_attr = Some(val.trim());
+                                // rbrowser: a Path that is no absolute path means the default path.
+                                path_attr = Some(val.trim()).filter(|path| path.starts_with('/'));
                             }
                         }
                         "expires" => {
@@ -330,7 +332,7 @@ impl CookieJar {
         if cookies.is_empty() {
             return String::new();
         }
-        let mut matching: Vec<String> = Vec::new();
+        let mut matching = Vec::new();
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -369,14 +371,20 @@ impl CookieJar {
                 if !path_matches(path, &entry.path) {
                     continue;
                 }
-                matching.push(format!("{}={}", entry.name, entry.value));
+                matching.push((entry.path.len(), entry.order, format!("{}={}", entry.name, entry.value)));
             }
         }
 
-        matching.join("; ")
+        join_in_cookie_order(matching)
     }
 
     pub fn get_all_cookies(&self) -> Vec<CookieInfo> {
+        self.get_all_cookies_with_scope().into_iter().map(|(cookie, _)| cookie).collect()
+    }
+
+    /// rbrowser: every cookie with whether it is host-only, as `set_cookies_from_cdp_with_scope` takes it.
+    #[doc(hidden)]
+    pub fn get_all_cookies_with_scope(&self) -> Vec<(CookieInfo, bool)> {
         let cookies = self.read_jar();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -388,7 +396,7 @@ impl CookieJar {
                 if entry.expires.is_some_and(|expires| expires <= now) {
                     continue;
                 }
-                result.push(CookieInfo {
+                result.push((CookieInfo {
                     name: entry.name.clone(),
                     value: entry.value.clone(),
                     domain: entry.domain.clone(),
@@ -397,7 +405,7 @@ impl CookieJar {
                     http_only: entry.http_only,
                     same_site: entry.same_site.clone(),
                     expires: entry.expires.map(|e| e as i64),
-                });
+                }, entry.host_only));
             }
         }
         result
@@ -436,6 +444,7 @@ impl CookieJar {
             .as_secs() as i64;
         for (cookie, host_only) in cookies {
             if cookie.name.len() + cookie.value.len() > MAX_COOKIE_NAME_VALUE_BYTES
+                || has_control(&cookie.name) || has_control(&cookie.value)
                 || cookie.path.len() > MAX_COOKIE_ATTRIBUTE_BYTES
                 || cookie.domain.len() > MAX_COOKIE_ATTRIBUTE_BYTES {
                 continue;
@@ -502,7 +511,7 @@ impl CookieJar {
             .unwrap_or_default()
             .as_secs();
 
-        let mut matching: Vec<String> = Vec::new();
+        let mut matching = Vec::new();
 
         for (domain, domain_cookies) in cookies.iter() {
             if !domain_matches(host, domain) {
@@ -526,11 +535,11 @@ impl CookieJar {
                 if !path_matches(path, &entry.path) {
                     continue;
                 }
-                matching.push(format!("{}={}", entry.name, entry.value));
+                matching.push((entry.path.len(), entry.order, format!("{}={}", entry.name, entry.value)));
             }
         }
 
-        matching.join("; ")
+        join_in_cookie_order(matching)
     }
 
     pub fn set_cookie_from_js(&self, cookie_str: &str, url: &Url) {
@@ -540,7 +549,7 @@ impl CookieJar {
             Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
             None => return,
         };
-        if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES {
+        if name.len() + value.len() > MAX_COOKIE_NAME_VALUE_BYTES || has_control(&name) || has_control(&value) {
             return;
         }
 
@@ -559,12 +568,14 @@ impl CookieJar {
                     match key.trim().to_lowercase().as_str() {
                         "domain" => {
                             if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
-                                domain_attr = Some(canonical_domain(val));
+                                // rbrowser: an empty Domain is ignored, so the cookie is host-only.
+                                domain_attr = Some(canonical_domain(val)).filter(|domain| !domain.is_empty());
                             }
                         }
                         "path" => {
                             if val.trim().len() <= MAX_COOKIE_ATTRIBUTE_BYTES {
-                                path_attr = Some(val.trim());
+                                // rbrowser: a Path that is no absolute path means the default path.
+                                path_attr = Some(val.trim()).filter(|path| path.starts_with('/'));
                             }
                         }
                         "expires" => {
@@ -829,6 +840,19 @@ struct PersistedCookie {
     host_only: Option<bool>,
 }
 
+/// rbrowser: a control character makes the whole Cookie header invalid, so one such cookie would
+/// fail every later request to its site (RFC 6265bis 5.6 drops the cookie).
+fn has_control(text: &str) -> bool {
+    text.chars().any(|c| c.is_ascii_control() && c != '\t')
+}
+
+/// rbrowser: RFC 6265 5.4: longer paths first, then the older cookie; servers take the first of
+/// two cookies with one name.
+fn join_in_cookie_order(mut cookies: Vec<(usize, u64, String)>) -> String {
+    cookies.sort_by_key(|(path_len, order, _)| (std::cmp::Reverse(*path_len), *order));
+    cookies.into_iter().map(|(_, _, cookie)| cookie).collect::<Vec<_>>().join("; ")
+}
+
 pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
     let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
@@ -840,7 +864,12 @@ pub(crate) fn parse_http_date(s: &str) -> Result<u64, ()> {
     let day: u64 = parts[1].parse().map_err(|_| ())?;
     let month = months.iter().position(|m| parts[2].to_lowercase().starts_with(m))
         .ok_or(())? as u64 + 1;
-    let year: u64 = parts[3].parse().map_err(|_| ())?;
+    // rbrowser: RFC 6265 5.1.1 two-digit years; `01-Jan-70` deletes a cookie.
+    let year = match parts[3].parse::<u64>().map_err(|_| ())? {
+        year @ 0..=69 => year + 2000,
+        year @ 70..=99 => year + 1900,
+        year => year,
+    };
 
     let time_parts: Vec<&str> = parts[4].split(':').collect();
     let hour: u64 = time_parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -1059,6 +1088,57 @@ fn host_is_ip_address(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cookie_with_a_control_character_is_dropped() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://www.example.com/").unwrap();
+        jar.set_cookie("good=1", &url);
+        jar.set_cookie("a=x\u{1}y", &url);
+        jar.set_cookie_from_js("b=x\ny; Domain=example.com", &url);
+        let poisoned = |mut cookie: CookieInfo| { cookie.value = "x\u{7f}".into(); cookie.name = "c".into(); cookie };
+        jar.set_cookies_from_cdp(jar.get_all_cookies().into_iter().map(poisoned).collect());
+        assert_eq!(jar.get_cookie_header(&url), "good=1");
+    }
+
+    #[test]
+    fn two_digit_expiry_years_delete_and_keep_cookies() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        jar.set_cookie("sid=1", &url);
+        jar.set_cookie("sid=; Expires=Thu, 01-Jan-70 00:00:01 GMT", &url);
+        jar.set_cookie("kept=1; Expires=Wed, 21-Oct-60 07:28:00 GMT", &url);
+        let cookies = jar.get_all_cookies();
+        assert_eq!(cookies.len(), 1, "{cookies:?}");
+        assert_eq!(cookies[0].expires, parse_http_date("Thu, 21 Oct 2060 07:28:00 GMT").ok().map(|at| at as i64));
+    }
+
+    #[test]
+    fn cookies_are_ordered_by_path_length_then_age() {
+        for _ in 0..8 { // the maps' order is random per jar
+            let jar = CookieJar::new();
+            let url = Url::parse("https://example.com/app/x").unwrap();
+            for cookie in ["sid=root; Path=/", "b=2; Path=/", "a=3; Path=/", "sid=app; Path=/app"] {
+                jar.set_cookie(cookie, &url);
+            }
+            assert_eq!(jar.get_cookie_header(&url), "sid=app; sid=root; b=2; a=3");
+            assert_eq!(jar.get_js_visible_cookies(&url), "sid=app; sid=root; b=2; a=3");
+        }
+    }
+
+    #[test]
+    fn empty_domain_and_relative_path_attributes_mean_the_defaults() {
+        let url = Url::parse("https://example.com/app/x").unwrap();
+        for cookie in ["a=1; Domain=", "a=1; Path=", "a=1; Path=foo"] {
+            for script in [false, true] {
+                let jar = CookieJar::new();
+                if script { jar.set_cookie_from_js(cookie, &url) } else { jar.set_cookie(cookie, &url) }
+                assert_eq!(jar.get_cookie_header(&url), "a=1", "{cookie}");
+                assert_eq!(jar.get_all_cookies()[0].path, "/app", "{cookie}");
+                assert_eq!(jar.get_cookie_header(&Url::parse("https://www.example.com/app/x").unwrap()), "", "{cookie}");
+            }
+        }
+    }
 
     #[test]
     fn test_set_and_get_cookie() {

@@ -26,6 +26,7 @@ Debug builds abort inside V8 on startup; run rBrowser tests in release mode:
 
 ```powershell
 cargo test --release
+cargo test --release --manifest-path media/Cargo.toml  # a package of its own
 ```
 
 For targeted engine tests inside `engine/obscura`, run crate tests directly (for example `-p obscura-render --features paint --lib` or `-p obscura-js --features render --lib`).

@@ -27,7 +27,7 @@ pub(crate) struct TrackState {
     pub position_us: i64,
     /// The decoder has no more sound (end of file, or of the buffered MediaSource data).
     pub exhausted: bool,
-    /// No more data will come (always for files; after \`endOfStream()\` for MediaSource).
+    /// No more data will come (always for files; after `endOfStream()` for MediaSource).
     pub end_of_stream: bool,
     pub seek_to: Option<i64>,
     pub stop: bool,
@@ -114,7 +114,52 @@ impl Mixer {
     }
 }
 
-/// The process's sound output, opened on first use; `None` without an output device.
+/// A stream to the default device, its mixer (`mixer`, or a new one in the device's format), and
+/// a receiver that hears when the device is gone.
+fn open_device(mixer: Option<&Arc<Mixer>>) -> Option<(cpal::Stream, Arc<Mixer>, std::sync::mpsc::Receiver<()>)> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let device = cpal::default_host().default_output_device()?;
+    let mut config: cpal::StreamConfig = device.default_output_config().ok()?.into();
+    config.channels = config.channels.clamp(1, 2);
+    if let Some(m) = mixer {
+        // Tracks are already made for this format; Windows converts it for the new device.
+        (config.sample_rate, config.channels) = (m.rate, m.channels);
+    }
+    let mixer = mixer.cloned().unwrap_or_else(|| Mixer::new(config.sample_rate, config.channels));
+    let (m, (lost, on_lost)) = (mixer.clone(), std::sync::mpsc::channel());
+    let stream = device
+        .build_output_stream(
+            config,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| m.mix(data),
+            move |e| {
+                eprintln!("audio output: {e}");
+                if !matches!(e.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::DeviceChanged) {
+                    let _ = lost.send(());
+                }
+            },
+            None,
+        )
+        .ok()?;
+    stream.play().ok()?;
+    Some((stream, mixer, on_lost))
+}
+
+/// Plays into nothing at the speed of the wall clock, so elements go on without a device.
+fn play_silently(mixer: &Mixer, time: std::time::Duration) {
+    let start = std::time::Instant::now();
+    let mut played = 0u64;
+    let mut buf = Vec::new();
+    while start.elapsed() < time {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let due = (start.elapsed().as_secs_f64() * mixer.rate as f64) as u64;
+        buf.resize((due - played) as usize * mixer.channels as usize, 0.0);
+        mixer.mix(&mut buf);
+        played = due;
+    }
+}
+
+/// The process's sound output, opened on first use. It moves to the new default device when the
+/// old one goes away (headphones unplugged), and plays silently while there is none.
 pub fn output() -> Option<Arc<Mixer>> {
     static OUT: OnceLock<Option<Arc<Mixer>>> = OnceLock::new();
     OUT.get_or_init(|| {
@@ -123,56 +168,19 @@ pub fn output() -> Option<Arc<Mixer>> {
         std::thread::Builder::new()
             .name("rbrowser-audio".into())
             .spawn(move || {
-                use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-                let opened = (|| {
-                    let device = cpal::default_host().default_output_device()?;
-                    let config = device.default_output_config().ok()?;
-                    let mut config: cpal::StreamConfig = config.into();
-                    config.channels = config.channels.clamp(1, 2);
-                    let mixer = Mixer::new(config.sample_rate, config.channels);
-                    let m = mixer.clone();
-                    let stream = device
-                        .build_output_stream(
-                            config,
-                            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| m.mix(data),
-                            |e| eprintln!("audio output: {e}"),
-                            None,
-                        )
-                        .ok()?;
-                    stream.play().ok()?;
-                    Some((stream, mixer))
-                })();
-                match opened {
-                    Some((stream, mixer)) => {
-                        let _ = tx.send(Some(mixer));
-                        let _keep = stream;
-                        loop {
-                            std::thread::park();
-                        }
+                let mut opened = open_device(None);
+                let mixer = opened.as_ref().map_or_else(|| Mixer::new(48_000, 2), |o| o.1.clone());
+                let _ = tx.send(mixer.clone());
+                loop {
+                    if let Some((_stream, _, lost)) = opened {
+                        let _ = lost.recv();
                     }
-                    // RBROWSER_NULL_AUDIO=1: without a device (a disconnected remote session), a
-                    // silent sink paced by the wall clock, so soak tests exercise the sound path.
-                    None if std::env::var_os("RBROWSER_NULL_AUDIO").is_some() => {
-                        let mixer = Mixer::new(48_000, 2);
-                        let _ = tx.send(Some(mixer.clone()));
-                        let start = std::time::Instant::now();
-                        let mut played = 0u64;
-                        let mut buf = Vec::new();
-                        loop {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                            let due = (start.elapsed().as_secs_f64() * 48_000.0) as u64;
-                            buf.resize((due - played) as usize * 2, 0.0);
-                            mixer.mix(&mut buf);
-                            played = due;
-                        }
-                    }
-                    None => {
-                        let _ = tx.send(None);
-                    }
+                    play_silently(&mixer, std::time::Duration::from_secs(1));
+                    opened = open_device(Some(&mixer));
                 }
             })
             .ok()?;
-        rx.recv().ok().flatten()
+        rx.recv().ok()
     })
     .clone()
 }
@@ -195,6 +203,11 @@ pub(crate) struct Resampler {
 impl Resampler {
     pub fn new(in_rate: u32, in_channels: u16, out_rate: u32, out_channels: u16, speed: f64) -> Self {
         Self { in_rate, speed, in_channels, out_rate, out_channels, pos: 0.0, prev: vec![0.0; out_channels as usize] }
+    }
+
+    /// Whether it was made for this input format.
+    pub fn takes(&self, rate: u32, channels: u16) -> bool {
+        self.in_rate == rate && self.in_channels == channels
     }
 
     fn map(&self, frame: &[f32], out: &mut Vec<f32>) {

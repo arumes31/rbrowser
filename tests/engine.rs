@@ -84,9 +84,10 @@ fn engine_renders_and_takes_input() {
     let id = cdp.send("Runtime.evaluate", json!({ "expression": "3", "returnByValue": true }), s);
     assert_eq!(response(&rx, id)["result"]["result"]["value"], 3.0, "the first tab outlives the second");
 
-    // A click on a target=_blank link opens a target with the page as opener, on its connection.
-    let link = "data:text/html,<title>links</title><body style='margin:0'><a href='about:blank' target=_blank \
-        style='position:absolute;left:0;top:0;width:200px;height:100px;display:block'>new</a></body>";
+    // window.open() in a click opens a target with the page as opener, on its connection
+    // (a target=_blank link is a Page.windowOpen event instead, see popup_thread_e2e.rs).
+    let link = "data:text/html,<title>links</title><body style='margin:0'><button onclick='window.open()' \
+        style='position:absolute;left:0;top:0;width:200px;height:100px;display:block'>new</button></body>";
     cdp.send("Page.navigate", json!({ "url": link }), s);
     wait_for(&rx, "link page", |m| matches!(m, Incoming::Msg(v) if v["method"] == "Target.targetInfoChanged" && v["params"]["targetInfo"]["title"] == "links"));
     for kind in ["mousePressed", "mouseReleased"] {

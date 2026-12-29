@@ -1295,9 +1295,18 @@ async fn run_multi_worker_serve(
             result = pending.clone().acquire_owned() => result.expect("pending semaphore stays open"),
             _ = &mut shutdown => break,
         };
-        let (client, peer_addr) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
             _ = &mut shutdown => break,
+        };
+        let (client, peer_addr) = match accepted {
+            Ok(accepted) => accepted,
+            // rbrowser: a client that reset early, or no free handle for a moment, must not end the balancer.
+            Err(error) => {
+                tracing::warn!("accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
         };
         if let Err(error) = client.set_nodelay(true) {
             tracing::warn!("client {} TCP_NODELAY failed: {}", peer_addr, error);
@@ -2413,6 +2422,7 @@ async fn run_parallel_scrape(
                 .env("OBSCURA_OBEY_ROBOTS", if obey_robots { "1" } else { "" })
                 .env("OBSCURA_USER_AGENT", user_agent.as_deref().unwrap_or(""))
                 .env("OBSCURA_STEALTH_PLATFORM", platform.name())
+                .kill_on_drop(true) // rbrowser: a worker that ignores the shutdown command must not stay behind
                 .spawn()
             {
                 Ok(c) => c,
@@ -2500,6 +2510,10 @@ async fn run_parallel_scrape(
                                 let resp: serde_json::Value =
                                     serde_json::from_str(resp_line.trim())
                                         .unwrap_or(serde_json::json!({"ok": false}));
+                                // rbrowser: report a failed --eval instead of a null result.
+                                if !resp["ok"].as_bool().unwrap_or(false) {
+                                    return Err(resp["error"].as_str().unwrap_or("evaluate failed").to_string());
+                                }
                                 resp["result"].clone()
                             }
                             Ok(Ok(_)) | Ok(Err(_)) => return Err("Read failed".to_string()),
