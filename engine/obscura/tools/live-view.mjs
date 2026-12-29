@@ -40,6 +40,7 @@ async function ensureServe() {
       stdio: "ignore",
       detached: true,
     });
+    child.on("error", () => {}); // rbrowser: a missing program is an event, which try/catch does not see
     child.unref();
   } catch {}
   // fallback for Termux proot setups where obscura lives inside ubuntu
@@ -48,6 +49,7 @@ async function ensureServe() {
       stdio: "ignore",
       detached: true,
     });
+    child.on("error", () => {}); // rbrowser: a missing program is an event, which try/catch does not see
     child.unref();
   } catch {}
   for (let i = 0; i < 30; i++) {
@@ -113,6 +115,12 @@ es.onmessage = (e) => {
 </html>`;
 
 const server = http.createServer((req, res) => {
+  // rbrowser: a page whose name resolves to 127.0.0.1 (DNS rebinding) must not read the live view
+  if (!["localhost", "127.0.0.1"].includes((req.headers.host ?? "").replace(/:\d+$/, ""))) {
+    res.writeHead(403);
+    res.end();
+    return;
+  }
   if (req.url === "/events") {
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
