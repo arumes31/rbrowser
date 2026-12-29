@@ -2,25 +2,113 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - "v*.*.*"
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  windows-release:
-    runs-on: windows-latest
+  version:
+    name: Select release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.select.outputs.version }}
+      tag: ${{ steps.select.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute next semver tag
+        id: select
+        env:
+          EVENT_REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          ref = os.environ["EVENT_REF"]
+          head = os.environ["HEAD_SHA"]
+          semver_re = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+          def out(k, v):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+                  f.write(f"{k}={v}\n")
+              print(f"{k}={v}")
+
+          if ref.startswith("refs/tags/v"):
+              tag = ref.removeprefix("refs/tags/")
+              out("tag", tag)
+              out("version", tag.removeprefix("v"))
+              raise SystemExit(0)
+
+          exact = subprocess.check_output(
+              ["git", "tag", "--points-at", head, "--list", "v*"], text=True
+          ).splitlines()
+          for t in sorted(exact):
+              if semver_re.match(t):
+                  out("tag", t)
+                  out("version", t.removeprefix("v"))
+                  raise SystemExit(0)
+
+          base_raw = Path("VERSION").read_text(encoding="utf-8").strip()
+          m = semver_re.match(base_raw)
+          if not m:
+              raise SystemExit(f"Invalid VERSION: {base_raw!r}")
+          major, minor, base_patch = map(int, m.groups())
+          patch = base_patch
+          tags = subprocess.check_output(
+              ["git", "tag", "--list", f"v{major}.{minor}.*"], text=True
+          ).splitlines()
+          for t in tags:
+              tm = semver_re.match(t.strip())
+              if tm and int(tm.group(1)) == major and int(tm.group(2)) == minor:
+                  patch = max(patch, int(tm.group(3)) + 1)
+
+          version = f"{major}.{minor}.{patch}"
+          out("tag", f"v{version}")
+          out("version", version)
+          PY
+
+  build-windows:
+    name: Build Windows x64 release
+    needs: [version]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RBROWSER_VERSION: ${{ needs.version.outputs.version }}
+      RBROWSER_UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
 
       - name: Install LLVM (libclang for V8)
         run: choco install llvm -y --no-progress
 
-      - name: Install Strawberry Perl (CMake + NASM for BoringSSL)
+      - name: Install Strawberry Perl, NASM, and CMake (BoringSSL)
         run: choco install strawberryperl nasm cmake -y --no-progress
 
       - name: Cache Cargo artifacts
@@ -28,23 +116,78 @@ jobs:
 
       - name: Build release binary
         shell: pwsh
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: |
           $env:PATH = "C:\Strawberry\c\bin;$env:PATH"
           cargo build --release
 
-      - name: Package Windows x64 archive
+      - name: Stage exe, zip archive, and checksums.txt
         shell: pwsh
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          $dir = "dist\rbrowser-${{ github.ref_name }}-windows-x64"
+          $dist = "dist"
+          $zipName = "rbrowser-$env:TAG-windows-x64.zip"
+          $dir = "$dist\rbrowser-$env:TAG-windows-x64"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item target\release\rbrowser.exe $dir\
-          Copy-Item LICENSE, README.md $dir\
-          Compress-Archive -Path "$dir\*" -DestinationPath "dist\rbrowser-${{ github.ref_name }}-windows-x64.zip"
+          Copy-Item "$env:CARGO_TARGET_DIR\release\rbrowser.exe" "$dist\rbrowser-windows-x64.exe"
+          Copy-Item "$env:CARGO_TARGET_DIR\release\rbrowser.exe" "$dir\rbrowser.exe"
+          Copy-Item LICENSE, README.md "$dir\"
+          Compress-Archive -Path "$dir\*" -DestinationPath "$dist\$zipName" -Force
+          Remove-Item -Recurse -Force $dir
+          $exeHash = (Get-FileHash -Algorithm SHA256 "$dist\rbrowser-windows-x64.exe").Hash.ToLower()
+          $zipHash = (Get-FileHash -Algorithm SHA256 "$dist\$zipName").Hash.ToLower()
+          $lines = @(
+            "# rbrowser-version: $env:TAG",
+            "$exeHash  rbrowser-windows-x64.exe",
+            "$zipHash  $zipName"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $dist) "checksums.txt"), "$lines`n", [System.Text.UTF8Encoding]::new($false))
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/rbrowser-windows-x64.exe
+            dist/rbrowser-${{ needs.version.outputs.tag }}-windows-x64.zip
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+
+      - name: Verify checksums.txt
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          test "$(head -n 1 dist/checksums.txt)" = "# rbrowser-version: $TAG"
+          (cd dist && tail -n +2 checksums.txt | sha256sum --check --strict)
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          files: dist\rbrowser-${{ github.ref_name }}-windows-x64.zip
+          tag_name: ${{ needs.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
           generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/rbrowser-windows-x64.exe
+            dist/rbrowser-${{ needs.version.outputs.tag }}-windows-x64.zip
+            dist/checksums.txt

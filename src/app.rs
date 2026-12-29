@@ -107,6 +107,10 @@ pub struct BrowserApp {
     unload_checked: Option<Instant>,
     themed: bool,
     bookmarks_menu_open: bool,
+    updater: crate::updater::UpdateManager,
+    update_dismissed: Option<String>,
+    #[cfg_attr(test, allow(dead_code))]
+    update_started: bool,
 }
 
 impl BrowserApp {
@@ -144,6 +148,9 @@ impl BrowserApp {
             unload_checked: Some(Instant::now()),
             themed: false,
             bookmarks_menu_open: false,
+            updater: crate::updater::UpdateManager::new(),
+            update_dismissed: None,
+            update_started: false,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -1254,6 +1261,25 @@ impl BrowserApp {
         }
         ui.separator();
         ui.menu_button("Import bookmarks", |ui| self.import_menu(ui));
+        ui.separator();
+        let upd_state = self.updater.state();
+        let upd_ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.weak(format!("rBrowser v{}", crate::updater::CURRENT_VERSION));
+            if ui.button("Check for updates").clicked() {
+                self.update_dismissed = None;
+                self.updater.check_now(upd_ctx);
+            }
+        });
+        match upd_state {
+            crate::updater::UpdateState::Checking => {
+                ui.weak("Checking for updates...");
+            }
+            crate::updater::UpdateState::UpToDate => {
+                ui.weak("You are up to date.");
+            }
+            _ => {}
+        }
         if let Some((i, new_tab)) = open {
             let url = self.bookmarks.items[i].url.clone();
             self.open(&url, new_tab);
@@ -1391,12 +1417,127 @@ impl eframe::App for BrowserApp {
 }
 
 impl BrowserApp {
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        let state = self.updater.state();
+        let ctx = ui.ctx().clone();
+        match state {
+            crate::updater::UpdateState::Available(info) => {
+                if self.update_dismissed.as_deref() == Some(info.version.as_str()) {
+                    return;
+                }
+                egui::Panel::top("update-bar")
+                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("rBrowser {} is available", info.version)).color(TEXT));
+                            if ui.button("Update now").clicked() {
+                                self.update_dismissed = None;
+                                self.updater.install_update(ctx.clone(), info.clone());
+                            }
+                            if !info.html_url.is_empty() && ui.button("Release notes").clicked() {
+                                self.open(&info.html_url, true);
+                            }
+                            if ui.button("Later").clicked() {
+                                self.update_dismissed = Some(info.version.clone());
+                            }
+                        });
+                    });
+            }
+            crate::updater::UpdateState::Downloading { version, downloaded, total, bytes_per_sec } => {
+                let frac = if total > 0 { (downloaded as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let speed = bytes_per_sec / (1024.0 * 1024.0);
+                let text = if total > 0 {
+                    format!(
+                        "Downloading rBrowser {version}: {:.1} / {:.1} MB ({speed:.1} MB/s)",
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    format!("Downloading rBrowser {version}: {:.1} MB ({speed:.1} MB/s)", downloaded as f64 / (1024.0 * 1024.0))
+                };
+                egui::Panel::top("update-bar")
+                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(text).color(TEXT));
+                            ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
+                        });
+                    });
+            }
+            crate::updater::UpdateState::Verifying { version } => {
+                egui::Panel::top("update-bar")
+                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                            ui.label(egui::RichText::new(format!("Verifying and installing {version}...")).color(TEXT));
+                        });
+                    });
+            }
+            crate::updater::UpdateState::ReadyToRestart { version } => {
+                if self.update_dismissed.as_deref() == Some(version.as_str()) {
+                    return;
+                }
+                egui::Panel::top("update-bar")
+                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("rBrowser {version} installed.")).color(TEXT));
+                            if ui.button("Restart to update").clicked() {
+                                match crate::updater::relaunch_updated() {
+                                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                                    Err(err) => self.import_status = Some(format!("Restart failed: {err}")),
+                                }
+                            }
+                            if ui.button("Later").clicked() {
+                                self.update_dismissed = Some(version.clone());
+                            }
+                        });
+                    });
+            }
+            crate::updater::UpdateState::Error(msg) => {
+                if self.update_dismissed.as_deref() == Some(msg.as_str()) {
+                    return;
+                }
+                egui::Panel::top("update-bar")
+                    .frame(egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x23, 0x29)).inner_margin(egui::Margin::symmetric(10, 5)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("Update error: {msg}")).color(TEXT));
+                            if ui.button("Retry").clicked() {
+                                self.update_dismissed = None;
+                                if let Some(info) = self.updater.last_info() {
+                                    self.updater.install_update(ctx.clone(), info);
+                                } else {
+                                    self.updater.check_now(ctx.clone());
+                                }
+                            }
+                            if ui.button("Dismiss").clicked() {
+                                self.update_dismissed = Some(msg.clone());
+                            }
+                        });
+                    });
+            }
+            _ => {}
+        }
+    }
+
     /// One frame of the whole window.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.themed {
             crate::theme::apply(&ctx);
             self.themed = true;
+        }
+        #[cfg(not(test))]
+        if !self.update_started && self.settings.auto_update {
+            self.update_started = true;
+            self.updater.start_background_checks(ctx.clone());
         }
         self.pump(&ctx);
         self.poll_titles(&ctx);
@@ -1419,6 +1560,7 @@ impl BrowserApp {
                 .show_separator_line(false)
                 .show(ui, |ui| self.bookmarks_bar(ui));
         }
+        self.update_bar(ui);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::WHITE))
             .show(ui, |ui| self.page(ui));

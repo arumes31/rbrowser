@@ -14,7 +14,9 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check SVG XML, reduced-motion, and asset sizes
         run: |
@@ -33,10 +35,11 @@ jobs:
               assert "http://" not in text.replace("http://www.w3.org/2000/svg", ""), f"{svg} has external http URL"
               print(f"OK {svg.name}: {size} bytes")
 
-          for asset in sorted(assets.glob("*.webp")):
-              size = asset.stat().st_size
-              assert size < 1_000_000, f"{asset} exceeds 1 MB ({size} bytes)"
-              print(f"OK {asset.name}: {size} bytes")
+          for ext in ("*.webp", "*.gif"):
+              for asset in sorted(assets.glob(ext)):
+                  size = asset.stat().st_size
+                  assert size < 1_000_000, f"{asset} exceeds 1 MB ({size} bytes)"
+                  print(f"OK {asset.name}: {size} bytes")
           PY
 
       - name: Check record-demo.py syntax

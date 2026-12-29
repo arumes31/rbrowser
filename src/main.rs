@@ -7,6 +7,7 @@ use rbrowser::{app, cdp, engine, store};
 use std::sync::Arc;
 
 fn main() -> eframe::Result {
+    rbrowser::updater::cleanup_old_binary();
     // Starts V8 before eframe spawns threads (engine::start sets env vars).
     let profile = store::profile_dir();
     let storage = profile.as_ref().map(|d| d.join("storage"));

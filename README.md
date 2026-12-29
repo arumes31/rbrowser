@@ -149,9 +149,9 @@ cargo build --release --no-default-features
 </details>
 
 <details>
-<summary><strong>Prebuilt GitHub Releases</strong></summary>
+<summary><strong>Prebuilt GitHub Releases (auto-updating)</strong></summary>
 
-Versioned Windows x64 zip archives are published automatically on `v*.*.*` tags via the [Releases][release-url] page. Extract the archive and run `rbrowser.exe`.
+Every commit to `main` automatically builds and publishes a Windows x64 release on the [Releases][release-url] page with `rbrowser-windows-x64.exe`, a versioned `.zip` archive, and `checksums.txt`. Download `rbrowser-windows-x64.exe` (or extract the zip) and run it; the browser checks GitHub Releases for updates automatically, verifies SHA-256 and PE64 headers, and replaces itself on restart.
 
 </details>
 
@@ -168,7 +168,7 @@ Versioned Windows x64 zip archives are published automatically on `v*.*.*` tags 
 <details>
 <summary><strong><code>settings.json</code> defaults and shortcuts</strong></summary>
 
-First launch writes `<profile>/settings.json` with `unload_tabs_after_minutes: 15`, `keep_tabs_playing_media: true`, `keep_tabs_with_unsaved_forms: true`, and `chrome_like_network: true`. See [docs/configuration.md][docs-config] for full details and keyboard shortcuts.
+First launch writes `<profile>/settings.json` with `unload_tabs_after_minutes: 15`, `keep_tabs_playing_media: true`, `keep_tabs_with_unsaved_forms: true`, `chrome_like_network: true`, and `auto_update: true`. See [docs/configuration.md][docs-config] for full details and keyboard shortcuts.
 
 </details>
 

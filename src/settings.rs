@@ -18,11 +18,13 @@ pub struct Settings {
     /// Connect with Chrome's TLS and HTTP/2 handshake (the wreq transport) instead of rustls.
     /// Takes effect on the next start; ignored in builds without the `chrome-network` feature.
     pub chrome_like_network: bool,
+    /// Check GitHub Releases for updates automatically and offer one-click install.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true, chrome_like_network: true }
+        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true, chrome_like_network: true, auto_update: true }
     }
 }
 
@@ -51,11 +53,11 @@ mod tests {
         assert_eq!(Settings::open(Some(&dir)), Settings::default());
         let text = std::fs::read_to_string(dir.join("settings.json")).unwrap();
         assert!(text.contains("\"unload_tabs_after_minutes\": 15") && text.contains("\"keep_tabs_playing_media\": true")
-            && text.contains("\"chrome_like_network\": true"), "{text}");
+            && text.contains("\"chrome_like_network\": true") && text.contains("\"auto_update\": true"), "{text}");
         std::fs::write(dir.join("settings.json"), r#"{ "unload_tabs_after_minutes": 0 }"#).unwrap();
         let s = Settings::open(Some(&dir));
-        assert_eq!((s.unload_tabs_after_minutes, s.keep_tabs_playing_media), (0, true));
-        assert!(std::fs::read_to_string(dir.join("settings.json")).unwrap().contains("keep_tabs_playing_media"));
+        assert_eq!((s.unload_tabs_after_minutes, s.keep_tabs_playing_media, s.auto_update), (0, true, true));
+        assert!(std::fs::read_to_string(dir.join("settings.json")).unwrap().contains("auto_update"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

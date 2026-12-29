@@ -33,6 +33,7 @@ rfd = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 adblock = { version = "0.13.10", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }  # http2 also turns it on in Obscura's client (same crate, features unify)
+sha2 = "0.10"
 
 [profile.dev.package."*"]
 opt-level = 2 # the engine (layout, raster, JPEG) is unusably slow unoptimized

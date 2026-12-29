@@ -29,11 +29,13 @@ Persistent state lives in `%LOCALAPPDATA%\rBrowser` (override with `RBROWSER_PRO
   "unload_tabs_after_minutes": 15,
   "keep_tabs_playing_media": true,
   "keep_tabs_with_unsaved_forms": true,
-  "chrome_like_network": true
+  "chrome_like_network": true,
+  "auto_update": true
 }
 ```
 
 Set `unload_tabs_after_minutes` to `0` to disable automatic background tab unloading.
+Set `auto_update` to `false` to disable background update checks against GitHub Releases (manual checks stay available under **Bookmarks → Check for updates**).
 
 ## Ad Blocker
 

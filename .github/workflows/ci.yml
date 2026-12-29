@@ -9,17 +9,30 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows-rustls:
+  windows-build-and-test:
+    name: Windows build & test (rustls)
     runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.1-x86_64-pc-windows-msvc
 
       - name: Install LLVM (libclang for V8)
         run: choco install llvm -y --no-progress
@@ -27,14 +40,34 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build (rustls)
+      - name: Build rBrowser (rustls)
         shell: pwsh
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: cargo build --release --no-default-features
 
       - name: Unit tests (rustls)
         shell: pwsh
-        env:
-          LIBCLANG_PATH: C:\Program Files\LLVM\bin
         run: cargo test --release --lib --no-default-features
+
+      - name: Check obscura-render without paint feature
+        shell: pwsh
+        run: cargo check --manifest-path engine/obscura/Cargo.toml -p obscura-render --no-default-features
+
+  actionlint:
+    name: GitHub Actions lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install actionlint v1.7.12
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Lint workflows
+        run: actionlint
