@@ -458,6 +458,8 @@ async fn handle_with_hit_source(
                         shift_key = shift_key,
                     )
             };
+            // rbrowser: activation comes from the host, never from an event the page can forge.
+            if event_type == "mousePressed" { js.note_user_activation(frame); }
             js.dispatch_mouse_script(frame, &code)?;
             if event_type == "mousePressed" {
                 let id = page.id.clone();
@@ -499,6 +501,9 @@ async fn handle_with_hit_source(
             if let Some(page) = ctx.get_session_page_mut(session_id) {
                 match event_type {
                     "keyDown" | "rawKeyDown" => {
+                        if key != "Escape" {
+                            if let Some(js) = &page.js { js.note_user_activation(0); }
+                        }
                         let js = format!(
                             "(function() {{\
                                 var target = document.activeElement || document.body;\

@@ -1992,7 +1992,12 @@ fn take_live_pending_popups(ctx: &mut CdpContext) -> Vec<String> {
                     if let Some((target, source)) = resolve(&ctx.window_links, &page.id, token) {
                         let script = format!("globalThis.__obscura_windowMessage?.({source}, {}, {}, {})",
                             json!(data_json), json!(origin), json!(target_origin));
-                        deliveries.push((target, script));
+                        // rbrowser: checked here: the page could replace the function the script calls.
+                        let receiver = ctx.pages.iter().find(|page| page.id == target)
+                            .and_then(|page| page.js.as_ref()).map(|js| js.document_origin()).unwrap_or_default();
+                        if obscura_js::ops::target_origin_allows(&target_origin, &origin, &receiver) {
+                            deliveries.push((target, script));
+                        }
                     }
                 }
                 WindowRequest::Close { token } => {
@@ -5432,7 +5437,10 @@ mod tests {
         let session = Some(format!("{opener}-session"));
         ctx.sessions.insert(session.clone().unwrap(), opener.clone());
         crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title>"}), &mut ctx, &session).await.unwrap();
-        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("(() => { __obscura_markTrusted(new MouseEvent('mousedown'));\
+        ctx.get_page_mut(&opener).unwrap().js.as_ref().unwrap().note_user_activation(0);
+        // The page sees every call the host makes, so a message for another origin must not be one.
+        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("(() => { const deliver = __obscura_windowMessage; globalThis.calls = [];\
+            globalThis.__obscura_windowMessage = (...args) => { calls.push(args[1]); return deliver(...args); };\
             globalThis.w = window.open('about:blank'); globalThis.got = [];\
             addEventListener('message', e => got.push([e.data, e.origin, e.source === w].join())); return typeof w; })()"), json!("object"));
         let create = crate::server::take_live_pending_popups(&mut ctx);
@@ -5461,6 +5469,7 @@ mod tests {
             }
         }).await.unwrap();
         assert_eq!(delivered, (json!("from-popup,null,true"), json!("from-opener,true")));
+        assert_eq!(ctx.get_page_mut(&opener).unwrap().evaluate("calls.join()"), json!("{\"v\":\"from-popup\"}"));
         // The popup closes itself; the opener sees `closed`.
         ctx.get_page_mut(&popup).unwrap().evaluate("close()");
         let closes = crate::server::take_live_pending_popups(&mut ctx);
@@ -5485,7 +5494,9 @@ mod tests {
             crate::domains::page::handle("navigate", &json!({"url": "data:text/html,<title>opener</title><form method=post enctype=multipart/form-data action=https://example.org/p target=_blank><input name=q value=ab></form>"}), &mut ctx, &session).await.unwrap();
             for open in ["window.open('https://example.org/a', '', 'noopener')", "window.open('about:blank')", "document.forms[0].submit()"] {
                 // One activation per window: opening a popup consumes it, as in Chrome.
-                ctx.get_page_mut(&opener).unwrap().evaluate(&format!("(() => {{ __obscura_markTrusted(new MouseEvent('mousedown')); return String({open}); }})()"));
+                let page = ctx.get_page_mut(&opener).unwrap();
+                page.js.as_ref().unwrap().note_user_activation(0);
+                page.evaluate(&format!("String({open})"));
             }
             let create = crate::server::take_live_pending_popups(&mut ctx);
             let opens: Vec<_> = ctx.pending_events.iter().filter(|event| event.method == "Page.windowOpen").collect();

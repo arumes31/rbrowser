@@ -244,3 +244,27 @@ async fn malformed_transfer_reference_does_not_abort_delivery() {
     "#).unwrap();
     assert_eq!(runtime.evaluate("delivered").unwrap(), true);
 }
+
+/// The frame's own script may replace the function the host calls; a message for another origin
+/// must not reach it.
+#[tokio::test(flavor = "current_thread")]
+async fn a_message_for_another_origin_never_reaches_the_frames_script() {
+    let mut parent = ObscuraJsRuntime::new();
+    parent.set_dom(parse_html("<html><body></body></html>"));
+    parent.set_url("https://parent.example/");
+    parent.run_page_init();
+    parent.execute_script("post", r#"
+        const frame = document.createElement('iframe');
+        document.body.appendChild(frame);
+        frame.contentWindow.postMessage('for-other', 'https://other.example');
+        frame.contentWindow.postMessage('for-all', '*');
+    "#).unwrap();
+    let frame_id = parent.evaluate("frame._frameId").unwrap().as_f64().unwrap() as u32;
+    let frame = FrameRealm::new(&mut parent, frame_id, 0, "about:blank", "").unwrap();
+    frame.execute_script(&mut parent, "globalThis.calls = []; globalThis.__obscura_deliverMessage = json => calls.push(json);").unwrap();
+    for message in &parent.take_pending_frame_messages() {
+        frame.deliver_queued_message(&mut parent, message).unwrap();
+    }
+    let calls = frame.evaluate(&mut parent, "calls.join('|')").unwrap().to_string();
+    assert!(calls.contains("for-all") && !calls.contains("for-other"), "{calls}");
+}

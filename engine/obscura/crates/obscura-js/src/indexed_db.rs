@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BYTES: usize = 256 * 1024 * 1024;
+// rbrowser: every origin shares MAX_BYTES and MAX_HANDLES; one may take a quarter, so a page cannot
+// use up IndexedDB for all other sites.
+const MAX_ORIGIN_SHARE: usize = 4;
 const MAX_HANDLES: usize = 1024;
 const MAX_CONNECTIONS: usize = 4096;
 const RECORD_OVERHEAD: usize = 96;
@@ -108,6 +111,11 @@ fn text<'a>(data: &'a Value, key: &str) -> Result<&'a str, &'static str> {
 }
 
 impl Inner {
+    fn origin_bytes(&self, origin: &str) -> usize {
+        self.databases.iter().filter(|((owner, _), _)| owner == origin).map(|(_, db)| db.schema_bytes
+            + db.records.values().flatten().map(|(k, v)| k.len() + v.len() + RECORD_OVERHEAD).sum::<usize>()).sum()
+    }
+
     fn command(&mut self, owner: u64, origin: &str, action: &str, data: Value) -> Result<Value, &'static str> {
         if origin == "null" { return Err("SecurityError"); }
         if action == "databases" {
@@ -117,8 +125,10 @@ impl Inner {
         if matches!(action, "info" | "connect" | "close" | "notify" | "delete" | "begin"
             | "reserve_open" | "open_ready" | "release_open") {
             let name = text(&data, "name")?;
-            if name.len() > 16 * 1024 || self.databases.len() >= MAX_HANDLES
-                && !self.databases.contains_key(&(origin.into(), name.into())) { return Err("QuotaExceededError"); }
+            if name.len() > 16 * 1024 || !self.databases.contains_key(&(origin.into(), name.into()))
+                && (self.databases.len() >= MAX_HANDLES
+                    || self.databases.keys().filter(|(owner, _)| owner == origin).count() >= MAX_HANDLES / MAX_ORIGIN_SHARE)
+            { return Err("QuotaExceededError"); }
             let key = (origin.to_string(), name.to_string());
             if action == "delete" {
                 let Some(db) = self.databases.get(&key) else { return Ok(json!(true)); };
@@ -230,7 +240,11 @@ impl Inner {
                 }
                 if let Some(value) = value { bytes = bytes.saturating_add(key.len() + value.len() + RECORD_OVERHEAD); }
             }
-            if bytes > MAX_BYTES { return Err("QuotaExceededError"); }
+            // `bytes` changed by this origin's transaction only; counting its records can wait until it could matter.
+            if bytes > MAX_BYTES || bytes > MAX_BYTES / MAX_ORIGIN_SHARE && bytes > self.bytes
+                && self.origin_bytes(origin) + (bytes - self.bytes) > MAX_BYTES / MAX_ORIGIN_SHARE {
+                return Err("QuotaExceededError");
+            }
             let tx = self.transactions.remove(&id).ok_or("TransactionInactiveError")?;
             self.pending_bytes = self.pending_bytes.saturating_sub(tx.pending_bytes);
             let db = self.databases.get_mut(&tx.database).ok_or("InvalidStateError")?;
@@ -269,6 +283,8 @@ impl Inner {
             }
             "put" | "remove" | "clear" => {
                 if tx.mode == "readonly" { return Err("ReadOnlyError"); }
+                let origin_pending: usize = self.transactions.values().filter(|tx| tx.database.0 == origin)
+                    .map(|tx| tx.pending_bytes).sum();
                 let tx = self.transactions.get_mut(&id).ok_or("TransactionInactiveError")?;
                 if action == "clear" {
                     tx.cleared.insert(store.clone());
@@ -287,7 +303,9 @@ impl Inner {
                         store.len() + key.len() + old.as_ref().map_or(0, String::len) + RECORD_OVERHEAD);
                     let added = store.len() + key.len() + value.as_ref().map_or(0, String::len) + RECORD_OVERHEAD;
                     let total = self.pending_bytes.saturating_sub(old).saturating_add(added);
-                    if self.bytes.saturating_add(total) > MAX_BYTES { return Err("QuotaExceededError"); }
+                    if self.bytes.saturating_add(total) > MAX_BYTES
+                        || origin_pending.saturating_sub(old).saturating_add(added) > MAX_BYTES / MAX_ORIGIN_SHARE
+                    { return Err("QuotaExceededError"); }
                     let pending = tx.pending_bytes.saturating_sub(old).saturating_add(added);
                     self.pending_bytes = total;
                     tx.pending_bytes = pending;
@@ -376,5 +394,16 @@ mod tests {
         assert_eq!(second.command("https://idb.test","open_ready",json!({"name":"shared","opening":b})),json!(true));
         assert_eq!(second.command("https://idb.test","delete",json!({"name":"shared"})),json!(true));
         assert_eq!(second.command("https://idb.test","open_ready",json!({"name":"shared","opening":b})),json!(true));
+    }
+
+    #[test]
+    fn one_origin_cannot_use_up_the_store_for_the_others() {
+        let owner = IndexedDbOwner::new(Arc::new(IndexedDbStorage::default()));
+        let mut refused = false;
+        for index in 0..=MAX_HANDLES / MAX_ORIGIN_SHARE {
+            refused = !owner.command("https://greedy.test", "connect", json!({"name":format!("db{index}")})).is_u64();
+        }
+        assert!(refused);
+        assert!(owner.command("https://other.test", "connect", json!({"name":"mine"})).is_u64());
     }
 }
