@@ -1119,3 +1119,16 @@ Every change is marked with an `rbrowser:` comment.
   when clearing percentage floats lift an `extra_px` margin onto their wrapper, flow siblings
   now use `calc((fp/rem)*100% + (fp*extra_px/rem)px)` capped at `max-width: 100%` so they keep
   their exact parent-relative percentage width (fixing The Verge `.ot-dpd-container` `410 -> 424 px`).
+- **Limits against hostile CSS** (`obscura-render`): `var()` expansion 2 MiB per value, nested selectors
+  64 KiB, flattened rules 256 MiB, block nesting 64, 1000 grid tracks and lines, font size 4096 px,
+  layout depth 2048, live paint layers 512 MiB. Inline SVG and conic or tiled gradients paint only the
+  visible part or a bounded raster. Beyond a limit content is left out; before, a page could end the browser.
+- **CSS reading** (`css.rs`, `style.rs`): strings, escapes and unquoted `url()` are text to the sheet
+  parser, and the end of the sheet closes open blocks. The `background` shorthand reads position and
+  colour in any order; `inherit`/`unset`, `%` alpha and opacity, every angle unit and upper-case
+  keywords work. External SVG images use the raster cache.
+- **SourceBuffer.abort()** (`bootstrap.js`, `media.rs` `op_mse_abort`): ends only the running append,
+  fires `updateend`, and the next append starts a new segment.
+- **MCP, WebDriver, CLI** (not used by rBrowser): waits no longer lose a slow navigation; notifications
+  get 202; event streams count as connections; navigations from scripts and timers are followed; special
+  keys are pressed; `scrape --eval` reports errors; a failed accept does not end a server.
