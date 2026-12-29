@@ -289,6 +289,21 @@ fn transport_failure_preserves_error_envelope_and_worker_recovers() {
     assert_eq!(worker.send(json!({ "cmd": "shutdown" }))["result"], "bye");
 }
 
+/// rbrowser
+#[test]
+fn a_failed_evaluation_is_an_error_not_a_null_result() {
+    let mut worker = Worker::new();
+    worker.navigate("data:text/html,<title>Inline</title>");
+    for expression in ["throw new Error('boom')", "Promise.reject(new Error('boom'))", "syntax error("] {
+        let failed = worker.send(json!({ "cmd": "evaluate", "expression": expression }));
+        assert_eq!(failed["ok"], false, "{expression}: {failed}");
+        assert!(failed["error"].as_str().is_some_and(|error| !error.is_empty()), "{failed}");
+    }
+    let nothing = worker.send(json!({ "cmd": "evaluate", "expression": "null" }));
+    assert_eq!(nothing["ok"], true, "{nothing}");
+    assert_eq!(worker.send(json!({ "cmd": "evaluate", "expression": "document.title" }))["result"], "Inline");
+}
+
 #[cfg(feature = "stealth")]
 #[test]
 fn stealth_transport_reports_http_status_and_recovers_after_failure() {
