@@ -1,10 +1,11 @@
 //! The ad blocker in the real engine: blocked requests fail, the page still loads, hiding rules apply.
 
+mod common;
+
 use rbrowser::blocker::Blocker;
 use rbrowser::cdp::{self, Incoming};
 use rbrowser::intercept::Interceptor;
 use serde_json::{Value, json};
-use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -21,25 +22,15 @@ const PAGE: &str = r#"<!doctype html><title>loading</title>
 </script>"#;
 
 /// Serves PAGE at /, `window.okRan = true` at /lib/ok.js and `window.adRan = true` at /ads/x.js.
-fn serve() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let head = String::from_utf8_lossy(&buf[..n]);
-            let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let (kind, body) = match path.as_str() {
-                "/" => ("text/html", PAGE),
-                "/lib/ok.js" => ("text/javascript", "window.okRan = true;"),
-                "/ads/x.js" => ("text/javascript", "window.adRan = true;"),
-                _ => ("text/plain", "x"),
-            };
-            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        }
-    });
-    format!("http://127.0.0.1:{port}/")
+fn respond(req: &str) -> String {
+    let path = req.split_whitespace().nth(1).unwrap_or("/");
+    let (kind, body) = match path {
+        "/" => ("text/html", PAGE),
+        "/lib/ok.js" => ("text/javascript", "window.okRan = true;"),
+        "/ads/x.js" => ("text/javascript", "window.adRan = true;"),
+        _ => ("text/plain", "x"),
+    };
+    common::ok(kind, body)
 }
 
 fn response(rx: &Receiver<Incoming>, id: u64) -> Value {
@@ -56,7 +47,7 @@ fn response(rx: &Receiver<Incoming>, id: u64) -> Value {
 
 #[test]
 fn blocks_requests_and_the_page_still_loads() {
-    let url = serve();
+    let url = common::serve(respond);
     let interceptor = Arc::new(Interceptor {
         blocker: Arc::new(Blocker::with_rules("/ads/*\n127.0.0.1##.ad-box")),
         ..Default::default()

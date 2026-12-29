@@ -1,10 +1,10 @@
 //! In-process sampling profiler for the engine thread (Windows x64), for tests only: ETW
-//! profilers need an elevated shell. Every 2 ms the "obscura-engine" thread is suspended, its
+//! profilers need an elevated shell. Every 2 ms the newest thread of the given name is suspended, its
 //! stack unwound with the OS unwind tables (V8 registers its own), and resumed. `write` symbolizes
 //! the stacks with dbghelp and writes folded stacks ("a;b;c count"), root first.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Handle = isize;
@@ -55,6 +55,7 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> Handle;
     fn SuspendThread(thread: Handle) -> u32;
     fn ResumeThread(thread: Handle) -> u32;
+    fn GetThreadTimes(thread: Handle, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
     fn GetThreadContext(thread: Handle, ctx: *mut Context) -> i32;
     fn RtlLookupFunctionEntry(pc: u64, image_base: *mut u64, history: *mut u8) -> *const u8;
     fn RtlVirtualUnwind(kind: u32, image_base: u64, pc: u64, entry: *const u8, ctx: *mut Context,
@@ -93,26 +94,32 @@ fn set(ctx: &mut Context, at: usize, v: u64) {
     ctx.0[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
+/// The most recently created thread of this name: every tab has its own, all named alike.
 fn find_thread(name: &str) -> Option<Handle> {
     // SAFETY: plain Win32 calls on this process's own threads.
     unsafe {
         let snap = CreateToolhelp32Snapshot(0x4, 0);
         let mut e = ThreadEntry32 { size: std::mem::size_of::<ThreadEntry32>() as u32, usage: 0, thread_id: 0, owner_process_id: 0, base_pri: 0, delta_pri: 0, flags: 0 };
         let mut ok = Thread32First(snap, &mut e) != 0;
-        let mut found = None;
-        while ok && found.is_none() {
+        let mut found: Option<(u64, Handle)> = None;
+        while ok {
             if e.owner_process_id == GetCurrentProcessId() {
                 let h = OpenThread(0x0002 | 0x0008 | 0x0040 | 0x0400, 0, e.thread_id);
                 if h != 0 {
+                    let mut keep = false;
                     let mut desc: *mut u16 = std::ptr::null_mut();
                     if GetThreadDescription(h, &mut desc) >= 0 && !desc.is_null() {
                         let len = (0..).take_while(|&i| *desc.add(i) != 0).count();
                         if String::from_utf16_lossy(std::slice::from_raw_parts(desc, len)) == name {
-                            found = Some(h);
+                            let (mut created, mut exited, mut kernel, mut user) = (0u64, 0u64, 0u64, 0u64);
+                            keep = GetThreadTimes(h, &mut created, &mut exited, &mut kernel, &mut user) != 0 && found.is_none_or(|(t, _)| created > t);
+                            if keep && let Some((_, older)) = found.replace((created, h)) {
+                                CloseHandle(older);
+                            }
                         }
                         LocalFree(desc);
                     }
-                    if found.is_none() {
+                    if !keep {
                         CloseHandle(h);
                     }
                 }
@@ -120,12 +127,14 @@ fn find_thread(name: &str) -> Option<Handle> {
             ok = Thread32Next(snap, &mut e) != 0;
         }
         CloseHandle(snap);
-        found
+        found.map(|(_, h)| h)
     }
 }
 
 pub struct Sampler {
     stop: Arc<AtomicBool>,
+    /// The thread to sample from now on, taken over by the sampling thread; 0 for no change.
+    next: Arc<AtomicIsize>,
     stacks: Arc<Mutex<HashMap<Vec<u64>, u32>>>,
 }
 
@@ -135,15 +144,21 @@ pub fn start(thread_name: &str) -> Option<Sampler> {
         None
     }));
     eprintln!("sampler: thread {thread_name} found: {}", thread.is_some());
-    let thread = thread?;
+    let mut thread = thread?;
     let stop = Arc::new(AtomicBool::new(false));
     let stacks = Arc::new(Mutex::new(HashMap::<Vec<u64>, u32>::new()));
-    let (s, st) = (stop.clone(), stacks.clone());
+    let next = Arc::new(AtomicIsize::new(0));
+    let (s, st, nx) = (stop.clone(), stacks.clone(), next.clone());
     std::thread::spawn(move || {
         let mut frames = [0u64; 256];
         let mut ctx = Box::new(Context([0; 1232]));
         while !s.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(2));
+            let newer = nx.swap(0, Ordering::Relaxed);
+            if newer != 0 {
+                // SAFETY: only this thread uses the old handle, and not again after this.
+                unsafe { CloseHandle(std::mem::replace(&mut thread, newer)) };
+            }
             let mut n = 0;
             // SAFETY: the target is suspended while its stack is read; nothing here allocates.
             unsafe {
@@ -180,10 +195,21 @@ pub fn start(thread_name: &str) -> Option<Sampler> {
             *st.lock().unwrap().entry(frames[..n].to_vec()).or_default() += 1;
         }
     });
-    Some(Sampler { stop, stacks })
+    Some(Sampler { stop, next, stacks })
 }
 
 impl Sampler {
+    /// Goes on with the newest thread of this name (the page that was just opened).
+    pub fn retarget(&self, thread_name: &str) {
+        if let Some(thread) = find_thread(thread_name) {
+            let unused = self.next.swap(thread, Ordering::Relaxed);
+            if unused != 0 {
+                // SAFETY: the sampling thread never took this handle.
+                unsafe { CloseHandle(unused) };
+            }
+        }
+    }
+
     pub fn write(self, path: &std::path::Path) {
         self.stop.store(true, Ordering::Relaxed);
         std::thread::sleep(std::time::Duration::from_millis(20));

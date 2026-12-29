@@ -110,8 +110,10 @@ fn crawl() {
     let interceptor = Arc::new(Interceptor { blocker: blocker.clone(), ..Default::default() });
     let engine = rbrowser::engine::start(None).unwrap();
     let (cdp, rx) = cdp::connect(engine.port, &engine.token, interceptor.clone(), || {}).unwrap();
-    // CRAWL_SAMPLE=<file>: folded stacks of the page thread over the whole run.
-    let sampler = std::env::var_os("CRAWL_SAMPLE").and_then(|p| sampler::start("obscura-cdp-conn").map(|s| (s, p)));
+    // CRAWL_SAMPLE=<file>: folded stacks of the page threads over the whole run. Each page has its
+    // own connection thread, so the sampler moves to the newest one at every attach.
+    let sample_file = std::env::var_os("CRAWL_SAMPLE");
+    let mut sampler: Option<sampler::Sampler> = None;
     let mut write = |rec: Value| {
         writeln!(results, "{rec}").unwrap();
         results.flush().unwrap();
@@ -157,6 +159,11 @@ fn crawl() {
                         attach = cdp.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None);
                     } else if attach != 0 && v["id"] == attach {
                         session = v["result"]["sessionId"].as_str().unwrap_or_default().to_string();
+                        match &sampler {
+                            Some(s) => s.retarget("obscura-cdp-conn"),
+                            None if sample_file.is_some() => sampler = sampler::start("obscura-cdp-conn"),
+                            None => {}
+                        }
                         let s = Some(session.as_str());
                         cdp.send("Page.enable", json!({}), s);
                         cdp.send("Runtime.enable", json!({}), s);
@@ -255,7 +262,7 @@ fn crawl() {
             cdp.send("Target.closeTarget", json!({ "targetId": target }), None);
         }
     }
-    if let Some((s, path)) = sampler {
+    if let (Some(s), Some(path)) = (sampler, sample_file) {
         s.write(std::path::Path::new(&path));
     }
 }

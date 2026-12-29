@@ -179,6 +179,15 @@ impl Session {
         self.shadow_by_node.clear();
     }
 
+    /// rbrowser: loads what the page asked for (`location.href = ...`, a submitted form).
+    /// Returns whether it navigated.
+    async fn follow_navigation(&mut self) -> Result<bool, WdError> {
+        if !self.page().has_pending_navigation() { return Ok(false); }
+        let result = self.page().process_pending_navigation().await;
+        self.retire_elements();
+        result.map(|_| true).map_err(|e| WdError::new(500, "unknown error", e.to_string()))
+    }
+
     async fn active_element(&mut self) -> WdResult {
         let node = self.page().with_dom(|dom| {
             let mut node = dom.focused_node().or_else(|| dom.query_selector("body").ok().flatten())?;
@@ -360,7 +369,21 @@ impl Session {
         if focused.value != Some(Value::Bool(true)) {
             return Err(WdError::new(400, "element not interactable", "Element cannot receive keyboard input"));
         }
+        // rbrowser: refuse what cannot be typed before typing anything.
+        if text.chars().any(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch) && special_key(ch).is_none()) {
+            return Err(WdError::new(500, "unsupported operation", "This special key is not supported"));
+        }
         for ch in text.chars() {
+            if let Some((key, virtual_key_code)) = special_key(ch) {
+                for event_type in ["keyDown", "keyUp"] {
+                    input::handle("dispatchKeyEvent", &json!({
+                        "type": event_type, "key": key, "code": key,
+                        "windowsVirtualKeyCode": virtual_key_code
+                    }), &mut self.ctx, &self.cdp_session_id).await
+                        .map_err(WdError::javascript)?;
+                }
+                continue;
+            }
             let key = ch.to_string();
             let code = if ch.is_ascii_alphabetic() {
                 format!("Key{}", ch.to_ascii_uppercase())
@@ -379,7 +402,9 @@ impl Session {
             }), &mut self.ctx, &self.cdp_session_id).await
                 .map_err(WdError::javascript)?;
         }
-        self.page().settle(50).await;
+        if !self.follow_navigation().await? {
+            self.page().settle(50).await;
+        }
         Ok(Value::Null)
     }
 
@@ -423,12 +448,8 @@ impl Session {
             }), &mut self.ctx, &self.cdp_session_id).await
                 .map_err(WdError::javascript)?;
         }
-        let page = self.page();
-        if page.has_pending_navigation() {
-            page.process_pending_navigation().await.map_err(|e| WdError::new(500, "unknown error", e.to_string()))?;
-            self.retire_elements();
-        } else {
-            page.settle(50).await;
+        if !self.follow_navigation().await? {
+            self.page().settle(50).await;
         }
         Ok(Value::Null)
     }
@@ -669,6 +690,7 @@ impl Session {
                     return Err(WdError::new(500, "unsupported operation",
                         "Script object results are not supported"));
                 }
+                self.follow_navigation().await?;
                 Ok(result.value.unwrap_or(Value::Null))
             }
             ("GET", ["session", _, "screenshot"]) => {
@@ -681,6 +703,27 @@ impl Session {
             _ => Err(WdError::new(404, "unknown command", "Unknown WebDriver route")),
         }
     }
+}
+
+/// rbrowser: the WebDriver code points for keys that type no character, as (key, virtual key code).
+/// shortcut: no modifier, function or numpad keys (refused as unsupported); add them when a client needs them.
+fn special_key(ch: char) -> Option<(&'static str, u32)> {
+    Some(match ch {
+        '\n' | '\u{E006}' | '\u{E007}' => ("Enter", 13),
+        '\u{E003}' => ("Backspace", 8),
+        '\u{E004}' => ("Tab", 9),
+        '\u{E00C}' => ("Escape", 27),
+        '\u{E00E}' => ("PageUp", 33),
+        '\u{E00F}' => ("PageDown", 34),
+        '\u{E010}' => ("End", 35),
+        '\u{E011}' => ("Home", 36),
+        '\u{E012}' => ("ArrowLeft", 37),
+        '\u{E013}' => ("ArrowUp", 38),
+        '\u{E014}' => ("ArrowRight", 39),
+        '\u{E015}' => ("ArrowDown", 40),
+        '\u{E017}' => ("Delete", 46),
+        _ => return None,
+    })
 }
 
 struct Server {
@@ -883,13 +926,17 @@ pub async fn run(
         let accepted = if pump_armed {
             tokio::select! {
                 biased;
-                accepted = listener.accept() => accepted?,
+                accepted = listener.accept() => accepted,
                 turn = async {
                     server.session.as_mut().expect("armed pump has a session")
                         .page().run_autonomous_event_loop_turn().await
                 } => {
                     match turn {
-                        Ok(idle) => pump_armed = !idle,
+                        // rbrowser: finished here, where a new connection cannot cancel it.
+                        Ok(idle) => match server.session.as_mut().expect("armed pump has a session").follow_navigation().await {
+                            Ok(navigated) => pump_armed = navigated || !idle,
+                            Err(error) => tracing::warn!("WebDriver page navigation failed: {}", error.message),
+                        },
                         Err(error) => {
                             tracing::warn!(%error, "WebDriver page event loop stopped");
                             pump_armed = false;
@@ -908,7 +955,7 @@ pub async fn run(
             }
         } else {
             match tokio::time::timeout(Duration::from_secs(60), listener.accept()).await {
-                Ok(result) => result?,
+                Ok(accepted) => accepted,
                 Err(_) => {
                     if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
                         server.session.take();
@@ -917,7 +964,15 @@ pub async fn run(
                 }
             }
         };
-        let (mut stream, _) = accepted;
+        let (mut stream, _) = match accepted {
+            Ok(accepted) => accepted,
+            // rbrowser: a client that reset early, or no free handle for a moment, must not end the server.
+            Err(error) => {
+                tracing::warn!("WebDriver accept failed: {error}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         if server.session.as_ref().is_some_and(|session| session.last_used.elapsed() >= SESSION_IDLE) {
             server.session.take();
         }
@@ -1162,6 +1217,84 @@ mod tests {
             }).await.unwrap();
             assert_eq!(result, Value::Null, "{id}");
         }
+    }
+
+    /// rbrowser
+    #[tokio::test]
+    async fn scripted_navigation_loads_and_retires_elements() {
+        let (mut server, session) = server_with_markup("<input id=text>").await;
+        let element = find_id(&mut server, &session, "text").await;
+        server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/execute/sync"),
+            body: json!({"script": "location.href = 'data:text/html,<title>next</title><input id=text>'", "args": []}),
+        }).await.unwrap();
+        let title = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{session}/title"), body: Value::Null,
+        }).await.unwrap();
+        assert_eq!(title, "next");
+        let error = server.handle(Request {
+            method: "GET".into(), path: format!("/session/{session}/element/{element}/name"), body: Value::Null,
+        }).await.unwrap_err();
+        assert_eq!(error.code, "stale element reference");
+        assert_ne!(find_id(&mut server, &session, "text").await, element);
+    }
+
+    /// rbrowser: a timer's navigation has no command behind it; only the idle pump can follow it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn idle_pump_follows_a_timer_navigation() {
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        async fn call(port: u16, method: &str, path: &str, body: &str) -> Value {
+            let mut stream = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(stream) => break stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            stream.write_all(format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()["value"].clone()
+        }
+        tokio::select! {
+            result = run(port, None, false, None, None, false, Default::default()) => panic!("server ended: {result:?}"),
+            _ = async {
+                let session = call(port, "POST", "/session", r#"{"capabilities":{}}"#).await;
+                let base = format!("/session/{}", session["sessionId"].as_str().unwrap());
+                call(port, "POST", &format!("{base}/execute/sync"),
+                    r#"{"script":"setTimeout(() => location.href = 'data:text/html,<title>timer</title>', 50)","args":[]}"#).await;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                assert_eq!(call(port, "GET", &format!("{base}/title"), "").await, "timer");
+            } => {}
+        }
+    }
+
+    /// rbrowser
+    #[tokio::test]
+    async fn send_keys_presses_special_keys() {
+        let (mut server, session) = server_with_markup("<form><input id=text></form><textarea id=area></textarea>").await;
+        server.session.as_mut().unwrap().page().evaluate_script(
+            "globalThis.submits = 0; document.querySelector('form').addEventListener('submit', e => { e.preventDefault(); submits++; })",
+        ).unwrap();
+        for (id, text) in [("text", "abc\u{E003}\u{E007}"), ("area", "a\nb")] {
+            let element = find_id(&mut server, &session, id).await;
+            server.handle(Request {
+                method: "POST".into(), path: format!("/session/{session}/element/{element}/value"),
+                body: json!({"text": text}),
+            }).await.unwrap();
+        }
+        let element = find_id(&mut server, &session, "text").await;
+        let error = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/element/{element}/value"),
+            body: json!({"text": "x\u{E009}a"}),
+        }).await.unwrap_err();
+        assert_eq!(error.code, "unsupported operation");
+        let state = server.handle(Request {
+            method: "POST".into(), path: format!("/session/{session}/execute/sync"),
+            body: json!({"script": "return JSON.stringify([document.querySelector('#text').value, document.querySelector('#area').value, submits])", "args": []}),
+        }).await.unwrap();
+        assert_eq!(state, r#"["ab","a\nb",1]"#);
     }
 
     #[tokio::test]

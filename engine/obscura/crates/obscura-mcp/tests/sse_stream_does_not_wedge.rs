@@ -94,3 +94,55 @@ async fn open_sse_stream_does_not_block_other_requests() {
         })
         .await;
 }
+
+/// rbrowser: open streams count toward the connection limit, and notifications get 202 with no body.
+#[tokio::test(flavor = "current_thread")]
+async fn sse_streams_hold_connection_slots_and_notifications_are_accepted() {
+    let port = pick_free_port();
+    let local = LocalSet::new();
+    let server = local.spawn_local(async move {
+        let _ = obscura_mcp::http::run("127.0.0.1".to_string(), port, None, None, false).await;
+    });
+    local
+        .run_until(async {
+            let mut stream = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(stream) => break stream,
+                    Err(_) => sleep(Duration::from_millis(50)).await,
+                }
+            };
+            // No space after the colon, and no Connection header.
+            for (body, status) in [
+                (r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "HTTP/1.1 202"),
+                (r#"[{"jsonrpc":"2.0","method":"notifications/initialized"}]"#, "HTTP/1.1 202"),
+                (r#"{"jsonrpc":"2.0"}"#, "HTTP/1.1 200"),
+            ] {
+                let request = format!("POST /mcp HTTP/1.1\r\nHost:127.0.0.1\r\nContent-Type:application/json\r\nContent-Length:{}\r\n\r\n{body}", body.len());
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                timeout(Duration::from_secs(5), stream.read_to_string(&mut response)).await.expect("the server closes").unwrap();
+                assert!(response.starts_with(status), "{body}: {response}");
+                assert!(response.contains("Connection: close"), "{response}");
+                let answer = response.split_once("\r\n\r\n").unwrap().1;
+                assert_eq!(answer.is_empty(), status.ends_with("202"), "{body}: {answer}");
+                stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            }
+            drop(stream);
+
+            let get = b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
+            let mut open = Vec::new();
+            let mut head = [0u8; 512];
+            loop {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let _ = stream.write_all(get).await;
+                match timeout(Duration::from_secs(5), stream.read(&mut head)).await.expect("answered or refused") {
+                    Ok(n) if n > 0 => open.push(stream),
+                    _ => break,
+                }
+                assert!(open.len() <= 128, "streams past the connection limit are refused");
+            }
+            assert!(open.len() >= 126, "{} streams", open.len());
+            server.abort();
+        })
+        .await;
+}

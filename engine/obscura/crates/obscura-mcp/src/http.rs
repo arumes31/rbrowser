@@ -55,7 +55,7 @@ enum RequestRead {
 
 struct PendingRequest {
     body: Vec<u8>,
-    reply: oneshot::Sender<Value>,
+    reply: oneshot::Sender<Option<Value>>,
 }
 
 fn token_from_env() -> Result<Option<String>> {
@@ -159,7 +159,8 @@ async fn read_request(
             break;
         }
         let lower = trimmed.to_lowercase();
-        if let Some(v) = lower.strip_prefix("content-length: ") {
+        // rbrowser: the space after a header's colon is optional.
+        if let Some(v) = lower.strip_prefix("content-length:") {
             content_length = v.trim().parse().ok();
         }
         if lower.starts_with("origin:") {
@@ -181,7 +182,7 @@ async fn read_request(
         if lower.contains("text/event-stream") {
             accept_sse = true;
         }
-        if lower.starts_with("connection: ") && lower.contains("keep-alive") {
+        if lower.starts_with("connection:") && lower.contains("keep-alive") {
             keep_alive = true;
         }
     }
@@ -328,7 +329,15 @@ pub async fn run_with_platform(
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                let (stream, peer) = accepted?;
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    // rbrowser: a client that reset early, or no free handle for a moment, must not end the server.
+                    Err(error) => {
+                        tracing::warn!("MCP accept failed: {error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = connection_slots.clone().try_acquire_owned() else {
                     tracing::warn!("refusing MCP connection: connection limit reached");
                     continue;
@@ -445,13 +454,8 @@ async fn handle_connection(
 
             "GET" if accept_sse => {
                 // SSE stream: hold open and send periodic keep-alive comments.
-                // Connections are served sequentially (the browser session is
-                // `!Send`), so holding this infinite keep-alive loop inline would
-                // never return to the accept loop and would wedge every later
-                // request. The keep-alive touches no browser state and the write
-                // half is `Send + 'static`, so detach the ping loop onto its own
-                // task and return — the accept loop stays free while the stream
-                // lives on independently.
+                // rbrowser: this runs in the connection's own task, so the stream keeps its slot of
+                // MAX_CONNECTIONS until the client is gone.
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\n\
                     Content-Type: text/event-stream\r\n\
@@ -461,16 +465,10 @@ async fn handle_connection(
                     \r\n"
                 );
                 writer.write_all(hdr.as_bytes()).await?;
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
-                        if writer.write_all(b": ping\n\n").await.is_err() {
-                            break;
-                        }
-                        let _ = writer.flush().await;
-                    }
-                });
-                return Ok(());
+                loop {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
+                    writer.write_all(b": ping\n\n").await?;
+                }
             }
 
             "POST" => {
@@ -504,8 +502,7 @@ async fn handle_connection(
                 let response = response
                     .await
                     .map_err(|_| anyhow::anyhow!("MCP dispatcher dropped response"))?;
-                let bytes = serde_json::to_vec(&response)?;
-                respond_json(&mut writer, &bytes, &cors).await?;
+                respond_json(&mut writer, response.as_ref(), &cors, keep_alive).await?;
 
                 if !keep_alive {
                     break;
@@ -522,15 +519,16 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn process_body(body: &[u8], state: &mut BrowserState) -> Value {
+/// The JSON-RPC answer; `None` when the body held only notifications.
+async fn process_body(body: &[u8], state: &mut BrowserState) -> Option<Value> {
     let msg: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(_) => return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+        Err(_) => return Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})),
     };
 
     if let Some(batch) = msg.as_array() {
         if batch.is_empty() || batch.len() > MAX_BATCH_ITEMS {
-            return json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}});
+            return Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}));
         }
         let mut results = Vec::new();
         for item in batch {
@@ -538,15 +536,18 @@ async fn process_body(body: &[u8], state: &mut BrowserState) -> Value {
                 results.push(r);
             }
         }
-        return Value::Array(results);
+        return (!results.is_empty()).then_some(Value::Array(results));
     }
 
     process_one(&msg, state).await
-        .unwrap_or_else(|| json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}))
 }
 
 async fn process_one(msg: &Value, state: &mut BrowserState) -> Option<Value> {
-    let id = msg.get("id").cloned()?; // notifications have no id — return None
+    let Some(id) = msg.get("id").cloned() else {
+        // rbrowser: a method without an id is a notification, which gets no answer; anything else is broken.
+        return (!msg["method"].is_string())
+            .then(|| json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}));
+    };
     if matches!(id, Value::Array(_) | Value::Object(_))
         || serde_json::to_vec(&id).map_or(true, |encoded| encoded.len() > MAX_ID_BYTES)
     {
@@ -560,18 +561,24 @@ async fn process_one(msg: &Value, state: &mut BrowserState) -> Option<Value> {
     Some(serde_json::to_value(resp).unwrap())
 }
 
-async fn respond_json(writer: &mut (impl AsyncWriteExt + Unpin), body: &[u8], cors: &str) -> Result<()> {
+async fn respond_json(writer: &mut (impl AsyncWriteExt + Unpin), response: Option<&Value>, cors: &str, keep_alive: bool) -> Result<()> {
+    // rbrowser: MCP answers a POST of only notifications with 202 and no body.
+    let (status, body) = match response {
+        Some(response) => ("200 OK", serde_json::to_vec(response)?),
+        None => ("202 Accepted", Vec::new()),
+    };
+    let connection = if keep_alive { "keep-alive" } else { "close" };
     let hdr = format!(
-        "HTTP/1.1 200 OK\r\n\
+        "HTTP/1.1 {status}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          {cors}\
-         Connection: keep-alive\r\n\
+         Connection: {connection}\r\n\
          \r\n",
         body.len()
     );
     writer.write_all(hdr.as_bytes()).await?;
-    writer.write_all(body).await?;
+    writer.write_all(&body).await?;
     writer.flush().await?;
     Ok(())
 }

@@ -15,7 +15,7 @@ fn sites() {
     let sites: Vec<String> = std::env::var("SWEEP_SITES").unwrap().split(',').map(String::from).collect();
     let blocker = Blocker::open(profile.as_deref());
     let t = Instant::now();
-    while !blocker.status.lock().unwrap().contains("rules") && t.elapsed() < Duration::from_secs(60) {
+    while profile.is_some() && !blocker.status.lock().unwrap().contains("rules") && t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let interceptor = Arc::new(Interceptor { blocker: blocker.clone(), ..Default::default() });

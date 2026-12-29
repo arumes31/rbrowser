@@ -184,17 +184,18 @@ async fn main() {
                 // that call async app APIs impossible (issue #693). A 30s cap
                 // matches the CDP await timeout so a never-settling promise
                 // cannot hang the worker.
-                let result = match page
+                // rbrowser: a failed or throwing expression is an error, not a null result.
+                match page
                     .evaluate_for_cdp_with_timeout(&expression, true, true, 30_000)
                     .await
                 {
-                    Ok(info) => match info.value {
+                    Ok(info) if info.thrown => WorkerResponse::error(info.description),
+                    Ok(info) => WorkerResponse::success(match info.value {
                         Some(v) => v,
                         None => serde_json::Value::String(info.description),
-                    },
-                    Err(_) => serde_json::Value::Null,
-                };
-                WorkerResponse::success(result)
+                    }),
+                    Err(error) => WorkerResponse::error(error.to_string()),
+                }
             }
             WorkerCommand::Title => {
                 WorkerResponse::success(serde_json::json!(page.title))
