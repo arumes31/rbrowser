@@ -81,7 +81,7 @@ fn screenshots_use_live_animation_time_unless_harness_pins_a_sample() {
     let url = concat!(
         "data:text/html,<html style=\"margin:0\"><head><style>",
         "@keyframes hide{from{opacity:1}to{opacity:0}}",
-        "#cover{width:80px;height:60px;background:red;",
+        "%23cover{width:80px;height:60px;background:red;",
         "animation:hide 50ms linear forwards}",
         "</style></head><body style=\"margin:0;background:lime\">",
         "<div id=\"cover\"></div></body></html>"

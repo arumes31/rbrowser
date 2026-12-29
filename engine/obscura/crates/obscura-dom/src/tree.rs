@@ -329,6 +329,9 @@ pub(crate) struct DomTreeInner {
     node_generations: Option<Box<NodeAllocationGenerations>>,
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
+    /// rbrowser: ids that more than one connected element has carried. `id_index` holds one node
+    /// per id and cannot tell which comes first in the tree, so lookups of these scan instead.
+    duplicate_ids: HashSet<String>,
     /// Every element local name this arena has ever allocated. It only grows,
     /// so a name missing here cannot be in the tree: selector queries use it
     /// to skip scanning for a tag the document never contained.
@@ -383,6 +386,7 @@ impl DomTree {
                 node_generations: None,
                 document: NodeId(0),
                 id_index: HashMap::new(),
+                duplicate_ids: HashSet::new(),
                 element_names: HashSet::new(),
                 form_controls: HashMap::new(),
                 parser_form_owners: HashMap::new(),
@@ -612,10 +616,10 @@ impl DomTree {
     }
 
     pub fn set_hovered(&self, node: Option<NodeId>) -> bool {
+        // rbrowser: `borrow_inner_mut` counts as a mutation and drops every DOM query cache, so a
+        // mouse move over the same element must not reach it.
+        if self.inner.borrow().hovered == node { return false; }
         let mut inner = self.borrow_inner_mut();
-        if inner.hovered == node {
-            return false;
-        }
         inner.hovered = node;
         true
     }
@@ -635,11 +639,10 @@ impl DomTree {
     }
 
     pub fn set_focused(&self, node: Option<NodeId>) -> bool {
-        let mut inner = self.borrow_inner_mut();
-        let node = node.filter(|id| inner.nodes.get(id.index())
-            .and_then(Option::as_ref).is_some_and(|node| node.connected));
-        if inner.focused == node { return false; }
-        inner.focused = node;
+        let node = node.filter(|id| self.is_connected(*id));
+        // rbrowser: no mutation when nothing changes, see `set_hovered`.
+        if self.inner.borrow().focused == node { return false; }
+        self.borrow_inner_mut().focused = node;
         true
     }
 
@@ -955,6 +958,27 @@ impl DomTree {
             .is_some_and(|node| node.connected)
     }
 
+    /// rbrowser: point the index at `node`, unless a different connected element already has `id`.
+    fn register_id(inner: &mut DomTreeInner, node: NodeId, id: &str) {
+        let connected = |node: NodeId| inner.nodes.get(node.index())
+            .and_then(Option::as_ref).is_some_and(|node| node.connected);
+        match inner.id_index.get(id).copied() {
+            Some(current) if current == node => {}
+            Some(current) if connected(current) => {
+                if connected(node) && !inner.duplicate_ids.contains(id) {
+                    inner.duplicate_ids.insert(id.to_string());
+                }
+            }
+            _ => { inner.id_index.insert(id.to_string(), node); }
+        }
+    }
+
+    fn register_connected_id(inner: &mut DomTreeInner, node: NodeId) {
+        let id = inner.nodes.get(node.index()).and_then(Option::as_ref)
+            .and_then(|node| node.get_attribute("id")).map(str::to_string);
+        if let Some(id) = id { Self::register_id(inner, node, &id); }
+    }
+
     fn set_subtree_connected(inner: &mut DomTreeInner, root: NodeId, connected: bool) {
         // Fresh parser/framework insertions are overwhelmingly leaves. Avoid
         // allocating traversal state for the one-node case.
@@ -969,6 +993,7 @@ impl DomTree {
             if let Some(Some(node)) = inner.nodes.get_mut(root.index()) {
                 node.connected = connected;
             }
+            if connected { Self::register_connected_id(inner, root); }
             return;
         }
 
@@ -990,6 +1015,7 @@ impl DomTree {
                 }
                 None => continue,
             };
+            if connected { Self::register_connected_id(inner, node_id); }
             if let Some(root) = shadow_root {
                 stack.push(root);
             }
@@ -1493,7 +1519,10 @@ impl DomTree {
 
         let mut inner = self.borrow_inner_mut();
         for id_str in &ids_to_remove {
-            inner.id_index.remove(id_str);
+            // rbrowser: keep the entry when it names another element that is still connected.
+            let keep = inner.id_index.get(id_str).and_then(|node| inner.nodes.get(node.index()))
+                .and_then(Option::as_ref).is_some_and(|node| node.connected);
+            if !keep { inner.id_index.remove(id_str); }
         }
     }
 
@@ -2281,6 +2310,9 @@ impl DomTree {
     }
 
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
+        if self.inner.borrow().duplicate_ids.contains(id) {
+            return self.find_duplicate_id(id);
+        }
         let indexed = self.inner.borrow().id_index.get(id).copied();
         if indexed.is_some_and(|node| self.containing_shadow_root(node).is_none()) {
             return indexed;
@@ -2297,6 +2329,9 @@ impl DomTree {
     /// Document lookup must reject detached and shadow-tree index entries.
     pub fn document_element_by_id(&self, id: &str) -> Option<NodeId> {
         let doc = self.document();
+        if self.inner.borrow().duplicate_ids.contains(id) {
+            return self.find_duplicate_id(id);
+        }
         let indexed = self.inner.borrow().id_index.get(id).copied();
         if let Some(node) = indexed {
             if node != doc && self.is_inclusive_ancestor(doc, node)
@@ -2309,10 +2344,33 @@ impl DomTree {
     }
 
     fn find_document_id(&self, id: &str) -> Option<NodeId> {
-        self.descendants_iter(self.document()).find(|node_id| {
+        self.document_nodes_with_id(id).next()
+    }
+
+    fn document_nodes_with_id<'a>(&'a self, id: &'a str) -> impl Iterator<Item = NodeId> + 'a {
+        self.descendants_iter(self.document()).filter(move |node_id| {
             self.with_node(*node_id, |node| node.get_attribute("id") == Some(id))
                 .unwrap_or(false)
         })
+    }
+
+    /// rbrowser: the first element with a duplicated id, and back to the index once it is unique.
+    fn find_duplicate_id(&self, id: &str) -> Option<NodeId> {
+        let (first, second) = {
+            let mut found = self.document_nodes_with_id(id);
+            (found.next(), found.next())
+        };
+        if second.is_none() {
+            // Not `borrow_inner_mut`: a lookup is not a mutation. A caller may hold a borrow.
+            if let Ok(mut inner) = self.inner.try_borrow_mut() {
+                inner.duplicate_ids.remove(id);
+                match first {
+                    Some(node) => { inner.id_index.insert(id.to_string(), node); }
+                    None => { inner.id_index.remove(id); }
+                }
+            }
+        }
+        first
     }
 
     pub fn text_content(&self, node_id: NodeId) -> String {
@@ -2574,11 +2632,12 @@ impl DomTree {
 
     pub fn update_id_index(&self, node_id: NodeId, old_id: Option<&str>, new_id: Option<&str>) {
         let mut inner = self.borrow_inner_mut();
-        if let Some(old) = old_id {
+        // rbrowser: another element may own the entry (duplicate ids).
+        if let Some(old) = old_id.filter(|old| inner.id_index.get(*old) == Some(&node_id)) {
             inner.id_index.remove(old);
         }
         if let Some(new) = new_id {
-            inner.id_index.insert(new.to_string(), node_id);
+            Self::register_id(&mut inner, node_id, new);
         }
     }
 }
@@ -2644,6 +2703,54 @@ impl Default for DomTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_ids_resolve_to_the_first_element_in_tree_order() {
+        let tree = crate::parse_html("<div id=first></div><div id=second></div>");
+        let find = |id: &str| tree.document_element_by_id(id);
+        let (first, second) = (find("first").unwrap(), find("second").unwrap());
+        let set_id = |node, old: Option<&str>, new: &str| {
+            tree.with_node_mut(node, |node| node.set_attribute("id", new.into()));
+            tree.update_id_index(node, old, Some(new));
+        };
+        // A later element takes the id of an earlier one.
+        set_id(second, Some("second"), "first");
+        assert_eq!(find("first"), Some(first));
+        assert_eq!(tree.query_selector("#first").unwrap(), Some(first));
+        assert_eq!(find("second"), None);
+        // A new duplicate is inserted in front of both.
+        let third = tree.new_node(tree.get_node(first).unwrap().data);
+        tree.insert_before(first, third);
+        assert_eq!(find("first"), Some(third));
+        assert_eq!(tree.query_selector("#first").unwrap(), Some(third));
+        // Removing duplicates leaves the remaining ones reachable, then the index again.
+        tree.remove_child(third);
+        assert_eq!(find("first"), Some(first));
+        tree.remove_child(first);
+        assert_eq!(find("first"), Some(second));
+        assert!(!tree.inner.borrow().duplicate_ids.contains("first"));
+        // Reinserting a detached duplicate is noticed.
+        tree.insert_before(second, first);
+        assert_eq!(find("first"), Some(first));
+        // A detached former owner does not make the id of its replacement a duplicate.
+        tree.detach(first);
+        tree.detach(second);
+        assert_eq!(find("first"), None);
+        let body = tree.query_selector("body").unwrap().unwrap();
+        tree.append_child(body, third);
+        assert_eq!(find("first"), Some(third));
+        assert!(!tree.inner.borrow().duplicate_ids.contains("first"));
+    }
+
+    #[test]
+    fn repeated_hover_and_focus_are_not_mutations() {
+        let tree = crate::parse_html("<a id=a></a>");
+        let node = tree.get_element_by_id("a");
+        assert!(tree.set_hovered(node) && tree.set_focused(node));
+        let generation = tree.mutation_generation.get();
+        assert!(!tree.set_hovered(node) && !tree.set_focused(node));
+        assert_eq!(tree.mutation_generation.get(), generation);
+    }
 
     #[test]
     fn is_descendant_agrees_with_the_collected_subtree() {

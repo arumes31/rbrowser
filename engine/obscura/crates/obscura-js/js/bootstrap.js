@@ -716,18 +716,24 @@ async function _fetchLinkedCss(url, pageOrigin, depth = 0, seen = new Set()) {
   const imports = [];
   // @import is only valid before ordinary rules. Removing it here lets the
   // renderer consume the imported rules from the materialized <style>.
-  css = css.replace(
-    /@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^'"\s;)]+))\s*\)?\s*([^;]*);/gi,
-    (statement, doubleQuoted, singleQuoted, bare, media) => {
-      const target = doubleQuoted || singleQuoted || bare || "";
-      if (_cssImportApplies(media || "")) {
-        try {
-          imports.push(new URL(target, url).href);
-        } catch(e) {}
-      }
-      return "";
+  // rbrowser: only leading rules count, so an @import inside a comment stays a comment.
+  const importHead = /^(?:\s+|\/\*[\s\S]*?\*\/|@charset[^;{]*;|@layer\s[^;{]*;)*/i;
+  const importRule = /^@import(?=[\s"'])\s*(?:url\(\s*)?(?:"([^"]+)"|'([^']+)'|([^'"\s;)]+))\s*\)?\s*([^;]*);/i;
+  let head = "";
+  for (;;) {
+    const skipped = importHead.exec(css)[0];
+    head += skipped;
+    css = css.slice(skipped.length);
+    const rule = importRule.exec(css);
+    if (!rule) break;
+    css = css.slice(rule[0].length);
+    if (_cssImportApplies(rule[4] || "")) {
+      try {
+        imports.push(new URL(rule[1] || rule[2] || rule[3], url).href);
+      } catch(e) {}
     }
-  );
+  }
+  css = head + css;
   const imported = await Promise.all(imports.map(importUrl =>
     _fetchLinkedCss(importUrl, pageOrigin, depth + 1, new Set(seen))
   ));
@@ -2497,7 +2503,8 @@ function __prepareInsertedScript(script) {
     }
     return;
   }
-  if (scriptType && !isModule && scriptType !== 'text/javascript' && scriptType !== 'application/javascript') {
+  // rbrowser: the same list as is_javascript_mime in module_loader.rs.
+  if (scriptType && !isModule && !/^(?:(?:application|text)\/(?:x-)?(?:java|ecma)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/.test(scriptType)) {
     return;
   }
   // HTML "prepare the script element": classic scripts with `nomodule` do not

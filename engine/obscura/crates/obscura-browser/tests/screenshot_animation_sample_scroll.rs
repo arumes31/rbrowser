@@ -26,7 +26,7 @@ async fn screenshot_scroll_offset_with_animation_sample_clamps_at_capture_sample
         "<!doctype html><style>",
         "html,body{margin:0;padding:0}",
         "@keyframes collapse{from{height:2000px}to{height:100px}}",
-        "#box{height:2000px;animation:collapse 1000ms linear forwards}",
+        "%23box{height:2000px;animation:collapse 1000ms linear forwards}",
         "</style><div id=box></div>"
     );
     page.navigate(html).await.unwrap();
