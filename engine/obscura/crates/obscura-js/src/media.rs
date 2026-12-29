@@ -62,6 +62,8 @@ pub trait MediaSourceBuffers: Send + Sync {
     /// Returns the buffer's buffered ranges after the append.
     fn append(&self, buffer: u32, data: &[u8]) -> Result<Vec<(f64, f64)>, String>;
     fn remove(&self, buffer: u32, start: f64, end: f64) -> Vec<(f64, f64)>;
+    /// `SourceBuffer.abort()`: the next append starts a new segment.
+    fn abort(&self, buffer: u32);
     fn set_timestamp_offset(&self, buffer: u32, offset: f64);
     fn end_of_stream(&self, ended: bool);
     /// The player of the element this source is attached to.
@@ -271,6 +273,13 @@ pub fn op_mse_remove(state: &mut OpState, id: u32, buffer: u32, start: f64, end:
 }
 
 #[op2(fast)]
+pub fn op_mse_abort(state: &mut OpState, id: u32, buffer: u32) -> Result<(), deno_error::JsErrorBox> {
+    let source = source(state, id)?;
+    guarded((), || source.abort(buffer));
+    Ok(())
+}
+
+#[op2(fast)]
 pub fn op_mse_set_offset(state: &mut OpState, id: u32, buffer: u32, offset: f64) -> Result<(), deno_error::JsErrorBox> {
     let source = source(state, id)?;
     guarded((), || source.set_timestamp_offset(buffer, offset));
@@ -312,6 +321,7 @@ pub fn declarations() -> Vec<deno_core::OpDecl> {
         op_mse_add_buffer(),
         op_mse_append(),
         op_mse_remove(),
+        op_mse_abort(),
         op_mse_set_offset(),
         op_mse_end_of_stream(),
         op_mse_player(),

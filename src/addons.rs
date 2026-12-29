@@ -59,7 +59,8 @@ pub struct Addons {
     /// `<profile>/extensions`; `None` keeps everything in memory (tests).
     root: Option<PathBuf>,
     pub list: Vec<Addon>,
-    storage: HashMap<String, Map<String, Value>>,
+    /// (add-on id, `storage` area) -> its data.
+    storage: HashMap<(String, String), Map<String, Value>>,
     /// Bumped on every change, so tabs know when to re-register their loader.
     pub generation: u64,
 }
@@ -102,6 +103,7 @@ impl Addons {
     fn install_into(&mut self, source: &Path, staging: &Path) -> Result<String, String> {
         let name = source.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
         let kind = if source.is_dir() {
+            read_manifest(source)?; // before copying what may be a whole drive
             copy_dir(source, staging).map_err(|e| format!("Could not copy {}: {e}", source.display()))?;
             Kind::WebExtension
         } else if name.ends_with(".user.js") {
@@ -124,26 +126,39 @@ impl Addons {
             }
             Kind::WebExtension => {
                 let manifest = read_manifest(staging)?;
-                gecko_id(&manifest).unwrap_or_else(|| format!("{}@rbrowser", slug(manifest["name"].as_str().unwrap_or("extension"))))
+                // Localized: many Chrome extensions are all named "__MSG_appName__".
+                gecko_id(&manifest).unwrap_or_else(|| {
+                    let name = localize(manifest["name"].as_str().unwrap_or_default(), &load_messages(staging, &manifest));
+                    format!("{}@rbrowser", slug(&name))
+                })
             }
         };
 
-        let (host, enabled) = match self.list.iter().position(|a| a.meta.id == id) {
-            Some(i) => {
-                let old = self.list.remove(i);
-                let _ = std::fs::remove_dir_all(&old.dir);
-                (old.meta.host, old.meta.enabled)
-            }
+        let installed = self.list.iter().position(|a| a.meta.id == id);
+        let (host, enabled) = match installed {
+            Some(i) => (self.list[i].meta.host.clone(), self.list[i].meta.enabled),
             None => (format!("x{}", &uuid::Uuid::new_v4().simple().to_string()[..16]), true),
         };
-        let dir = self.dir_for(&host);
-        std::fs::rename(staging, &dir).map_err(|e| format!("Could not install: {e}"))?;
-        let addon = load_addon(Installed { id: id.clone(), host, kind, enabled }, dir);
+        // Checked, and swapped in, before the installed version goes: a broken update must not remove it.
+        let mut addon = load_addon(Installed { id: id.clone(), host: host.clone(), kind, enabled }, staging.to_path_buf());
         if let Some(e) = &addon.error {
-            let _ = std::fs::remove_dir_all(&addon.dir);
             return Err(e.clone());
         }
-        self.list.push(addon);
+        let (dir, old) = (self.dir_for(&host), self.dir_for(&format!("_old-{host}")));
+        let _ = std::fs::remove_dir_all(&old);
+        if installed.is_some() && dir.exists() {
+            std::fs::rename(&dir, &old).map_err(|e| format!("Could not replace the installed version: {e}"))?;
+        }
+        if let Err(e) = std::fs::rename(staging, &dir) {
+            let _ = std::fs::rename(&old, &dir);
+            return Err(format!("Could not install: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(&old);
+        addon.dir = dir;
+        match installed {
+            Some(i) => self.list[i] = addon,
+            None => self.list.push(addon),
+        }
         self.generation += 1;
         self.save_list()?;
         Ok(id)
@@ -160,12 +175,12 @@ impl Addons {
     /// Removes the add-on, its files and its stored data.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         let Some(i) = self.list.iter().position(|a| a.meta.id == id) else { return Ok(()) };
-        let addon = self.list.remove(i);
-        let _ = std::fs::remove_dir_all(&addon.dir);
-        if let Some(path) = self.storage_path(id) {
+        for path in ["local", "sync"].iter().filter_map(|area| self.storage_path(id, area)).chain(self.old_storage_path(id)) {
             let _ = std::fs::remove_file(path);
         }
-        self.storage.remove(id);
+        let addon = self.list.remove(i);
+        let _ = std::fs::remove_dir_all(&addon.dir);
+        self.storage.retain(|(owner, _), _| owner != id);
         self.generation += 1;
         self.save_list()
     }
@@ -189,7 +204,7 @@ impl Addons {
         let exts: Vec<Value> = ids
             .iter()
             .map(|id| {
-                let values = Value::Object(self.storage_for(id).clone());
+                let values = Value::Object(self.storage_for(id, "local").clone());
                 let a = self.list.iter().find(|a| &a.meta.id == id).expect("listed above");
                 json!({
                     "id": a.meta.id,
@@ -216,27 +231,55 @@ impl Addons {
 
     // ---- storage ----
 
-    fn storage_path(&self, id: &str) -> Option<PathBuf> {
+    /// The file of a storage area; `None` for `session`, which lives in memory only.
+    fn storage_path(&self, id: &str, area: &str) -> Option<PathBuf> {
+        let host = &self.list.iter().find(|a| a.meta.id == id)?.meta.host;
+        let file = match area {
+            "local" => format!("{host}.json"),
+            "sync" => format!("{host}.sync.json"),
+            _ => return None,
+        };
+        Some(self.root.as_ref()?.join("storage").join(file))
+    }
+
+    /// Up to version 0.1.0 one file held every area, named after the id: ids that differ only in
+    /// other characters ("userscript:/脚本", "userscript:/测试") shared it.
+    fn old_storage_path(&self, id: &str) -> Option<PathBuf> {
         let file: String = id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
         Some(self.root.as_ref()?.join("storage").join(format!("{file}.json")))
     }
 
-    fn storage_for(&mut self, id: &str) -> &mut Map<String, Value> {
-        if !self.storage.contains_key(id) {
-            let loaded = self.storage_path(id).map(|p| store::load(&p)).unwrap_or_default();
-            self.storage.insert(id.to_string(), loaded);
+    fn storage_for(&mut self, id: &str, area: &str) -> &mut Map<String, Value> {
+        let key = (id.to_string(), area.to_string());
+        if !self.storage.contains_key(&key) {
+            let loaded = match self.storage_path(id, area) {
+                Some(path) if path.exists() => store::load(&path),
+                Some(path) if area == "local" => {
+                    if let Some(old) = self.old_storage_path(id) {
+                        let _ = std::fs::rename(old, &path);
+                    }
+                    store::load(&path)
+                }
+                // What an add-on had stored before the areas were kept apart.
+                Some(_) => self.storage_for(id, "local").clone(),
+                None => Map::new(),
+            };
+            self.storage.insert(key.clone(), loaded);
         }
-        self.storage.get_mut(id).expect("inserted above")
+        self.storage.get_mut(&key).expect("inserted above")
     }
 
-    /// `storage.local.*` for extension `id`. Returns the result and, for writes, the
+    /// `storage.<area>.*` for extension `id`. Returns the result and, for writes, the
     /// `storage.onChanged` changes to broadcast.
-    pub fn storage_call(&mut self, id: &str, method: &str, args: &[Value]) -> Result<(Value, Option<Value>), String> {
+    pub fn storage_call(&mut self, id: &str, area: &str, method: &str, args: &[Value]) -> Result<(Value, Option<Value>), String> {
         if !self.list.iter().any(|a| a.meta.id == id) {
             return Err("Unknown add-on".into());
         }
+        if !matches!(area, "local" | "sync" | "session") {
+            return Err(format!("storage.{area} is not supported"));
+        }
         let arg = args.first().cloned().unwrap_or(Value::Null);
-        let data = self.storage_for(id);
+        let data = self.storage_for(id, area);
         let mut changes = Map::new();
         let result = match method {
             "get" => Value::Object(match &arg {
@@ -279,7 +322,7 @@ impl Addons {
             return Ok((result, None));
         }
         let snapshot = data.clone();
-        if let Some(path) = self.storage_path(id) {
+        if let Some(path) = self.storage_path(id, area) {
             store::save(&path, &snapshot).map_err(|e| format!("Could not save add-on data: {e}"))?;
         }
         Ok((result, Some(Value::Object(changes))))
@@ -338,12 +381,7 @@ fn load_userscript(a: &mut Addon) -> Result<(), String> {
 
 fn load_webextension(a: &mut Addon) -> Result<(), String> {
     let manifest = read_manifest(&a.dir)?;
-    if let Some(locale) = manifest["default_locale"].as_str() {
-        let path = a.dir.join("_locales").join(locale).join("messages.json");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            a.messages = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
-        }
-    }
+    a.messages = load_messages(&a.dir, &manifest);
     let msg = |v: &Value| localize(v.as_str().unwrap_or_default(), &a.messages);
     a.name = msg(&manifest["name"]);
     a.version = manifest["version"].as_str().unwrap_or_default().to_string();
@@ -385,6 +423,15 @@ fn load_webextension(a: &mut Addon) -> Result<(), String> {
     Ok(())
 }
 
+/// The default locale's messages; empty when the add-on has none.
+fn load_messages(dir: &Path, manifest: &Value) -> Map<String, Value> {
+    manifest["default_locale"].as_str()
+        .and_then(|locale| safe_join(dir, &format!("_locales/{locale}/messages.json")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
 fn read_manifest(dir: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(dir.join("manifest.json")).map_err(|_| "No manifest.json found".to_string())?;
     // Some manifests carry a BOM or // comments.
@@ -415,8 +462,14 @@ fn localize(s: &str, messages: &Map<String, Value>) -> String {
 }
 
 fn slug(s: &str) -> String {
-    let s: String = s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let s: String = s.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     s.trim_matches('-').to_string()
+}
+
+/// Whether a command line argument names an add-on to install (anything else is a URL).
+pub fn is_addon_file(arg: &str) -> bool {
+    let name = arg.to_ascii_lowercase();
+    Path::new(arg).is_file() && [".xpi", ".zip", ".crx", ".user.js"].iter().any(|e| name.ends_with(e))
 }
 
 /// Joins a manifest-relative path under `dir`, refusing anything that would leave it.
@@ -626,15 +679,15 @@ mod tests {
         assert_eq!(a.scripts[0].run_at, "document_end");
         assert!(a.scripts[0].js.contains("changed") && a.scripts[0].css.contains("color:red"));
 
-        let (_, changes) = addons.storage_call(&id, "set", &[json!({ "k": 1 })]).unwrap();
+        let (_, changes) = addons.storage_call(&id, "local", "set", &[json!({ "k": 1 })]).unwrap();
         assert_eq!(changes.unwrap()["k"]["newValue"], 1);
-        let (got, _) = addons.storage_call(&id, "get", &[json!({ "k": 0, "missing": "d" })]).unwrap();
+        let (got, _) = addons.storage_call(&id, "local", "get", &[json!({ "k": 0, "missing": "d" })]).unwrap();
         assert_eq!(got, json!({ "k": 1, "missing": "d" }));
 
         // Survives a restart.
         let mut again = Addons::open(Some(&profile));
         assert_eq!(again.list.len(), 1);
-        assert_eq!(again.storage_call(&id, "get", &[Value::Null]).unwrap().0, json!({ "k": 1 }));
+        assert_eq!(again.storage_call(&id, "local", "get", &[Value::Null]).unwrap().0, json!({ "k": 1 }));
         assert!(again.loader("s3cret").contains("\"s3cret\""));
 
         again.remove(&id).unwrap();
@@ -656,6 +709,74 @@ mod tests {
         let err = addons.install(&xpi).unwrap_err();
         assert!(err.contains("Unsafe path"), "{err}");
         assert!(!dir.join("evil.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An unpacked extension without a Gecko id, named like many Chrome ones.
+    fn unpacked(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let source = dir.join(name);
+        std::fs::create_dir_all(source.join("_locales/en")).unwrap();
+        std::fs::write(source.join("manifest.json"), r#"{"name":"__MSG_appName__","version":"1","default_locale":"en","content_scripts":[{"matches":["<all_urls>"],"js":["cs.js"]}]}"#).unwrap();
+        std::fs::write(source.join("_locales/en/messages.json"), json!({ "appName": { "message": name } }).to_string()).unwrap();
+        if !script.is_empty() {
+            std::fs::write(source.join("cs.js"), script).unwrap();
+        }
+        source
+    }
+
+    #[test]
+    fn extensions_with_the_same_placeholder_name_are_different_add_ons() {
+        let dir = temp("names");
+        let mut addons = Addons::open(Some(&dir.join("profile")));
+        for name in ["First", "Second", "脚本"] {
+            addons.install(&unpacked(&dir, name, "1")).unwrap();
+        }
+        assert_eq!(addons.list.iter().map(|a| a.meta.id.as_str()).collect::<Vec<_>>(), ["first@rbrowser", "second@rbrowser", "脚本@rbrowser"]);
+        assert!(addons.install(&dir).unwrap_err().contains("manifest.json"), "a folder that is no extension");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_broken_update_keeps_the_installed_version() {
+        let dir = temp("update");
+        let profile = dir.join("profile");
+        let mut addons = Addons::open(Some(&profile));
+        let source = unpacked(&dir, "Demo", "old");
+        addons.install(&source).unwrap();
+        std::fs::remove_file(source.join("cs.js")).unwrap();
+        assert!(addons.install(&source).is_err(), "its content script is missing");
+        for a in [&addons.list, &Addons::open(Some(&profile)).list] {
+            assert!(a.len() == 1 && a[0].error.is_none() && a[0].scripts[0].js.starts_with("old"), "{a:?}");
+        }
+        std::fs::write(source.join("cs.js"), "new").unwrap();
+        addons.install(&source).unwrap();
+        assert!(Addons::open(Some(&profile)).list[0].scripts[0].js.starts_with("new"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn storage_is_kept_apart_by_add_on_and_area() {
+        let dir = temp("areas");
+        let profile = dir.join("profile");
+        let mut addons = Addons::open(Some(&profile));
+        let ids: Vec<String> = ["脚本", "测试"].iter().map(|name| {
+            let path = dir.join(format!("{name}.user.js"));
+            std::fs::write(&path, format!("// ==UserScript==\n// @name {name}\n// @match *://*/*\n// ==/UserScript==")).unwrap();
+            addons.install(&path).unwrap()
+        }).collect();
+        // What an older version stored, in one file per lossy id.
+        std::fs::create_dir_all(profile.join("extensions/storage")).unwrap();
+        std::fs::write(addons.old_storage_path(&ids[0]).unwrap(), r#"{"old":1}"#).unwrap();
+        let get = |a: &mut Addons, id: &str, area: &str| a.storage_call(id, area, "get", &[Value::Null]).unwrap().0;
+        assert_eq!(get(&mut addons, &ids[0], "sync"), json!({ "old": 1 }));
+        assert_eq!(get(&mut addons, &ids[1], "local"), json!({}), "the other script does not see it");
+        addons.storage_call(&ids[0], "sync", "set", &[json!({ "s": 2 })]).unwrap();
+        addons.storage_call(&ids[0], "session", "set", &[json!({ "t": 3 })]).unwrap();
+        addons.storage_call(&ids[0], "local", "clear", &[]).unwrap();
+        let mut again = Addons::open(Some(&profile));
+        assert_eq!(get(&mut again, &ids[0], "sync"), json!({ "old": 1, "s": 2 }), "clearing local keeps sync");
+        assert_eq!(get(&mut again, &ids[0], "local"), json!({}));
+        assert_eq!(get(&mut again, &ids[0], "session"), json!({}), "session data ends with the browser");
         let _ = std::fs::remove_dir_all(dir);
     }
 

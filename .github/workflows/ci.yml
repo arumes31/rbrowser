@@ -20,7 +20,7 @@ jobs:
   windows-build-and-test:
     name: Windows build & test (rustls)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.99.1-x86_64-pc-windows-msvc
 
@@ -38,7 +38,7 @@ jobs:
         run: choco install llvm -y --no-progress
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build rBrowser (rustls)
         shell: pwsh
@@ -48,9 +48,38 @@ jobs:
         shell: pwsh
         run: cargo test --release --lib --no-default-features
 
+      - name: UI and end-to-end tests (rustls)
+        shell: pwsh
+        run: cargo test --release --no-default-features --test ui_input --test engine --test addons_e2e --test blocker_e2e --test hiding_e2e --test popup_e2e --test unload_e2e
+
+      # The parser and mixer tests only: the runner has no Media Foundation decoders.
+      - name: Media tests
+        shell: pwsh
+        run: "cargo test --release --manifest-path media/Cargo.toml --lib -- mse:: audio::"
+
       - name: Check obscura-render without paint feature
         shell: pwsh
         run: cargo check --manifest-path engine/obscura/Cargo.toml -p obscura-render --no-default-features
+
+  engine-tests:
+    name: Engine tests (DOM, network)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.99.1-x86_64-unknown-linux-gnu
+
+      - name: DOM and network tests
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          RUSTUP_TOOLCHAIN: 1.99.1-x86_64-unknown-linux-gnu
+        run: cargo test --release --manifest-path engine/obscura/Cargo.toml -p obscura-dom -p obscura-net --lib
 
   actionlint:
     name: GitHub Actions lint

@@ -8861,10 +8861,12 @@ class SourceBuffer extends Node { // EventTarget is Node here, assigned later in
   }
   _run(work) {
     this._updating = true;
+    // rbrowser: abort() ends this run only; one started right after it has its own number.
+    const run = this._runs = (this._runs || 0) + 1;
     if (this._source._readyState === 'ended') { this._source._readyState = 'open'; _mediaFire(this._source, 'sourceopen'); }
     queueMicrotask(() => _mediaFire(this, 'updatestart'));
     setTimeout(() => {
-      if (!this._updating) return; // aborted
+      if (!this._updating || run !== this._runs) return; // aborted
       let failed = false;
       try { work(); } catch (error) { failed = true; console.error(error); }
       this._updating = false;
@@ -8888,7 +8890,14 @@ class SourceBuffer extends Node { // EventTarget is Node here, assigned later in
       this._ranges = JSON.parse(_mediaOp('op_mse_remove')(this._source._id, this._id, Number(start), Number(end)));
     });
   }
-  abort() { this._updating = false; _mediaFire(this, 'abort'); }
+  // rbrowser: also forgets a half appended segment, and tells players that wait for updateend.
+  abort() {
+    if (this._source._id) _mediaOp('op_mse_abort')(this._source._id, this._id);
+    if (!this._updating) return;
+    this._updating = false;
+    _mediaFire(this, 'abort');
+    _mediaFire(this, 'updateend');
+  }
   changeType(type) { this._type = String(type); }
 }
 _defineHandlers(SourceBuffer.prototype, ['updatestart', 'update', 'updateend', 'error', 'abort']);

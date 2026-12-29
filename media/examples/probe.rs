@@ -1,4 +1,4 @@
-//! `cargo run -p rbrowser-media --example probe -- <file> [mime]`: decodes a file and
+//! `cargo run --manifest-path media/Cargo.toml --example probe -- <file> [mime]`: decodes a file and
 //! prints what came out.
 fn main() {
     let mut args = std::env::args().skip(1);

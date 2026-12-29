@@ -120,10 +120,10 @@
     };
     runtime.sendMessage = method((...a) => call(id, "runtime.sendMessage", [a.length > 1 && typeof a[0] === "string" ? a[1] : a[0]]), runtime);
     const area = (name) => freeze({
-      get: method((keys) => call(id, "storage.get", [keys === undefined ? null : keys]), runtime),
-      set: method((items) => call(id, "storage.set", [items]), runtime),
-      remove: method((keys) => call(id, "storage.remove", [keys]), runtime),
-      clear: method(() => call(id, "storage.clear", []), runtime),
+      get: method((keys) => call(id, "storage." + name + ".get", [keys === undefined ? null : keys]), runtime),
+      set: method((items) => call(id, "storage." + name + ".set", [items]), runtime),
+      remove: method((keys) => call(id, "storage." + name + ".remove", [keys]), runtime),
+      clear: method(() => call(id, "storage." + name + ".clear", []), runtime),
       getBytesInUse: method(() => Promise.resolve(0), runtime),
       area: name,
     });
@@ -154,7 +154,8 @@
 
   function gmApi(ext, api) {
     const values = Object.assign({}, ext.values);
-    api.storage.onChanged.addListener((changes) => {
+    api.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
       for (const k of Object.keys(changes)) {
         if ("newValue" in changes[k]) values[k] = changes[k].newValue; else delete values[k];
       }
@@ -166,7 +167,7 @@
       return s;
     };
     const info = freeze({ script: freeze({ name: ext.name, version: ext.version, namespace: "" }), scriptHandler: "rBrowser", version: "1" });
-    const GM_getValue = (k, d) => (k in values ? values[k] : d);
+    const GM_getValue = (k, d) => (Object.hasOwn(values, k) ? values[k] : d);
     const GM_setValue = (k, v) => { values[k] = v; api.storage.local.set({ [k]: v }); };
     const GM_deleteValue = (k) => { delete values[k]; api.storage.local.remove(k); };
     const GM_listValues = () => Object.keys(values);

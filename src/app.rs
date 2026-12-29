@@ -6,6 +6,7 @@ use crate::intercept::Interceptor;
 use crate::settings::Settings;
 use crate::theme::{ACCENT, FIELD_BG, TEXT};
 use crate::cdp::{Cdp, Incoming};
+use crate::updater::UpdateState;
 use eframe::egui::{ViewportCommand, 
     self, Color32, CornerRadius, Event, EventFilter, Key, Modifiers, PointerButton, Pos2, Rect,
     Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, pos2, vec2,
@@ -74,6 +75,14 @@ enum Pending {
     MediaCheck(u64),
 }
 
+impl Pending {
+    fn tab(&self) -> u64 {
+        match self {
+            Self::Create(k) | Self::Attach(k) | Self::History(k) | Self::Loader(k) | Self::Title(k) | Self::MediaCheck(k) => *k,
+        }
+    }
+}
+
 pub struct BrowserApp {
     cdp: Cdp,
     rx: Receiver<Incoming>,
@@ -83,6 +92,8 @@ pub struct BrowserApp {
     pending: HashMap<u64, Pending>,
     url_text: String,
     url_focus_request: bool,
+    /// The user is typing an address: page navigations must not replace it.
+    url_edited: bool,
     /// Page viewport in CSS px as last sent to the engine, and the size waiting to be sent.
     viewport: (u32, u32),
     viewport_wanted: (u32, u32),
@@ -103,14 +114,13 @@ pub struct BrowserApp {
     title_polled: Instant,
     import_sources: Option<Vec<crate::import::Source>>,
     import_status: Option<String>,
+    profile: Option<PathBuf>,
     settings: Settings,
     unload_checked: Option<Instant>,
     themed: bool,
     bookmarks_menu_open: bool,
     updater: crate::updater::UpdateManager,
     update_dismissed: Option<String>,
-    #[cfg_attr(test, allow(dead_code))]
-    update_started: bool,
 }
 
 impl BrowserApp {
@@ -125,6 +135,7 @@ impl BrowserApp {
             pending: HashMap::new(),
             url_text: String::new(),
             url_focus_request: start_url.is_none(),
+            url_edited: false,
             viewport: (0, 0),
             viewport_wanted: (1280, 800),
             viewport_changed: Instant::now(),
@@ -145,12 +156,12 @@ impl BrowserApp {
             import_sources: None,
             import_status: None,
             settings: Settings::open(profile.as_deref()),
+            profile,
             unload_checked: Some(Instant::now()),
             themed: false,
             bookmarks_menu_open: false,
             updater: crate::updater::UpdateManager::new(),
             update_dismissed: None,
-            update_started: false,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -169,6 +180,15 @@ impl BrowserApp {
 
     pub fn addons_mut(&mut self) -> &mut Addons {
         &mut self.addons
+    }
+
+    /// What the address bar shows.
+    pub fn address(&self) -> &str {
+        &self.url_text
+    }
+
+    pub fn active_url(&self) -> &str {
+        self.tabs.get(self.active).map_or("", |t| &t.url)
     }
 
     pub fn active_title(&self) -> &str {
@@ -205,17 +225,21 @@ impl BrowserApp {
         if let Some(t) = tab.target_id {
             self.cdp.send("Target.closeTarget", json!({ "targetId": t }), None);
         }
+        self.forget_replies(tab.key);
         if self.tabs.is_empty() {
             self.new_tab("about:blank".into());
-            return;
+        } else if index < self.active {
+            self.active -= 1;
+        } else if index == self.active {
+            self.active = usize::MAX; // force activation, so the next tab's screencast starts
+            self.activate(index.min(self.tabs.len() - 1));
         }
-        let next = if index < self.active || self.active >= self.tabs.len() {
-            self.active.saturating_sub(1)
-        } else {
-            self.active
-        };
-        self.active = usize::MAX; // force re-activation so the new tab's screencast starts
-        self.activate(next.min(self.tabs.len() - 1));
+    }
+
+    /// A page that is gone answers nothing more. Only a target still being created must be
+    /// remembered, to close it when it arrives.
+    fn forget_replies(&mut self, key: u64) {
+        self.pending.retain(|_, p| matches!(p, Pending::Create(_)) || p.tab() != key);
     }
 
     fn activate(&mut self, index: usize) {
@@ -239,6 +263,7 @@ impl BrowserApp {
         }
         let tab = &self.tabs[index];
         self.url_text = display_url(&tab.url);
+        self.url_edited = false;
         if let Some(s) = tab.session.clone() {
             self.cdp.send("Page.rbrowserSetHidden", json!({ "hidden": false }), Some(&s));
             self.start_screencast(&s);
@@ -426,7 +451,7 @@ impl BrowserApp {
                     tab.title = info["title"].as_str().unwrap_or_default().to_string();
                     tab.url = info["url"].as_str().unwrap_or_default().to_string();
                     let url = display_url(&tab.url);
-                    if active_target.as_deref() == Some(target.as_str()) && !self.url_focus_request {
+                    if active_target.as_deref() == Some(target.as_str()) && !self.url_focus_request && !self.url_edited {
                         self.url_text = url;
                     }
                 }
@@ -476,8 +501,10 @@ impl BrowserApp {
                 self.on_addon_message(&session, &payload);
             }
             "Page.frameNavigated" | "Page.navigatedWithinDocument" => {
-                let main = params["frame"]["parentId"].is_null();
+                let frame = params["frame"]["id"].as_str().or(params["frameId"].as_str()).unwrap_or_default().to_string();
                 if let Some(tab) = self.tab_by_session(&session) {
+                    // An iframe's pushState must not show as the tab's address.
+                    let main = tab.target_id.as_deref() == Some(frame.as_str());
                     if main {
                         if let Some(url) = params["frame"]["url"].as_str().or(params["url"].as_str()) {
                             tab.url = url.to_string();
@@ -546,7 +573,7 @@ impl BrowserApp {
         tab.loader_gen = None;
         tab.history.clear();
         tab.history_index = 0;
-        self.pending.retain(|_, p| !matches!(p, Pending::History(k) | Pending::Title(k) | Pending::Loader(k) | Pending::MediaCheck(k) if *k == key));
+        self.forget_replies(key);
     }
 
     /// For tests and the settings file: minutes before background tabs unload (0 = never).
@@ -589,7 +616,12 @@ impl BrowserApp {
             return;
         }
         self.title_polled = Instant::now();
-        let tabs: Vec<(u64, String)> = self.tabs.iter().filter_map(|t| Some((t.key, t.session.clone()?))).collect();
+        if let Some(arg) = self.profile.as_deref().and_then(crate::store::take_open_request) {
+            self.open_argument(ctx, &arg);
+        }
+        // A busy page answers late: don't queue more questions meanwhile.
+        let waiting: Vec<u64> = self.pending.values().filter_map(|p| if let Pending::Title(k) = p { Some(*k) } else { None }).collect();
+        let tabs: Vec<(u64, String)> = self.tabs.iter().filter(|t| !waiting.contains(&t.key)).filter_map(|t| Some((t.key, t.session.clone()?))).collect();
         for (key, session) in tabs {
             let id = self.cdp.send("Runtime.evaluate", json!({ "expression": "document.title", "returnByValue": true }), Some(&session));
             self.pending.insert(id, Pending::Title(key));
@@ -659,10 +691,11 @@ impl BrowserApp {
         let api = msg["api"].as_str().unwrap_or_default();
         let args = msg["args"].as_array().cloned().unwrap_or_default();
         let result = match api {
-            "storage.get" | "storage.set" | "storage.remove" | "storage.clear" => {
-                self.addons.storage_call(&ext, &api[8..], &args).map(|(value, changes)| {
+            _ if api.starts_with("storage.") => {
+                let (area, method) = api[8..].split_once('.').unwrap_or_default();
+                self.addons.storage_call(&ext, area, method, &args).map(|(value, changes)| {
                     if let Some(changes) = changes {
-                        self.broadcast(&ext, "storage.onChanged", json!([changes, "local"]));
+                        self.broadcast(&ext, "storage.onChanged", json!([changes, area]));
                     }
                     value
                 })
@@ -703,6 +736,17 @@ impl BrowserApp {
             Value::String(msg.to_string())
         );
         self.cdp.send("Runtime.evaluate", json!({ "expression": expression }), Some(session));
+    }
+
+    /// Opens what a second rBrowser was started with, and shows the window.
+    fn open_argument(&mut self, ctx: &egui::Context, arg: &str) {
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        if crate::addons::is_addon_file(arg) {
+            self.install_addon(Path::new(arg));
+        } else {
+            self.new_tab(normalize_url(arg).unwrap_or_else(|| "about:blank".into()));
+        }
     }
 
     /// Installs an add-on and opens the add-on manager to show the result.
@@ -833,19 +877,22 @@ impl BrowserApp {
         if pressed(Modifiers::ALT, Key::ArrowRight) {
             self.go_history(1);
         }
-        if pressed(Modifiers::CTRL, Key::Tab) && !self.tabs.is_empty() {
-            self.activate((self.active + 1) % self.tabs.len());
-        }
+        // Shift first: egui ignores extra modifiers, so Ctrl+Tab matches Ctrl+Shift+Tab too.
         if pressed(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) && !self.tabs.is_empty() {
             self.activate((self.active + self.tabs.len() - 1) % self.tabs.len());
+        }
+        if pressed(Modifiers::CTRL, Key::Tab) && !self.tabs.is_empty() {
+            self.activate((self.active + 1) % self.tabs.len());
         }
     }
 
     fn forward_input(&mut self, ui: &egui::Ui, rect: Rect, focused: bool) {
         let events = ui.input(|i| i.events.clone());
+        // Menus and the add-on window lie over the page: what they get is not for it.
+        let on_page = |pos: Pos2| rect.contains(pos) && ui.ctx().layer_id_at(pos).is_none_or(|l| l == ui.layer_id());
         for ev in events {
             match ev {
-                Event::PointerMoved(pos) if rect.contains(pos) || self.buttons_down != 0 => {
+                Event::PointerMoved(pos) if on_page(pos) || self.buttons_down != 0 => {
                     let p = pos - rect.min;
                     self.send_active("Input.dispatchMouseEvent", json!({
                         "type": "mouseMoved", "x": p.x, "y": p.y, "buttons": self.buttons_down,
@@ -853,7 +900,7 @@ impl BrowserApp {
                 }
                 Event::PointerButton { pos, button, pressed, modifiers } => {
                     let Some((name, bit)) = mouse_button(button) else { continue };
-                    if pressed && !rect.contains(pos) {
+                    if pressed && !on_page(pos) {
                         continue;
                     }
                     if !pressed && self.buttons_down & bit == 0 {
@@ -874,7 +921,7 @@ impl BrowserApp {
                 }
                 Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let Some(pos) = ui.input(|i| i.pointer.hover_pos()) else { continue };
-                    if !rect.contains(pos) {
+                    if !on_page(pos) {
                         continue;
                     }
                     let step = match unit {
@@ -1078,7 +1125,9 @@ impl BrowserApp {
             if out.response.gained_focus() {
                 select_all(ui.ctx(), &out, self.url_text.chars().count());
             }
+            self.url_edited |= out.response.changed();
             if out.response.lost_focus() {
+                self.url_edited = false;
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                     let text = self.url_text.clone();
                     self.navigate(&text);
@@ -1262,22 +1311,16 @@ impl BrowserApp {
         ui.separator();
         ui.menu_button("Import bookmarks", |ui| self.import_menu(ui));
         ui.separator();
-        let upd_state = self.updater.state();
-        let upd_ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.weak(format!("rBrowser v{}", crate::updater::CURRENT_VERSION));
             if ui.button("Check for updates").clicked() {
                 self.update_dismissed = None;
-                self.updater.check_now(upd_ctx);
+                self.updater.check_now(ui.ctx().clone());
             }
         });
-        match upd_state {
-            crate::updater::UpdateState::Checking => {
-                ui.weak("Checking for updates...");
-            }
-            crate::updater::UpdateState::UpToDate => {
-                ui.weak("You are up to date.");
-            }
+        match self.updater.state() {
+            UpdateState::Checking => drop(ui.weak("Checking for updates...")),
+            UpdateState::UpToDate => drop(ui.weak("You are up to date.")),
             _ => {}
         }
         if let Some((i, new_tab)) = open {
@@ -1340,6 +1383,9 @@ impl BrowserApp {
         let scale = ui.ctx().pixels_per_point();
         let wanted = (rect.width().round().max(1.0) as u32, rect.height().round().max(1.0) as u32);
         if wanted != self.viewport_wanted || scale != self.scale {
+            if scale != self.scale {
+                self.viewport = (0, 0); // sent again even if the size in points stays
+            }
             self.viewport_wanted = wanted;
             self.scale = scale;
             self.viewport_changed = Instant::now();
@@ -1417,114 +1463,73 @@ impl eframe::App for BrowserApp {
 }
 
 impl BrowserApp {
-    fn update_bar(&mut self, ui: &mut egui::Ui) {
-        let state = self.updater.state();
-        let ctx = ui.ctx().clone();
-        match state {
-            crate::updater::UpdateState::Available(info) => {
-                if self.update_dismissed.as_deref() == Some(info.version.as_str()) {
-                    return;
-                }
-                egui::Panel::top("update-bar")
-                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("rBrowser {} is available", info.version)).color(TEXT));
-                            if ui.button("Update now").clicked() {
-                                self.update_dismissed = None;
-                                self.updater.install_update(ctx.clone(), info.clone());
-                            }
-                            if !info.html_url.is_empty() && ui.button("Release notes").clicked() {
-                                self.open(&info.html_url, true);
-                            }
-                            if ui.button("Later").clicked() {
-                                self.update_dismissed = Some(info.version.clone());
-                            }
-                        });
-                    });
-            }
-            crate::updater::UpdateState::Downloading { version, downloaded, total, bytes_per_sec } => {
-                let frac = if total > 0 { (downloaded as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
-                let speed = bytes_per_sec / (1024.0 * 1024.0);
-                let text = if total > 0 {
-                    format!(
-                        "Downloading rBrowser {version}: {:.1} / {:.1} MB ({speed:.1} MB/s)",
-                        downloaded as f64 / (1024.0 * 1024.0),
-                        total as f64 / (1024.0 * 1024.0)
-                    )
-                } else {
-                    format!("Downloading rBrowser {version}: {:.1} MB ({speed:.1} MB/s)", downloaded as f64 / (1024.0 * 1024.0))
-                };
-                egui::Panel::top("update-bar")
-                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(text).color(TEXT));
-                            ui.add(egui::ProgressBar::new(frac).desired_width(180.0).show_percentage());
-                        });
-                    });
-            }
-            crate::updater::UpdateState::Verifying { version } => {
-                egui::Panel::top("update-bar")
-                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
-                            ui.label(egui::RichText::new(format!("Verifying and installing {version}...")).color(TEXT));
-                        });
-                    });
-            }
-            crate::updater::UpdateState::ReadyToRestart { version } => {
-                if self.update_dismissed.as_deref() == Some(version.as_str()) {
-                    return;
-                }
-                egui::Panel::top("update-bar")
-                    .frame(egui::Frame::new().fill(TAB_SELECTED).inner_margin(egui::Margin::symmetric(10, 5)))
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("rBrowser {version} installed.")).color(TEXT));
-                            if ui.button("Restart to update").clicked() {
-                                match crate::updater::relaunch_updated() {
-                                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                                    Err(err) => self.import_status = Some(format!("Restart failed: {err}")),
-                                }
-                            }
-                            if ui.button("Later").clicked() {
-                                self.update_dismissed = Some(version.clone());
-                            }
-                        });
-                    });
-            }
-            crate::updater::UpdateState::Error(msg) => {
-                if self.update_dismissed.as_deref() == Some(msg.as_str()) {
-                    return;
-                }
-                egui::Panel::top("update-bar")
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x23, 0x29)).inner_margin(egui::Margin::symmetric(10, 5)))
-                    .show_separator_line(false)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(format!("Update error: {msg}")).color(TEXT));
-                            if ui.button("Retry").clicked() {
-                                self.update_dismissed = None;
-                                if let Some(info) = self.updater.last_info() {
-                                    self.updater.install_update(ctx.clone(), info);
-                                } else {
-                                    self.updater.check_now(ctx.clone());
-                                }
-                            }
-                            if ui.button("Dismiss").clicked() {
-                                self.update_dismissed = Some(msg.clone());
-                            }
-                        });
-                    });
-            }
-            _ => {}
+    /// Starts the background update checks, if the settings allow them.
+    pub fn start_update_checks(&self, ctx: &egui::Context) {
+        if self.settings.auto_update {
+            self.updater.start_background_checks(ctx.clone());
         }
+    }
+
+    fn update_bar(&mut self, ui: &mut egui::Ui) {
+        const MB: f64 = 1024.0 * 1024.0;
+        let state = self.updater.state();
+        // What "Later" or "Dismiss" hides: this version, or this error.
+        let (text, dismiss) = match &state {
+            UpdateState::Available(info) => (format!("rBrowser {} is available", info.version), Some(&info.version)),
+            UpdateState::Downloading { version, downloaded, total, bytes_per_sec } => {
+                let of = if *total > 0 { format!(" / {:.1}", *total as f64 / MB) } else { String::new() };
+                (format!("Downloading rBrowser {version}: {:.1}{of} MB ({:.1} MB/s)", *downloaded as f64 / MB, bytes_per_sec / MB), None)
+            }
+            UpdateState::Verifying { version } => (format!("Verifying and installing {version}..."), None),
+            UpdateState::ReadyToRestart { version } => (format!("rBrowser {version} installed."), Some(version)),
+            UpdateState::Error(msg) => (format!("Update error: {msg}"), Some(msg)),
+            _ => return,
+        };
+        if dismiss.is_some() && self.update_dismissed.as_ref() == dismiss {
+            return;
+        }
+        let failed = matches!(state, UpdateState::Error(_));
+        let fill = if failed { Color32::from_rgb(0x4a, 0x23, 0x29) } else { TAB_SELECTED };
+        let bar = egui::Panel::top("update-bar").frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(10, 5)));
+        bar.show_separator_line(false).show(ui, |ui| ui.horizontal(|ui| {
+            let ctx = ui.ctx().clone();
+            if matches!(state, UpdateState::Verifying { .. }) {
+                ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+            }
+            ui.label(egui::RichText::new(text).color(TEXT));
+            match &state {
+                UpdateState::Available(info) => {
+                    if ui.button("Update now").clicked() {
+                        self.updater.install_update(ctx, info.clone());
+                    }
+                    if !info.html_url.is_empty() && ui.button("Release notes").clicked() {
+                        self.open(&info.html_url, true);
+                    }
+                }
+                UpdateState::Downloading { downloaded, total, .. } => {
+                    let done = if *total > 0 { *downloaded as f32 / *total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(done).desired_width(180.0).show_percentage());
+                }
+                UpdateState::ReadyToRestart { .. } => {
+                    if ui.button("Restart to update").clicked() {
+                        crate::updater::request_restart();
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+                UpdateState::Error(_) => {
+                    if ui.button("Retry").clicked() {
+                        match self.updater.last_info() {
+                            Some(info) => self.updater.install_update(ctx, info),
+                            None => self.updater.check_now(ctx),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(what) = dismiss && ui.button(if failed { "Dismiss" } else { "Later" }).clicked() {
+                self.update_dismissed = Some(what.clone());
+            }
+        }));
     }
 
     /// One frame of the whole window.
@@ -1533,11 +1538,6 @@ impl BrowserApp {
         if !self.themed {
             crate::theme::apply(&ctx);
             self.themed = true;
-        }
-        #[cfg(not(test))]
-        if !self.update_started && self.settings.auto_update {
-            self.update_started = true;
-            self.updater.start_background_checks(ctx.clone());
         }
         self.pump(&ctx);
         self.poll_titles(&ctx);
@@ -1683,13 +1683,17 @@ pub fn normalize_url(input: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
+    // A local path is opened, not sent to the search engine.
+    if let Ok(u) = url::Url::from_file_path(s) {
+        return Some(u.to_string());
+    }
     if let Ok(u) = url::Url::parse(s) {
         if matches!(u.scheme(), "http" | "https" | "about" | "data" | "file") {
             return Some(u.to_string());
         }
     }
     let host = s.split(['/', '?', '#']).next().unwrap_or(s);
-    let is_local = host == "localhost" || host.starts_with("localhost:") || host.parse::<std::net::Ipv4Addr>().is_ok() || host.split(':').next().is_some_and(|h| h.parse::<std::net::Ipv4Addr>().is_ok());
+    let is_local = host == "localhost" || host.starts_with('[') || host.starts_with("localhost:") || host.parse::<std::net::Ipv4Addr>().is_ok() || host.split(':').next().is_some_and(|h| h.parse::<std::net::Ipv4Addr>().is_ok());
     if !s.contains(char::is_whitespace) && (is_local || (host.contains('.') && !host.starts_with('.') && !host.ends_with('.'))) {
         let scheme = if is_local { "http" } else { "https" };
         if let Ok(u) = url::Url::parse(&format!("{scheme}://{s}")) {
@@ -1879,6 +1883,8 @@ mod tests {
         assert_eq!(n("example.com/a?b=1"), "https://example.com/a?b=1");
         assert_eq!(n("localhost:3000"), "http://localhost:3000/");
         assert_eq!(n("127.0.0.1:8080/x"), "http://127.0.0.1:8080/x");
+        assert_eq!(n("[::1]:8080/x"), "http://[::1]:8080/x");
+        assert_eq!(n(r"C:\My Files\a.html"), "file:///C:/My%20Files/a.html");
         assert_eq!(n("about:blank"), "about:blank");
         assert_eq!(n("rust lang"), "https://html.duckduckgo.com/html/?q=rust+lang");
         assert_eq!(n("hello"), "https://html.duckduckgo.com/html/?q=hello");

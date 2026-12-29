@@ -192,6 +192,8 @@ impl Link {
             let reply = |method: &str, params: Value, session: Option<&str>| {
                 let _ = own.send(message(ids.fetch_add(1, Ordering::Relaxed), method, &params, session));
             };
+            let mut last_busy = std::time::Instant::now();
+            let mut next = None;
             loop {
                 if closing.is_some_and(|at| std::time::Instant::now() >= at) {
                     let _ = ws.close(None);
@@ -200,7 +202,7 @@ impl Link {
                 }
                 let mut busy = false;
                 loop {
-                    match out_rx.try_recv() {
+                    match next.take().map_or_else(|| out_rx.try_recv(), Ok) {
                         Ok(text) => {
                             busy = true;
                             if let Err(e) = ws.write(Message::text(text)) {
@@ -254,6 +256,9 @@ impl Link {
                             if owned.remove(target) && let Ok(mut t) = targets.lock() {
                                 t.remove(target);
                             }
+                            if let Ok(mut sessions) = interceptor.sessions.write() {
+                                sessions.remove(target);
+                            }
                             if tab && owned.is_empty() {
                                 closing = Some(std::time::Instant::now() + Duration::from_secs(1));
                             }
@@ -297,8 +302,14 @@ impl Link {
                     Err(e) if is_would_block(&e) => {}
                     Err(e) => return close(format!("CDP read: {e}"), &owned),
                 }
-                if !busy {
+                if busy {
+                    last_busy = std::time::Instant::now();
+                } else if last_busy.elapsed() < Duration::from_secs(1) {
                     std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    // A quiet tab looks for events less often: with many tabs the 2 ms polls add up.
+                    // A command ends the wait at once.
+                    next = out_rx.recv_timeout(Duration::from_millis(16)).ok();
                 }
             }
         })?;

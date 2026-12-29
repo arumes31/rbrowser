@@ -76,9 +76,7 @@ impl Decoder {
             audio.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
             let (mut channels, mut sample_rate) = (0, 0);
             if reader.SetCurrentMediaType(AUDIO, None, &audio).is_ok() {
-                let current = reader.GetCurrentMediaType(AUDIO)?;
-                channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as u16;
-                sample_rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+                (channels, sample_rate) = audio_format(&reader)?;
                 info.has_audio = true;
             }
             if let Ok(d) = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION) {
@@ -161,18 +159,30 @@ impl Decoder {
         loop {
             let (mut flags, mut ts, mut sample) = (0u32, 0i64, None);
             unsafe { self.reader.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))? };
-            if std::env::var_os("RB_MEDIA_DEBUG").is_some() { eprintln!("read stream={stream:#x} flags={flags:#x} ts={ts} sample={}", sample.is_some()); }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 return Ok(None);
             }
-            if stream == VIDEO && flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
-                (self.info.width, self.info.height, self.stride, self.crop) = unsafe { video_format(&self.reader)? };
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+                if stream == VIDEO {
+                    (self.info.width, self.info.height, self.stride, self.crop) = unsafe { video_format(&self.reader)? };
+                } else {
+                    // HE-AAC may tell its real rate only once the first frames are decoded.
+                    (self.channels, self.sample_rate) = unsafe { audio_format(&self.reader)? };
+                }
             }
             // Gaps and format changes come without a sample; read on.
             if let Some(s) = sample {
                 return Ok(Some((ts / 10, s)));
             }
         }
+    }
+}
+
+/// Channels and sample rate of the current sound type.
+unsafe fn audio_format(reader: &IMFSourceReader) -> Result<(u16, u32)> {
+    unsafe {
+        let current = reader.GetCurrentMediaType(AUDIO)?;
+        Ok((current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as u16, current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?))
     }
 }
 

@@ -1,6 +1,6 @@
 //! Feeds egui input into the real browser UI (headless) and checks the CDP commands it sends.
 
-use eframe::egui::{self, Event, ViewportCommand, ViewportId, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
+use eframe::egui::{self, Event, Key, ViewportCommand, ViewportId, Modifiers, PointerButton, Pos2, RawInput, Rect, vec2};
 use rbrowser::app::BrowserApp;
 use rbrowser::cdp::{Cdp, Incoming};
 use serde_json::{Value, json};
@@ -14,6 +14,8 @@ struct Harness {
     commands: Vec<ViewportCommand>,
     /// Widgets of the last frame: (label, rect), from egui's AccessKit output.
     widgets: Vec<(String, Rect)>,
+    /// Windows display scaling.
+    scale: f32,
 }
 
 impl Harness {
@@ -23,7 +25,7 @@ impl Harness {
         let app = BrowserApp::new(Cdp::from_sender(tx), rx, Some("https://example.com/".into()), None, Default::default());
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, out, inject, commands: Vec::new(), widgets: Vec::new() };
+        let mut h = Self { app, ctx, out, inject, commands: Vec::new(), widgets: Vec::new(), scale: 1.0 };
         // Engine answers: createTarget (id 2), then attachToTarget (id 3).
         h.engine(json!({ "id": 2, "result": { "targetId": "t1" } }));
         h.frame(vec![]);
@@ -39,11 +41,12 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<Event>) {
-        let input = RawInput {
+        let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0))),
             events,
             ..Default::default()
         };
+        input.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(self.scale);
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.show(ui));
         output.textures_delta.clear(); // headless: no renderer applies them
@@ -67,6 +70,24 @@ impl Harness {
         self.frame(vec![]);
     }
 
+    /// Opens a tab with Ctrl+T, which the engine answers at once.
+    fn open_tab(&mut self, target: &str, session: &str) {
+        self.frame(vec![key(Key::T, Modifiers::CTRL)]);
+        let create = self.sent().into_iter().find(|m| m["method"] == "Target.createTarget").expect("new tab");
+        self.engine(json!({ "id": create["id"], "result": { "targetId": target } }));
+        self.frame(vec![]);
+        let attach = self.sent().into_iter().find(|m| m["method"] == "Target.attachToTarget").expect("attach");
+        self.engine(json!({ "id": attach["id"], "result": { "sessionId": session } }));
+        self.frame(vec![]);
+        self.frame(vec![]);
+        self.sent();
+    }
+
+    /// The text in the address bar.
+    fn address(&self) -> String {
+        self.app.address().to_string()
+    }
+
     fn sent(&self) -> Vec<Value> {
         self.out.try_iter().map(|s| serde_json::from_str(&s).unwrap()).collect()
     }
@@ -76,6 +97,10 @@ impl Harness {
         self.frame(vec![Event::PointerMoved(pos), button(true)]);
         self.frame(vec![button(false)]);
     }
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
 }
 
 fn find<'a>(sent: &'a [Value], method: &str, kind: &str) -> &'a Value {
@@ -310,4 +335,63 @@ fn bookmarks_menu_opens_and_imports_and_context_menus_delete() {
     h.click_widget("📁 Imported from HTML file", PointerButton::Secondary);
     h.click_widget("Delete folder and its bookmarks", PointerButton::Primary);
     assert!(h.app.bookmarks().items.is_empty(), "{:?}", h.app.bookmarks().items);
+}
+
+#[test]
+fn ctrl_shift_tab_goes_back() {
+    let mut h = Harness::new();
+    h.open_tab("t2", "s2");
+    h.open_tab("t3", "s3");
+    h.frame(vec![key(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT)]);
+    let sent = h.sent();
+    assert!(sent.iter().any(|m| m["method"] == "Page.startScreencast" && m["sessionId"] == "s2"), "{sent:#?}");
+    assert!(!sent.iter().any(|m| m["method"] == "Page.startScreencast" && m["sessionId"] == "s1"));
+}
+
+#[test]
+fn a_click_in_a_menu_over_the_page_stays_out_of_the_page() {
+    let mut h = Harness::new();
+    h.click_widget("Bookmarks", PointerButton::Primary);
+    let menu = h.widgets.iter().find(|(l, _)| l == "Import bookmarks").expect("the menu is open").1;
+    assert!(menu.center().y > 120.0, "it lies over the page");
+    h.sent();
+    h.click(menu.center());
+    let sent = h.sent();
+    assert!(!sent.iter().any(|m| m["method"] == "Input.dispatchMouseEvent"), "{sent:#?}");
+}
+
+#[test]
+fn typing_an_address_survives_page_and_tab_changes() {
+    let mut h = Harness::new();
+    h.open_tab("t2", "s2"); // the address bar has the focus
+    h.frame(vec![Event::Text("rust-lang".into())]);
+    assert_eq!(h.address(), "rust-lang");
+    h.engine(json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": {
+        "targetId": "t2", "type": "page", "title": "Late", "url": "https://late.example/" } } }));
+    h.frame(vec![]);
+    assert_eq!(h.address(), "rust-lang", "a late navigation");
+    h.engine(json!({ "method": "Target.targetDestroyed", "params": { "targetId": "t1" } }));
+    h.frame(vec![]);
+    assert_eq!(h.address(), "rust-lang", "a background tab closed");
+}
+
+#[test]
+fn an_iframe_does_not_change_the_tabs_address() {
+    let mut h = Harness::new();
+    let navigated = |frame: &str, url: &str| json!({ "method": "Page.navigatedWithinDocument", "sessionId": "s1", "params": { "frameId": frame, "url": url } });
+    h.engine(navigated("t1", "https://example.com/app"));
+    h.engine(navigated("frame-7", "https://ads.example/#x"));
+    h.frame(vec![]);
+    assert_eq!(h.app.active_url(), "https://example.com/app");
+}
+
+#[test]
+fn a_new_display_scale_reaches_the_page() {
+    let mut h = Harness::new();
+    let scale = |h: &Harness| h.sent().iter().rfind(|m| m["method"] == "Emulation.setDeviceMetricsOverride").map(|m| m["params"]["deviceScaleFactor"].clone());
+    // Same size in points: only the scale differs.
+    h.scale = 1.5;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert_eq!(scale(&h), Some(json!(1.5)));
 }

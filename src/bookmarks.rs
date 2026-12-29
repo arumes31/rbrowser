@@ -52,13 +52,6 @@ impl Bookmarks {
         }
     }
 
-    pub fn rename(&mut self, index: usize, title: String) {
-        if let Some(b) = self.items.get_mut(index) {
-            b.title = title;
-            self.save();
-        }
-    }
-
     /// Adds bookmarks into `folder`, skipping URLs that are already bookmarked. Returns how many were added.
     pub fn import(&mut self, folder: &str, items: Vec<Bookmark>) -> usize {
         let mut added = 0;

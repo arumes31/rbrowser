@@ -3,7 +3,7 @@ name = "rbrowser-media"
 version = "0.1.0"
 edition = "2024"
 description = "Video and audio decoding for rBrowser through Windows Media Foundation"
-license = "MIT"
+license = "Apache-2.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

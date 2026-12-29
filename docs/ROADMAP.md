@@ -38,7 +38,8 @@ the rest gets built. Decisions are marked with the date they were made.
 | Ad blocker (EasyList, EasyPrivacy, element hiding) | done |
 | HTTP/2 | done (enabled in Obscura's HTTP client) |
 | HTTP/3, TLS details per connection | needs the new network layer |
-| Video, audio, MSE, EME, WebGL | not possible on Obscura; new engine (OS decoders for hardware decode) |
+| Video, audio, MSE (H.264, AAC) | done (`media/`, Windows Media Foundation) |
+| EME, WebGL | not possible on Obscura; new engine |
 | Background pages, popups, webRequest (WebExtensions tier 4) | todo |
 | Downloads, history, menu, find, zoom, cursors, copy | todo |
 | Bookmark import (Chrome, Edge, Brave, Vivaldi, Chromium, Opera, Firefox, HTML) | done |
@@ -58,8 +59,8 @@ the rest gets built. Decisions are marked with the date they were made.
 3. **Static HTML and CSS rendering on the GPU.** The milestone is example.com and Wikipedia;
    everything else stays on Obscura.
 4. **JavaScript:** the engine choice, the DOM bindings, then the event loop.
-5. **Media:** HTML video and audio through Windows Media Foundation, which decodes in hardware;
-   after that MSE.
+5. **Media (done):** HTML video and audio through Windows Media Foundation, which decodes in
+   hardware, and MSE.
 6. **WebExtensions tier 4,** with Bitwarden as the acceptance test.
 
 ## Site scoreboard

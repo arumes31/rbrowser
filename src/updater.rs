@@ -29,8 +29,8 @@ const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(8);
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_REDIRECTS: usize = 10;
-const MAX_METADATA_BYTES: u64 = 1 << 20;
-const MAX_CHECKSUMS_BYTES: u64 = 64 << 10;
+const MAX_METADATA_BYTES: usize = 1 << 20;
+const MAX_CHECKSUMS_BYTES: usize = 64 << 10;
 const MAX_ASSET_BYTES: u64 = 512 << 20;
 const STAGED_PREFIX: &str = ".rbrowser-update-";
 const STAGED_SUFFIX: &str = ".new";
@@ -248,6 +248,7 @@ fn build_client(api_base: &str, timeout: Duration) -> Result<reqwest::Client, St
         }
     });
     reqwest::Client::builder()
+        .user_agent(format!("rbrowser/{CURRENT_VERSION}"))
         .timeout(timeout)
         .redirect(policy)
         .build()
@@ -259,6 +260,22 @@ fn runtime() -> Result<tokio::runtime::Runtime, String> {
         .enable_all()
         .build()
         .map_err(|e| format!("create async runtime: {e}"))
+}
+
+/// Downloads a small file, refusing more than `limit` bytes.
+async fn fetch_small(api_base: &str, url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut resp = build_client(api_base, METADATA_TIMEOUT)?.get(url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > limit {
+            return Err("response exceeds the size limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 pub fn check_latest(api_base: &str, repo: &str, current_version: &str) -> Result<UpdateCheck, String> {
@@ -277,25 +294,7 @@ pub fn check_latest(api_base: &str, repo: &str, current_version: &str) -> Result
 
     let rt = runtime()?;
     let rel: GithubRelease = rt.block_on(async {
-        let client = build_client(api_base, METADATA_TIMEOUT)?;
-        let resp = client
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", format!("rbrowser/{current_version}"))
-            .send()
-            .await
-            .map_err(|e| format!("checking for updates: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("update check failed: HTTP {}", resp.status()));
-        }
-        let mut resp = resp;
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("reading release info: {e}"))? {
-            if body.len() as u64 + chunk.len() as u64 > MAX_METADATA_BYTES {
-                return Err("release metadata exceeds limit".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = fetch_small(api_base, url.as_str(), MAX_METADATA_BYTES).await.map_err(|e| format!("checking for updates: {e}"))?;
         serde_json::from_slice(&body).map_err(|e| format!("parsing release info: {e}"))
     })?;
 
@@ -327,15 +326,6 @@ pub fn check_latest(api_base: &str, repo: &str, current_version: &str) -> Result
         checksums_url: checksums.browser_download_url.clone(),
         size: asset.size,
     }))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 fn backup_path(target_exe: &Path) -> PathBuf {
@@ -395,23 +385,7 @@ pub fn download_and_apply_to(
     let result = (|| -> Result<(), String> {
         let rt = runtime()?;
         let checksums_text = rt.block_on(async {
-            let client = build_client(api_base, METADATA_TIMEOUT)?;
-            let mut resp = client
-                .get(&info.checksums_url)
-                .header("User-Agent", format!("rbrowser/{CURRENT_VERSION}"))
-                .send()
-                .await
-                .map_err(|e| format!("download checksums: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("checksums download failed: HTTP {}", resp.status()));
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read checksums: {e}"))? {
-                if body.len() as u64 + chunk.len() as u64 > MAX_CHECKSUMS_BYTES {
-                    return Err("checksums file exceeds limit".into());
-                }
-                body.extend_from_slice(&chunk);
-            }
+            let body = fetch_small(api_base, &info.checksums_url, MAX_CHECKSUMS_BYTES).await.map_err(|e| format!("download checksums: {e}"))?;
             String::from_utf8(body).map_err(|_| "checksums.txt is not valid UTF-8".to_string())
         })?;
         let expected_sha = parse_checksum(&checksums_text, &info.tag, ASSET_NAME)?;
@@ -420,7 +394,6 @@ pub fn download_and_apply_to(
             let client = build_client(api_base, DOWNLOAD_TIMEOUT)?;
             let mut resp = client
                 .get(&info.asset_url)
-                .header("User-Agent", format!("rbrowser/{CURRENT_VERSION}"))
                 .send()
                 .await
                 .map_err(|e| format!("download update: {e}"))?;
@@ -460,7 +433,7 @@ pub fn download_and_apply_to(
             on_progress(written, total.max(written), rate);
             file.flush().map_err(|e| format!("flush staged update: {e}"))?;
             file.sync_all().map_err(|e| format!("sync staged update: {e}"))?;
-            Ok::<String, String>(hex_lower(&hasher.finalize()))
+            Ok::<String, String>(format!("{:x}", hasher.finalize()))
         })?;
 
         if actual_sha != expected_sha {
@@ -495,8 +468,18 @@ pub fn cleanup_old_binary_at(exe_path: &Path) {
     }
 }
 
-pub fn relaunch_updated() -> Result<(), String> {
-    obscura_cdp::save_shared_profile();
+static RESTART: AtomicBool = AtomicBool::new(false);
+
+/// Asks `main` to start the new version once the window has closed.
+pub fn request_restart() {
+    RESTART.store(true, Ordering::Relaxed);
+}
+
+pub fn restart_requested() -> bool {
+    RESTART.load(Ordering::Relaxed)
+}
+
+pub fn relaunch() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("locate executable: {e}"))?;
     let mut cmd = Command::new(&exe);
     #[cfg(windows)]
@@ -512,7 +495,6 @@ pub fn relaunch_updated() -> Result<(), String> {
 pub struct UpdateManager {
     state: Arc<Mutex<UpdateState>>,
     last_info: Arc<Mutex<Option<ReleaseInfo>>>,
-    started: AtomicBool,
 }
 
 impl Default for UpdateManager {
@@ -526,7 +508,6 @@ impl UpdateManager {
         Self {
             state: Arc::new(Mutex::new(UpdateState::Idle)),
             last_info: Arc::new(Mutex::new(None)),
-            started: AtomicBool::new(false),
         }
     }
 
@@ -539,9 +520,6 @@ impl UpdateManager {
     }
 
     pub fn start_background_checks(&self, ctx: egui::Context) {
-        if self.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
         let state = self.state.clone();
         let last_info = self.last_info.clone();
         std::thread::spawn(move || {
@@ -573,7 +551,9 @@ impl UpdateManager {
 
     pub fn check_now(&self, ctx: egui::Context) {
         if let Ok(mut s) = self.state.lock() {
-            if matches!(*s, UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Verifying { .. }) {
+            // Installed and waiting for the restart: this process would offer the same version again,
+            // and installing it twice fails on the running executable's `.old` file.
+            if matches!(*s, UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Verifying { .. } | UpdateState::ReadyToRestart { .. }) {
                 return;
             }
             *s = UpdateState::Checking;
@@ -672,9 +652,7 @@ mod tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(bytes);
-        hex_lower(&hasher.finalize())
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     #[test]
@@ -802,6 +780,10 @@ mod tests {
         .unwrap();
         assert!(saw_progress);
         assert_eq!(fs::read(&target).unwrap(), new_bytes);
+        let manager = UpdateManager::new();
+        *manager.state.lock().unwrap() = UpdateState::ReadyToRestart { version: "0.2.0".into() };
+        manager.check_now(egui::Context::default());
+        assert!(matches!(manager.state(), UpdateState::ReadyToRestart { .. }), "an installed update stays offered for restart");
         assert!(backup_path(&target).exists());
         cleanup_old_binary_at(&target);
         assert!(!backup_path(&target).exists());

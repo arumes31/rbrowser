@@ -16,7 +16,7 @@ Changes apply on the next navigation (*Reload all tabs*).
 | --- | --- |
 | `content_scripts` | `matches`, `exclude_matches`, `exclude_globs`, `js`, `css`, `run_at`, `all_frames` |
 | `runtime` | `id`, `getURL`, `getManifest`, `sendMessage`, `onMessage` |
-| `storage` | `local`, `sync`, `session` (persistent per add-on): `get`, `set`, `remove`, `clear`, `onChanged` |
+| `storage` | `local`, `sync` (kept on disk, apart from each other), `session` (until rBrowser closes): `get`, `set`, `remove`, `clear`, `onChanged` |
 | `i18n` | `getMessage` (numbered and named placeholders), `getUILanguage`, `__MSG_*__` in manifests |
 | Add-on files | Served from `https://<id>.ext.rbrowser.invalid/` via `runtime.getURL` |
 | Userscripts | `@match`, `@include`, `@exclude`, `@exclude-match`, `@run-at`, `@noframes`, `GM_getValue`, `GM_setValue`, `GM_deleteValue`, `GM_listValues`, `GM_addStyle`, `GM_openInTab`, `GM_xmlhttpRequest` (plain `fetch`), `GM_info`, `GM.*`, `unsafeWindow` |

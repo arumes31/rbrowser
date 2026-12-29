@@ -39,13 +39,13 @@ pub struct Engine {
 /// Starts the engine on a random loopback port and waits until V8 is initialised, with the
 /// Chrome-like transport when the build has it.
 pub fn start(storage_dir: Option<PathBuf>) -> anyhow::Result<Engine> {
-    // RBROWSER_RUSTLS=1 lets tests compare against the rustls transport.
-    start_with(storage_dir, std::env::var_os("RBROWSER_RUSTLS").is_none())
+    start_with(storage_dir, true)
 }
 
-/// Like `start`; `chrome_network` false connects through rustls even in a `chrome-network` build.
+/// Like `start`; `chrome_network` false (or RBROWSER_RUSTLS=1) connects through rustls even in a
+/// `chrome-network` build.
 pub fn start_with(storage_dir: Option<PathBuf>, chrome_network: bool) -> anyhow::Result<Engine> {
-    let stealth = chrome_network && cfg!(feature = "chrome-network");
+    let stealth = chrome_network && cfg!(feature = "chrome-network") && std::env::var_os("RBROWSER_RUSTLS").is_none();
     let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     // SAFETY: called from main before any other thread exists; the engine reads these at startup.
     unsafe {
