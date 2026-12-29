@@ -5,6 +5,9 @@ on:
     branches: [main]
     tags:
       - "v*.*.*"
+  # Builds and tests what would be shipped, without publishing: ci.yml only builds the rustls variant.
+  pull_request:
+    paths: [.github/workflows/release.yml, .cargo/config.toml, Cargo.toml, Cargo.lock]
   workflow_dispatch:
 
 permissions:
@@ -93,6 +96,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      # windows-latest has Visual Studio 2026 only; .cargo/config.toml names 2022.
+      CMAKE_GENERATOR: Visual Studio 18 2026
       RBROWSER_VERSION: ${{ needs.version.outputs.version }}
       RBROWSER_UPDATE_REPO: ${{ github.repository }}
     steps:
@@ -117,14 +122,14 @@ jobs:
       - name: Build release binary
         shell: pwsh
         run: |
-          $env:PATH = "C:\Strawberry\c\bin;$env:PATH"
+          $env:PATH += ";C:\Strawberry\c\bin" # for nasm; last, because its CMake is too old
           cargo build --release
 
       # What is published here installs itself on every user's machine.
       - name: Test before publishing
         shell: pwsh
         run: |
-          $env:PATH = "C:\Strawberry\c\bin;$env:PATH"
+          $env:PATH += ";C:\Strawberry\c\bin" # for nasm; last, because its CMake is too old
           cargo test --release --lib --test ui_input
 
       - name: Stage exe, zip archive, and checksums.txt
@@ -151,6 +156,7 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $dist) "checksums.txt"), "$lines`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Attest build provenance
+        if: github.event_name != 'pull_request'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
@@ -168,6 +174,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [version, build-windows]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
