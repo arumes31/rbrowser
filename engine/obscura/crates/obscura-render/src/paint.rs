@@ -1077,7 +1077,13 @@ impl RenderResourceCache {
             self.raster_paints.push_back(entry);
             return Some(raster);
         }
-        let raster = Arc::new(raster_to_pixmap(&bytes, width, height)?);
+        // rbrowser: external SVG images render from the same bytes and size every time too.
+        let svg = is_svg(&bytes);
+        let raster = Arc::new(if svg {
+            render_svg(&bytes, width, height)?
+        } else {
+            raster_to_pixmap(&bytes, width, height)?
+        });
         let size = raster.data().len();
         // Cache only bytes still owned by this page's normal resource cache.
         // This excludes disabled/over-budget caches and ephemeral data URLs.
@@ -1090,7 +1096,7 @@ impl RenderResourceCache {
         let cacheable = match self.entries.get(resource_key) {
             Some(CachedResource::Bytes { bytes: current, static_raster, .. })
                 if Arc::ptr_eq(current, &bytes) => {
-                    *static_raster.get_or_init(|| static_raster_cacheable(&bytes))
+                    *static_raster.get_or_init(|| svg || static_raster_cacheable(&bytes))
                 }
             _ => false,
         };
@@ -5492,6 +5498,10 @@ fn paint_laid_dom_scrolled(
                 continue;
             }
             let layer_delta = (-left, -top);
+            // rbrowser: nested transform layers share the live-layer budget with opacity groups.
+            let Some(_live) = LiveLayer::reserve(layer_width, layer_height) else {
+                continue;
+            };
             let Some(layer) = Pixmap::new(layer_width, layer_height) else {
                 continue;
             };
@@ -5569,6 +5579,10 @@ fn paint_laid_dom_scrolled(
             if own_opacity <= 0.0 {
                 continue;
             }
+            // rbrowser: over the layer budget the group is left out instead of the browser.
+            let Some(_live) = LiveLayer::reserve(pixmap.width(), pixmap.height()) else {
+                continue;
+            };
             // Opacity is applied to the finished stacking context, never to
             // each primitive. Otherwise two opaque overlapping children at
             // opacity:.5 incorrectly become .75 alpha in their overlap.
@@ -6174,10 +6188,14 @@ fn paint_laid_dom_scrolled(
                 // the sprite, splice the referenced `<symbol>` into a local `<defs>`,
                 // and rewrite the href to a same-document `#id`. Same-document
                 // `<use href="#id">` (empty url) is untouched.
+                // rbrowser: rasterize within the image budget; CSS can size the box to gigabytes.
+                // shortcut: rendered again on every paint, cache by markup when a profile shows it.
+                let (dw, dh) = (rect.width as u32, rect.height as u32);
+                let (rw, rh) = bounded_raster_size(dw, dh);
                 if let Some(content) = render_svg_with_font_database(
                     markup.as_bytes(),
-                    rect.width as u32,
-                    rect.height as u32,
+                    rw,
+                    rh,
                     &svg_fonts,
                     true,
                 ) {
@@ -6191,14 +6209,25 @@ fn paint_laid_dom_scrolled(
                         );
                         mask = intersect_clip_masks(mask, own.as_ref());
                     }
-                    pixmap.draw_pixmap(
-                        rect.x as i32,
-                        rect.y as i32,
-                        content.as_ref(),
-                        &tiny_skia::PixmapPaint::default(),
-                        Transform::identity(),
-                        mask.as_ref(),
-                    );
+                    let bounded = (rw, rh) != (dw, dh);
+                    let paint = tiny_skia::PixmapPaint {
+                        quality: if bounded {
+                            tiny_skia::FilterQuality::Bilinear
+                        } else {
+                            tiny_skia::FilterQuality::Nearest
+                        },
+                        ..tiny_skia::PixmapPaint::default()
+                    };
+                    let (x, y) = (rect.x as i32, rect.y as i32);
+                    if bounded {
+                        let scaled = Transform::from_translate(x as f32, y as f32)
+                            .pre_scale(dw as f32 / rw as f32, dh as f32 / rh as f32);
+                        pixmap.draw_pixmap(0, 0, content.as_ref(), &paint, scaled, mask.as_ref());
+                    } else {
+                        pixmap.draw_pixmap(
+                            x, y, content.as_ref(), &paint, Transform::identity(), mask.as_ref(),
+                        );
+                    }
                 }
             }
             for child in crate::dom::rendered_descendants(tree, nid) {
@@ -9568,6 +9597,13 @@ fn raster_to_pixmap(bytes: &[u8], w: u32, h: u32) -> Option<Pixmap> {
         .ok()
         .map(|decoded| decoded.to_rgba8())
         .or_else(|| decode_avif_rgba8(bytes, 16384, None))?;
+    // rbrowser: `resize` keeps an f32 copy (16 bytes a pixel) of source width x target height, so
+    // a huge source first shrinks with `thumbnail`, which averages integers without a copy.
+    let img = if img.width() as u64 * h as u64 > MAX_IMAGE_RASTER_PIXELS / 4 {
+        image::imageops::thumbnail(&img, w.min(img.width()), h.min(img.height()))
+    } else {
+        img
+    };
     let resized = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
     let mut raw = resized.into_raw();
     for pixel in raw.chunks_exact_mut(4) {
@@ -10099,23 +10135,26 @@ fn paint_background_gradient_layers(
                         mask.intersect_path(path, FillRule::Winding, true, Transform::identity());
                     }
                 }
+                // rbrowser: only tiles on the surface; in a huge box the f32 step even stalled.
+                let visible_x = clip_rect.x.max(0.0);
+                let visible_y = clip_rect.y.max(0.0);
                 let start_x = if repeats.0 {
-                    tile_x - ((tile_x - clip_rect.x) / width as f32).ceil() * width as f32
+                    tile_x + ((visible_x - tile_x) / width as f32).floor() * width as f32
                 } else {
                     tile_x
                 };
                 let start_y = if repeats.1 {
-                    tile_y - ((tile_y - clip_rect.y) / height as f32).ceil() * height as f32
+                    tile_y + ((visible_y - tile_y) / height as f32).floor() * height as f32
                 } else {
                     tile_y
                 };
                 let end_x = if repeats.0 {
-                    clip_rect.x + clip_rect.width
+                    (clip_rect.x + clip_rect.width).min(pixmap.width() as f32)
                 } else {
                     tile_x + 0.5
                 };
                 let end_y = if repeats.1 {
-                    clip_rect.y + clip_rect.height
+                    (clip_rect.y + clip_rect.height).min(pixmap.height() as f32)
                 } else {
                     tile_y + 0.5
                 };
@@ -10293,12 +10332,23 @@ fn paint_conic_gradient_sampled(
     }
     let width = rect.width.ceil() as u32;
     let height = rect.height.ceil() as u32;
-    let Some(mut layer) = Pixmap::new(width, height) else {
+    // rbrowser: sample only the part on the paint surface; the box can be gigabytes large.
+    let origin_x = rect.x.floor() as i64;
+    let origin_y = rect.y.floor() as i64;
+    let x0 = (-origin_x).clamp(0, width as i64) as u32;
+    let x1 = (pixmap.width() as i64 - origin_x).clamp(0, width as i64) as u32;
+    let y0 = (-origin_y).clamp(0, height as i64) as u32;
+    let y1 = (pixmap.height() as i64 - origin_y).clamp(0, height as i64) as u32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let window_width = x1 - x0;
+    let Some(mut layer) = Pixmap::new(window_width, y1 - y0) else {
         return;
     };
     let normalized = normalized_stops(stops);
-    for y in 0..height {
-        for x in 0..width {
+    for y in y0..y1 {
+        for x in x0..x1 {
             let color = conic_color_at(
                 sampling_rect,
                 angle,
@@ -10307,7 +10357,8 @@ fn paint_conic_gradient_sampled(
                 rect.x + x as f32 + 0.5,
                 rect.y + y as f32 + 0.5,
             );
-            layer.pixels_mut()[(y * width + x) as usize] = premultiplied(color);
+            layer.pixels_mut()[((y - y0) * window_width + (x - x0)) as usize] =
+                premultiplied(color);
         }
     }
     let mut clip = extra_clip.cloned();
@@ -10329,8 +10380,8 @@ fn paint_conic_gradient_sampled(
         }
     }
     pixmap.draw_pixmap(
-        rect.x.floor() as i32,
-        rect.y.floor() as i32,
+        (origin_x + x0 as i64) as i32,
+        (origin_y + y0 as i64) as i32,
         layer.as_ref(),
         &tiny_skia::PixmapPaint::default(),
         Transform::identity(),
@@ -12148,19 +12199,22 @@ fn paint_image(
     // CSS sizes the destination; rasterize within the budget and scale the
     // result up on draw when the destination is larger.
     let (rw, rh) = bounded_raster_size(dw, dh);
-    let content = if svg {
-        render_svg(&bytes, rw, rh).map(Arc::new)
-    } else if !src.starts_with("data:") {
+    let render = |bytes: &[u8]| {
+        if svg { render_svg(bytes, rw, rh) } else { raster_to_pixmap(bytes, rw, rh) }.map(Arc::new)
+    };
+    let content = if !src.starts_with("data:") {
         let key = resolved.map(|url| match profile {
             Some(profile) => image_resource_key(&url, profile),
             None => network_resource_url(&url),
         });
         match key {
             Some(key) => cache.raster_paint(&key, bytes, rw, rh),
-            None => raster_to_pixmap(&bytes, rw, rh).map(Arc::new),
+            None => render(&bytes),
         }
     } else {
-        raster_to_pixmap(&bytes, rw, rh).map(Arc::new)
+        // shortcut: `data:` images are decoded on every paint, cache them by content hash when a
+        // profile shows it.
+        render(&bytes)
     };
     let Some(content) = content else { return false };
 
@@ -12696,6 +12750,35 @@ fn surface_mask(width: u32, height: u32) -> Option<tiny_skia::Mask> {
     }
 }
 
+/// rbrowser: nested opacity, mask and transform groups each hold a surface until their content
+/// is painted, so a few hundred nested elements could take all memory and abort the process.
+/// shortcut: groups above 512 MiB of live layers are not painted, paint such groups in tiles when
+/// a real page nests that deep.
+struct LiveLayer(u64);
+
+const MAX_LIVE_LAYER_BYTES: u64 = 512 * 1024 * 1024;
+
+thread_local! {
+    static LIVE_LAYER_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl LiveLayer {
+    fn reserve(width: u32, height: u32) -> Option<Self> {
+        let bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(4);
+        let live = LIVE_LAYER_BYTES.get().saturating_add(bytes);
+        (live <= MAX_LIVE_LAYER_BYTES).then(|| {
+            LIVE_LAYER_BYTES.set(live);
+            Self(bytes)
+        })
+    }
+}
+
+impl Drop for LiveLayer {
+    fn drop(&mut self) {
+        LIVE_LAYER_BYTES.set(LIVE_LAYER_BYTES.get() - self.0);
+    }
+}
+
 fn surface_pixmap(width: u32, height: u32) -> Option<Pixmap> {
     let size = tiny_skia::IntSize::from_wh(width, height)?;
     match zeroed_surface_buffer(width as usize * height as usize * 4) {
@@ -13118,6 +13201,7 @@ fn serialize_svg_node(
     let mut has_xmlns = false;
     let mut source_style: Option<String> = None;
     if let Some(attrs) = node.attrs() {
+        let mut written = std::collections::HashSet::new();
         for attr in attrs {
             // Emit the local name only, dropping any prefix (`xlink:href` ->
             // `href`): resvg reads both, and a bare local avoids needing an
@@ -13129,7 +13213,13 @@ fn serialize_svg_node(
             // so one irrelevant attribute makes usvg reject the entire logo.
             // Namespace-aware attributes arrive with a clean local name;
             // discard only literal, unbound colon names from the HTML parser.
-            if aname.contains(':') {
+            // rbrowser: the same goes for every other name XML does not allow (`@click`, `[x]`)
+            // and for a name written twice; an unprefixed `href` wins over `xlink:href`.
+            let xml_name = aname.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && aname.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+            let shadowed = !attr.name.ns.is_empty()
+                && attrs.iter().any(|other| other.name.ns.is_empty() && other.name.local == attr.name.local);
+            if !xml_name || shadowed || !written.insert(aname) {
                 continue;
             }
             if aname == "xmlns" {
@@ -13444,6 +13534,8 @@ fn svg_escape_attr(s: &str, buf: &mut String) {
             '&' => buf.push_str("&amp;"),
             '<' => buf.push_str("&lt;"),
             '"' => buf.push_str("&quot;"),
+            // rbrowser: sprite and colour injection look for the first `>` of the root tag.
+            '>' => buf.push_str("&gt;"),
             _ => buf.push(c),
         }
     }
@@ -23871,5 +23963,63 @@ mod tests {
         assert!(p_out.red() > 240 && p_out.green() > 240 && p_out.blue() > 240, "expected white at (62,62), got {p_out:?}");
         let p_hidden = pixmap.pixel(10, 110).expect("10,110");
         assert!(p_hidden.red() > 240 && p_hidden.green() > 240 && p_hidden.blue() > 240, "opacity:0 ::after must stay hidden, got {p_hidden:?}");
+    }
+
+    #[test]
+    fn huge_inline_svg_and_gradient_boxes_paint_only_what_shows() {
+        let at = |body: &str, x, y| {
+            let tree = parse_html(&format!(r#"<html><body style="margin:0;background:white">{body}</body></html>"#));
+            let pixel = paint_dom(&tree, (64.0, 64.0), None).expect("paint").pixel(x, y).unwrap();
+            (pixel.red(), pixel.green(), pixel.blue())
+        };
+        assert_eq!(at(r#"<svg style="display:block;width:200000px;height:200000px" viewBox="0 0 1 1"><rect width="1" height="1" fill="red"/></svg>"#, 10, 10), (255, 0, 0));
+        assert_eq!(at(r#"<div style="width:200000px;height:200000px;background:conic-gradient(red, red)"></div>"#, 10, 10), (255, 0, 0));
+        // One pixel tiles: the f32 step stopped advancing at 2^24 and the paint never ended.
+        let tiles = r#"<div style="width:40000000px;height:20px;background:linear-gradient(red, red) 0 0 / 1px 10px repeat-x"></div>"#;
+        assert_eq!(at(tiles, 63, 5), (255, 0, 0));
+        assert_eq!(at(tiles, 63, 15), (255, 255, 255));
+    }
+
+    #[test]
+    fn huge_raster_sources_shrink_without_the_float_copy() {
+        let image = image::RgbaImage::from_pixel(4200, 4200, image::Rgba([10, 200, 30, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        // Also a target that is taller than the source.
+        for (w, h) in [(5, 4100), (7, 4300)] {
+            let raster = raster_to_pixmap(bytes.get_ref(), w, h).unwrap();
+            assert!(raster.pixels().iter().all(|p| (p.red(), p.green(), p.blue(), p.alpha()) == (10, 200, 30, 255)));
+        }
+    }
+
+    #[test]
+    fn live_layers_are_budgeted_and_released() {
+        let held: Vec<_> = (0..8).map(|_| LiveLayer::reserve(4096, 4096).unwrap()).collect();
+        assert!(LiveLayer::reserve(1, 1).is_none());
+        drop(held);
+        assert!(LiveLayer::reserve(1, 1).is_some());
+        assert_eq!(LIVE_LAYER_BYTES.get(), 0);
+    }
+
+    #[test]
+    fn inline_svg_with_framework_attributes_still_paints() {
+        let tree = parse_html(
+            r##"<html><body style="margin:0"><svg width="20" height="20" @click="go" [x]="1" 1a="b" title="a>b"><defs><rect id="r" width="20" height="20" fill="red"/></defs><use xlink:href="#r" href="#r"/></svg></body></html>"##,
+        );
+        let pixel = paint_dom(&tree, (32.0, 32.0), None).expect("paint").pixel(10, 10).unwrap();
+        assert_eq!((pixel.red(), pixel.green(), pixel.blue()), (255, 0, 0));
+        let mut escaped = String::new();
+        svg_escape_attr("a>b", &mut escaped);
+        assert_eq!(escaped, "a&gt;b");
+    }
+
+    #[test]
+    fn external_svg_rasters_are_cached() {
+        let mut cache = RenderResourceCache::default();
+        let url = "https://example.test/a.svg";
+        let bytes: Arc<[u8]> = Arc::from(&br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#[..]);
+        cache.seed_shared(url.to_owned(), Arc::clone(&bytes));
+        let first = cache.raster_paint(url, Arc::clone(&bytes), 4, 4).unwrap();
+        assert!(Arc::ptr_eq(&first, &cache.raster_paint(url, bytes, 4, 4).unwrap()));
     }
 }
