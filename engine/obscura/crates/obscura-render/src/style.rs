@@ -516,11 +516,22 @@ pub(crate) fn split_declarations(css: &str) -> impl Iterator<Item = &str> {
         while i < bytes.len() {
             let c = bytes[i];
             i += 1;
+            // rbrowser: an escaped quote does not end the string (`content:"\";"`).
+            if c == b'\\' {
+                i += 1;
+                continue;
+            }
             if let Some(q) = in_quote {
                 if c == q {
                     in_quote = None;
                 }
                 continue;
+            }
+            if c == b'(' {
+                if let Some(end) = skip_unquoted_url(bytes, i - 1) {
+                    i = end;
+                    continue;
+                }
             }
             match c {
                 b'\'' | b'"' => in_quote = Some(c),
@@ -542,6 +553,21 @@ pub(crate) fn split_declarations(css: &str) -> impl Iterator<Item = &str> {
         done = true;
         Some(&css[start..])
     })
+}
+
+/// rbrowser: for the `(` at `open`, the index after the `)` of an unquoted `url(...)`, whose
+/// quotes and braces are plain text. None for every other parenthesis.
+pub(crate) fn skip_unquoted_url(bytes: &[u8], open: usize) -> Option<usize> {
+    let url = bytes[..open].last_chunk::<3>().is_some_and(|name| name.eq_ignore_ascii_case(b"url"));
+    let quoted = matches!(bytes.get(open + 1), Some(b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'));
+    if !url || quoted {
+        return None;
+    }
+    let mut i = open + 1;
+    while i < bytes.len() && bytes[i] != b')' {
+        i += if bytes[i] == b'\\' { 2 } else { 1 };
+    }
+    Some((i + 1).min(bytes.len()))
 }
 
 /// rbrowser: `NaNpx`, `inf%` and similar are idents in CSS, so the declaration is invalid and
@@ -1325,19 +1351,14 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             // An empty value is invalid (for example an unresolved `var()`),
             // so leave the prior cascade winner untouched in that case.
             if !value.trim().is_empty() {
-                style.background_color = None;
                 set_background_gradients(style, value);
-                if style.background_gradient.is_none()
-                    && style.background_radial_gradient.is_none()
-                    && style.background_conic_gradient.is_none()
-                {
-                    style.background_color = parse_color_for_scheme(value, style.color_scheme_dark);
-                }
+                style.background_color =
+                    background_shorthand_color(value, style.color_scheme_dark);
                 style.background_image = parse_url(value);
                 style.background_size = None;
                 style.background_size_expression = background_size_expression(value);
                 style.background_size_fit = parse_background_size_fit(value);
-                style.background_position = crate::BackgroundPosition::default();
+                style.background_position = background_shorthand_position(value);
                 style.background_repeat = parse_image_repeat(value);
                 style.background_origin = crate::BackgroundOrigin::default();
                 style.background_clip = crate::BackgroundClip::default();
@@ -1477,7 +1498,8 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         // Text alignment is inherited and applies to inline line boxes. It is
         // deliberately separate from flex/grid `align-items`, which positions
         // child boxes rather than text inside them.
-        "text-align" => match value {
+        // rbrowser: keywords are ASCII case-insensitive.
+        "text-align" => match value.trim().to_ascii_lowercase().as_str() {
             "right" | "end" => {
                 style.text_align = Some(taffy::AlignItems::FLEX_END);
                 style.legacy_center = false;
@@ -1555,14 +1577,16 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 style.flex_wrap = Some(wrap);
             }
         }
-        "flex-direction" => match value {
+        // rbrowser: keywords are ASCII case-insensitive.
+        "flex-direction" => match value.trim().to_ascii_lowercase().as_str() {
             "row" => style.flex_direction = Some(taffy::FlexDirection::Row),
             "row-reverse" => style.flex_direction = Some(taffy::FlexDirection::RowReverse),
             "column" => style.flex_direction = Some(taffy::FlexDirection::Column),
             "column-reverse" => style.flex_direction = Some(taffy::FlexDirection::ColumnReverse),
             _ => {}
         },
-        "flex-wrap" => match value {
+        // rbrowser: keywords are ASCII case-insensitive.
+        "flex-wrap" => match value.trim().to_ascii_lowercase().as_str() {
             "wrap" => style.flex_wrap = Some(taffy::FlexWrap::Wrap),
             "nowrap" => style.flex_wrap = Some(taffy::FlexWrap::NoWrap),
             "wrap-reverse" => style.flex_wrap = Some(taffy::FlexWrap::WrapReverse),
@@ -1585,7 +1609,8 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "flex-basis" => set_flex_basis(style, value),
         "flex" => parse_flex_shorthand(style, value),
-        "position" => match value {
+        // rbrowser: keywords are ASCII case-insensitive.
+        "position" => match value.trim().to_ascii_lowercase().as_str() {
             "absolute" => {
                 style.position = Some(taffy::Position::Absolute);
                 style.position_fixed = false;
@@ -1613,7 +1638,8 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             }
             _ => {}
         },
-        "float" => match value {
+        // rbrowser: keywords are ASCII case-insensitive.
+        "float" => match value.trim().to_ascii_lowercase().as_str() {
             "left" => style.float = Some(crate::Float::Left),
             "right" => style.float = Some(crate::Float::Right),
             "none" => style.float = None,
@@ -1716,11 +1742,32 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
                 0
             };
         }
-        "visibility" => style.visibility_hidden = Some(value.eq_ignore_ascii_case("hidden")),
-        "pointer-events" => {
-            style.pointer_events_none = Some(value.eq_ignore_ascii_case("none"));
+        // rbrowser: `inherit` and `unset` leave these inherited properties to the top-down pass.
+        "visibility" => {
+            style.visibility_hidden = match value.trim().to_ascii_lowercase().as_str() {
+                // shortcut: `collapse` hides but keeps the space, also for table rows.
+                "hidden" | "collapse" => Some(true),
+                "visible" | "initial" => Some(false),
+                "inherit" | "unset" | "revert" | "revert-layer" => None,
+                _ => style.visibility_hidden,
+            };
         }
-        "opacity" => style.opacity = value.trim().parse::<f32>().ok().filter(|v| v.is_finite()),
+        "pointer-events" => {
+            style.pointer_events_none = (!is_inherit_keyword(value))
+                .then(|| value.trim().eq_ignore_ascii_case("none"));
+        }
+        // rbrowser: percentages are valid, and an invalid value keeps the earlier declaration.
+        "opacity" => {
+            let value = value.trim();
+            let css_wide = ["initial", "inherit", "unset", "revert", "revert-layer"]
+                .iter()
+                .any(|keyword| value.eq_ignore_ascii_case(keyword));
+            if css_wide {
+                style.opacity = None;
+            } else if let Some(opacity) = parse_opacity(value) {
+                style.opacity = Some(opacity);
+            }
+        }
         "animation" => apply_animation_shorthand(style, value),
         "animation-name" => {
             let first = split_top_level(value, ',')
@@ -1858,9 +1905,10 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
             };
         }
         "list-style-type" => {
-            style.list_style =
-                Some(list_style_keyword(value.trim()).unwrap_or(crate::ListStyle::Disc));
+            style.list_style = (!is_inherit_keyword(value))
+                .then(|| list_style_keyword(value.trim()).unwrap_or(crate::ListStyle::Disc));
         }
+        "list-style" if is_inherit_keyword(value) => style.list_style = None,
         "list-style" => {
             // Shorthand: type | position | image in any order. We only track
             // the type keyword (and `none`, which suppresses the marker, the
@@ -1977,15 +2025,17 @@ fn apply_value(style: &mut LayoutStyle, name: &str, value: &str) {
         }
         "font-style" => {
             let v = value.trim().to_ascii_lowercase();
-            style.font_style_italic = Some(v.starts_with("italic") || v.starts_with("oblique"));
+            style.font_style_italic = (!is_inherit_keyword(&v))
+                .then(|| v.starts_with("italic") || v.starts_with("oblique"));
         }
         "text-transform" => {
-            style.text_transform = Some(match value.trim().to_ascii_lowercase().as_str() {
-                "uppercase" => crate::TextTransform::Uppercase,
-                "lowercase" => crate::TextTransform::Lowercase,
-                "capitalize" => crate::TextTransform::Capitalize,
-                _ => crate::TextTransform::None,
-            });
+            style.text_transform = match value.trim().to_ascii_lowercase().as_str() {
+                "uppercase" => Some(crate::TextTransform::Uppercase),
+                "lowercase" => Some(crate::TextTransform::Lowercase),
+                "capitalize" => Some(crate::TextTransform::Capitalize),
+                "inherit" | "unset" => None,
+                _ => Some(crate::TextTransform::None),
+            };
         }
         "text-decoration" | "text-decoration-line" => {
             let toks: Vec<String> = value
@@ -2187,7 +2237,11 @@ fn webkit_line_clamp_value(value: &str) -> Option<Option<u32>> {
 pub fn supports_declaration(name: &str, value: &str) -> bool {
     let name = name.trim().to_ascii_lowercase();
     let value = value.trim();
-    if value.is_empty() || has_invalid_supports_value_syntax(value) {
+    // rbrowser: the value parsers behind this recurse per nesting level.
+    if value.is_empty()
+        || !css_math_nesting_is_safe(value)
+        || has_invalid_supports_value_syntax(value)
+    {
         return false;
     }
     let variable_syntax = supports_variable_substitution_syntax(value);
@@ -3229,7 +3283,7 @@ fn supports_conservative_known_value(name: &str, value: &str) -> bool {
         }
         "flex" => supports_flex_value(value),
         "order" => value.trim().parse::<i32>().is_ok(),
-        "opacity" => finite_number(value),
+        "opacity" => parse_opacity(value).is_some(),
         "z-index" => lower == "auto" || value.trim().parse::<i32>().is_ok(),
         "clear" => matches!(
             lower.as_str(),
@@ -3549,13 +3603,17 @@ impl AnimationCalcParser<'_> {
     }
 
     fn unary(&mut self) -> Option<AnimationCalcValue> {
-        if self.consume(b'+') {
-            self.unary()
-        } else if self.consume(b'-') {
-            Some(self.unary()?.negated())
-        } else {
-            self.primary()
+        // rbrowser: a loop, because a run of signs recursed once per sign.
+        let mut negative = false;
+        loop {
+            if self.consume(b'-') {
+                negative = !negative;
+            } else if !self.consume(b'+') {
+                break;
+            }
         }
+        let value = self.primary()?;
+        Some(if negative { value.negated() } else { value })
     }
 
     fn primary(&mut self) -> Option<AnimationCalcValue> {
@@ -3603,6 +3661,9 @@ impl AnimationCalcParser<'_> {
 
 pub(crate) fn parse_animation_time_ms(value: &str) -> Option<f32> {
     let normalized = value.trim().to_ascii_lowercase();
+    if !css_math_nesting_is_safe(&normalized) {
+        return None;
+    }
     let is_calc = normalized.starts_with("calc(") && normalized.ends_with(')');
     if !is_calc
         && normalized
@@ -3750,6 +3811,10 @@ fn parse_transform(style: &mut LayoutStyle, value: &str) {
 fn parse_transform_length(value: &str) -> Option<crate::TransformLength> {
     let value = value.trim();
     if value.contains('(') {
+        // rbrowser: `var()` fallbacks recurse per nesting level.
+        if !css_math_nesting_is_safe(value) {
+            return None;
+        }
         let functions = transform_functions(value);
         if functions.len() != 1 {
             return None;
@@ -4406,6 +4471,11 @@ fn expand_track_token(
     calc_expressions: &mut Vec<std::sync::Arc<GridCalcExpression>>,
     line: &mut i16,
 ) {
+    // rbrowser: repeats multiply, so an explicit grid ends at 1000 tracks; `line` stays in i16.
+    // shortcut: later tracks are ignored, raise the cap when a real page needs a larger grid.
+    if tracks.len() >= 1000 || names.len() >= 10_000 {
+        return;
+    }
     let t = tok.trim();
     if t.starts_with('[') {
         let inner = t.trim_start_matches('[').trim_end_matches(']');
@@ -4442,7 +4512,10 @@ fn expand_track_token(
             }
             let count = cnt.trim().parse::<usize>().unwrap_or(1).min(1000);
             for _ in 0..count {
-                for st in &subtoks {
+                // rbrowser: `repeat()` inside `repeat()` is invalid and grew exponentially.
+                for st in subtoks.iter().filter(|st| {
+                    !st.trim_start().get(..7).is_some_and(|name| name.eq_ignore_ascii_case("repeat("))
+                }) {
                     expand_track_token(st, tracks, names, calc_expressions, line);
                 }
             }
@@ -5245,11 +5318,12 @@ fn parse_grid_placement(value: &str) -> taffy::GridPlacement {
     let lower = value.to_ascii_lowercase();
     if let Some(span) = lower.strip_prefix("span").map(str::trim) {
         if let Ok(span) = span.parse::<u16>() {
-            return taffy::style_helpers::span(span);
+            // rbrowser: taffy allocates every line up to the placed one, so far lines clamp.
+            return taffy::style_helpers::span(span.min(1000));
         }
     }
     if let Ok(line) = value.parse::<i16>() {
-        return taffy::style_helpers::line(line);
+        return taffy::style_helpers::line(line.clamp(-1000, 1000));
     }
     taffy::GridPlacement::Auto
 }
@@ -5263,6 +5337,10 @@ pub(crate) fn parse_color(value: &str) -> Option<[u8; 4]> {
 
 fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
     let raw = value.trim();
+    // rbrowser: light-dark(), color-mix() and var() recurse per nesting level.
+    if raw.len() > MAX_CSS_MATH_NESTING && !css_math_nesting_is_safe(raw) {
+        return None;
+    }
     // CSS Color 5 `light-dark(light, dark)` selects by the used color scheme.
     // Obscura currently exposes the default/light scheme, so return the first
     // branch. Both branches still have to be complete valid colors: accepting
@@ -5326,7 +5404,8 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
             let b = c(parts[2])?;
             let a = parts
                 .get(3)
-                .and_then(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
+                // rbrowser: the alpha may be a percentage (`rgb(0 0 0 / 50%)`).
+                .and_then(|s| parse_opacity(s))
                 .map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8)
                 .unwrap_or(255);
             return Some([r, g, b, a]);
@@ -5484,6 +5563,10 @@ fn parse_color_for_scheme(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
 
     let v = value.split_whitespace().next()?.to_ascii_lowercase();
     if let Some(h) = v.strip_prefix('#') {
+        // rbrowser: the byte slices below panic inside a multi-byte character.
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let (r, g, b, a) = match h.len() {
             3 => (
                 u8::from_str_radix(&h[0..1].repeat(2), 16).ok()?,
@@ -5666,6 +5749,17 @@ fn named_color(v: &str) -> Option<[u8; 4]> {
 /// Reject trailing tokens and unbalanced functions before a `light-dark()`
 /// branch reaches the intentionally permissive legacy color parser. Nested
 /// color functions and their internal whitespace remain valid.
+fn is_inherit_keyword(value: &str) -> bool {
+    let value = value.trim();
+    value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset")
+}
+
+fn parse_opacity(value: &str) -> Option<f32> {
+    let value = value.trim();
+    let (number, scale) = value.strip_suffix('%').map_or((value, 1.0), |number| (number, 0.01));
+    number.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v * scale)
+}
+
 fn is_complete_color_token(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() {
@@ -6698,7 +6792,8 @@ pub(crate) fn resolve_contextual_length(
         vh,
         percent_base,
     };
-    resolve_contextual(value, &context)
+    // rbrowser: NaN or infinity from a hostile calc() must not reach layout or paint sizes.
+    resolve_contextual(value, &context).filter(|length| length.is_finite())
 }
 
 /// Return the percentage factor of a functional length whose value is purely
@@ -6740,7 +6835,14 @@ struct LengthContext {
 // hostile declaration from exhausting the native stack before it is rejected.
 const MAX_CSS_MATH_NESTING: usize = 64;
 
-fn css_math_nesting_is_safe(value: &str) -> bool {
+/// rbrowser: glyph rasters grow with the square of the font size.
+/// shortcut: sizes above 4096px are drawn at 4096px, raise it when glyphs are clipped to the
+/// surface before they are rasterized.
+pub(crate) fn bounded_font_size(size: Option<f32>) -> Option<f32> {
+    size.filter(|size| size.is_finite()).map(|size| size.min(4096.0))
+}
+
+pub(crate) fn css_math_nesting_is_safe(value: &str) -> bool {
     let mut depth = 0usize;
     for character in value.chars() {
         match character {
@@ -8180,14 +8282,13 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
     let mut angle = 180.0f32; // default: to bottom
     let first = parts[0].trim().to_ascii_lowercase();
     let mut stop_start = 0;
-    if first.ends_with("deg") {
-        if let Some(a) = first.trim_end_matches("deg").trim().parse::<f32>().ok().filter(|a| a.is_finite()) {
-            angle = if legacy_webkit_angle {
-                (90.0 - a).rem_euclid(360.0)
-            } else {
-                a.rem_euclid(360.0)
-            };
-        }
+    // rbrowser: every CSS angle unit, not only `deg`.
+    if let Some(a) = parse_css_angle(&first) {
+        angle = if legacy_webkit_angle {
+            (90.0 - a).rem_euclid(360.0)
+        } else {
+            a.rem_euclid(360.0)
+        };
         stop_start = 1;
     } else if first.starts_with("to ") {
         angle = match first.as_str() {
@@ -8201,8 +8302,6 @@ fn parse_linear_gradient(value: &str, dark_scheme: bool) -> Option<ParsedLinearG
             "to top left" | "to left top" => 315.0,
             _ => 180.0,
         };
-        stop_start = 1;
-    } else if first.starts_with("turn") || first.ends_with("turn") {
         stop_start = 1;
     }
     let mut stops: Vec<([u8; 4], Option<f32>)> = Vec::new();
@@ -8799,9 +8898,9 @@ fn parse_background_size(value: &str) -> Option<(f32, f32)> {
 
 fn parse_background_size_fit(value: &str) -> Option<crate::ObjectFit> {
     let size = value.rsplit_once('/').map_or(value, |(_, size)| size);
-    if size.split_whitespace().any(|token| token == "cover") {
+    if size.split_whitespace().any(|token| token.eq_ignore_ascii_case("cover")) {
         Some(crate::ObjectFit::Cover)
-    } else if size.split_whitespace().any(|token| token == "contain") {
+    } else if size.split_whitespace().any(|token| token.eq_ignore_ascii_case("contain")) {
         Some(crate::ObjectFit::Contain)
     } else {
         None
@@ -8876,6 +8975,48 @@ fn parse_background_box_shorthand(
     }
 }
 
+/// rbrowser: the colour of a `background` shorthand. It belongs to the last layer and may stand
+/// anywhere in it, also below a gradient or image.
+fn background_shorthand_color(value: &str, dark_scheme: bool) -> Option<[u8; 4]> {
+    let last_layer = split_top_level(value, ',').pop()?;
+    split_ws_paren(last_layer)
+        .into_iter()
+        .filter(|token| {
+            let token = token.to_ascii_lowercase();
+            !token.contains("url(") && !token.contains("gradient(")
+        })
+        .find_map(|token| parse_color_for_scheme(token, dark_scheme))
+}
+
+/// rbrowser: the position tokens of a `background` shorthand, read from the layer that holds the
+/// painted `url()`, else from the first one.
+fn background_shorthand_position(value: &str) -> crate::BackgroundPosition {
+    let layers = split_top_level(value, ',');
+    let layer = layers
+        .iter()
+        .find(|layer| layer.to_ascii_lowercase().contains("url("))
+        .unwrap_or(&layers[0]);
+    let mut position = Vec::new();
+    for token in split_ws_paren(layer) {
+        // shortcut: `calc()` positions are skipped, add them when BackgroundPositionAxis can hold
+        // an expression.
+        if token.contains('(') {
+            continue;
+        }
+        let (before_size, size) = token.split_once('/').map_or((token, None), |(a, b)| (a, Some(b)));
+        let keyword = ["left", "right", "top", "bottom", "center"]
+            .iter()
+            .any(|keyword| before_size.eq_ignore_ascii_case(keyword));
+        if keyword || px_value(before_size).is_some() {
+            position.push(before_size);
+        }
+        if size.is_some() {
+            break;
+        }
+    }
+    parse_background_position(&position.join(" "))
+}
+
 fn background_size_expression(value: &str) -> Option<String> {
     let (_, size) = value.rsplit_once('/')?;
     let mut depth = 0i32;
@@ -8909,8 +9050,9 @@ fn parse_background_position(value: &str) -> crate::BackgroundPosition {
         .into_iter()
         .next()
         .unwrap_or(value)
-        .trim();
-    let tokens = split_ws_paren(first_layer);
+        .trim()
+        .to_ascii_lowercase();
+    let tokens = split_ws_paren(&first_layer);
     let center = BackgroundPositionAxis::percentage(0.5);
     let start = BackgroundPositionAxis::percentage(0.0);
     let end = BackgroundPositionAxis::percentage(1.0);
@@ -10972,7 +11114,8 @@ mod tests {
         assert_eq!(s.background_size, None);
         assert_eq!(s.background_size_expression, None);
         assert_eq!(s.background_size_fit, None);
-        assert_eq!(s.background_position, crate::BackgroundPosition::default());
+        // rbrowser: the `0` is a position: x is zero and the omitted y is the centre.
+        assert_eq!(s.background_position, parse_background_position("0"));
         assert_eq!(s.background_origin, crate::BackgroundOrigin::PaddingBox);
         assert_eq!(s.background_clip, crate::BackgroundClip::BorderBox);
         assert!(!s.background_clip_text);
@@ -11607,4 +11750,79 @@ mod tests {
         ));
     }
 
+
+    #[test]
+    fn grid_tracks_and_lines_are_bounded() {
+        let (tracks, names, _) =
+            parse_track_list_named("repeat(1000, repeat(1000, 1px)) repeat(1000, 1px 1px) [end]");
+        assert_eq!((tracks.len(), names.len()), (1000, 0));
+        let (tracks, names, _) = parse_track_list_named("[a] repeat(2, 1px [b] 2px) [end]");
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(names.last(), Some(&("end".to_string(), 5)));
+        assert_eq!(parse_grid_placement("30000"), taffy::style_helpers::line(1000));
+        assert_eq!(parse_grid_placement("span 60000"), taffy::style_helpers::span(1000));
+    }
+
+    #[test]
+    fn hostile_values_neither_panic_nor_overflow_the_stack() {
+        assert_eq!(parse_color("#1é"), None);
+        assert_eq!(parse_color("#+1+2+3"), None);
+        let nest = |open: &str| format!("{}red{}", open.repeat(50_000), ")".repeat(50_000));
+        assert_eq!(parse_color(&nest("var(--x,")), None);
+        assert_eq!(parse_color("var(--x, var(--y, red))"), Some([255, 0, 0, 255]));
+        assert!(!supports_declaration("color", &nest("var(--x,")));
+        assert!(parse_transform_length(&nest("var(--x,")).is_none());
+        assert_eq!(parse_animation_time_ms(&format!("calc({}1s)", "- ".repeat(50_000))), Some(1000.0));
+        assert_eq!(parse_animation_time_ms(&format!("calc({}1s{})", "(".repeat(50_000), ")".repeat(50_000))), None);
+        assert_eq!(resolve_contextual_length("calc(1e30px * 1e30)", 16.0, 16.0, 1.0, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn background_shorthand_reads_position_and_colour_of_any_order() {
+        let style = |css: &str| compute_style("div", Some(css));
+        let at = |css: &str| style(&format!("background-position:{css}")).background_position;
+        for (shorthand, position) in [
+            ("url(a.png) no-repeat right 10px top 5px #fff", "right 10px top 5px"),
+            ("#FFF url(a.png) CENTER/cover", "center"),
+            ("linear-gradient(red, blue), url(a.png) -24px 50% / 10px no-repeat", "-24px 50%"),
+        ] {
+            assert_eq!(style(&format!("background:{shorthand}")).background_position, at(position), "{shorthand}");
+        }
+        assert_eq!(style("background:url(a.png)").background_position, crate::BackgroundPosition::default());
+        for shorthand in ["url(red.png) no-repeat red", "linear-gradient(blue, lime), red", "url(a.png) center / cover rgb(255 0 0 / 100%)"] {
+            assert_eq!(style(&format!("background:{shorthand}")).background_color, Some([255, 0, 0, 255]), "{shorthand}");
+        }
+        assert_eq!(style("background:linear-gradient(red, blue)").background_color, None);
+    }
+
+    #[test]
+    fn inherit_units_percentages_and_keyword_case() {
+        let style = |css: &str| compute_style("ul", Some(css));
+        let inherited = style("visibility:hidden;visibility:inherit;pointer-events:none;pointer-events:unset;\
+            font-style:italic;font-style:inherit;text-transform:uppercase;text-transform:inherit;list-style-type:inherit");
+        assert_eq!(inherited.visibility_hidden, None);
+        assert_eq!(inherited.pointer_events_none, None);
+        assert_eq!(inherited.font_style_italic, None);
+        assert_eq!(inherited.text_transform, None);
+        assert_eq!(inherited.list_style, None);
+        assert_eq!(style("visibility:collapse").visibility_hidden, Some(true));
+
+        assert_eq!(style("opacity:.3;opacity:nope").opacity, Some(0.3));
+        assert_eq!(style("opacity:50%").opacity, Some(0.5));
+        assert!(supports_declaration("opacity", "50%"));
+        assert_eq!(parse_color("rgb(1 2 3 / 50%)"), Some([1, 2, 3, 128]));
+
+        for angle in ["90deg", "0.25turn", "100grad", "1.5707964rad"] {
+            let gradient = parse_linear_gradient(&format!("linear-gradient({angle}, red, blue)"), false).unwrap();
+            assert!((gradient.angle - 90.0).abs() < 0.01, "{angle}: {}", gradient.angle);
+        }
+
+        let upper = style("text-align:CENTER;flex-direction:Column;flex-wrap:WRAP;position:Fixed;float:LEFT;background-size:Cover");
+        assert_eq!(upper.text_align, Some(taffy::AlignItems::CENTER));
+        assert_eq!(upper.flex_direction, Some(taffy::FlexDirection::Column));
+        assert_eq!(upper.flex_wrap, Some(taffy::FlexWrap::Wrap));
+        assert!(upper.position_fixed);
+        assert_eq!(upper.float, Some(crate::Float::Left));
+        assert_eq!(upper.background_size_fit, Some(crate::ObjectFit::Cover));
+    }
 }
