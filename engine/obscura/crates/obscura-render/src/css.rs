@@ -2646,9 +2646,27 @@ struct LayerOrder(Vec<u32>);
 struct LayerRegistry {
     named: HashMap<(Vec<u32>, String), LayerOrder>,
     next_child: HashMap<Vec<u32>, u32>,
+    /// rbrowser: bytes of flattened rules so far. Every selector of a list gets its own copy of
+    /// the declarations, and nesting multiplies the lists, so a small sheet could fill memory.
+    expanded_bytes: usize,
 }
 
+const MAX_EXPANDED_RULE_BYTES: usize = 256 * 1024 * 1024;
+/// rbrowser: `&` in nested rules can double the selector at every level.
+const MAX_NESTED_SELECTOR_BYTES: usize = 64 * 1024;
+/// rbrowser: the parser recurses once per nested block; deeper blocks are read as empty.
+const MAX_BLOCK_NESTING: usize = 64;
+
 impl LayerRegistry {
+    fn reserve_expanded(&mut self, bytes: usize) -> bool {
+        let total = self.expanded_bytes.saturating_add(bytes);
+        let fits = total <= MAX_EXPANDED_RULE_BYTES;
+        if fits {
+            self.expanded_bytes = total;
+        }
+        fits
+    }
+
     fn allocate(&mut self, parent: &[u32]) -> LayerOrder {
         let next = self.next_child.entry(parent.to_vec()).or_default();
         let order = *next;
@@ -3701,8 +3719,15 @@ fn top_level_rule_boundaries(css: &str) -> Vec<usize> {
             b'"' | b'\'' => {
                 let quote = bytes[i];
                 i += 1;
-                while i < bytes.len() && bytes[i] != quote {
+                while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
                     i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\\' => i += 1,
+            b'(' => {
+                if let Some(end) = crate::style::skip_unquoted_url(bytes, i) {
+                    i = end;
+                    continue;
                 }
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
@@ -7298,12 +7323,27 @@ pub(crate) fn substitute_var_value(
     props: &HashMap<String, String>,
     depth: u8,
 ) -> Option<String> {
+    // rbrowser: nested custom properties that repeat each other expand exponentially, so one
+    // value may grow to 2 MiB (Chromium's limit) and is invalid beyond that.
+    substitute_var_value_within(input, props, depth, &mut (2 * 1024 * 1024))
+}
+
+fn substitute_var_value_within(
+    input: &str,
+    props: &HashMap<String, String>,
+    depth: u8,
+    budget: &mut usize,
+) -> Option<String> {
     if depth > 16 {
         return None;
     }
     if !input.contains("var(") {
+        if depth > 0 {
+            *budget = budget.checked_sub(input.len().max(1))?;
+        }
         return Some(input.to_string());
     }
+    *budget = budget.checked_sub(input.len())?;
     let mut out = String::new();
     let mut rest = input;
     while let Some(pos) = rest.find("var(") {
@@ -7335,12 +7375,12 @@ pub(crate) fn substitute_var_value(
         };
         let resolved = props
             .get(name)
-            .and_then(|value| substitute_var_value(value, props, depth + 1));
+            .and_then(|value| substitute_var_value_within(value, props, depth + 1, budget));
         let replacement = match resolved {
             Some(value) => value,
             None => {
                 let fallback = fallback?;
-                substitute_var_value(fallback, props, depth + 1)?
+                substitute_var_value_within(fallback, props, depth + 1, budget)?
             }
         };
         // `var()` substitutes a token sequence, not source text. Insert a
@@ -7857,15 +7897,43 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
     let mut rules = Vec::new();
     let mut current_selector = String::new();
     let mut current_decls = String::new();
-    let mut block_depth = 0;
+    let mut block_depth = 0usize;
     let mut in_comment = false;
+    // rbrowser: braces and `;` inside strings and unquoted urls are text. `quote` holds the
+    // closing character: a quote mark, or `)` for an unquoted url.
+    let mut quote: Option<char> = None;
     let mut chars = css.chars().peekable();
 
-    while let Some(c) = chars.next() {
+    loop {
+        let c = match chars.next() {
+            Some(c) => c,
+            // rbrowser: the end of the sheet closes every open block (CSS Syntax 5.4.8).
+            None if block_depth > 0 => {
+                in_comment = false;
+                quote = None;
+                '}'
+            }
+            None => break,
+        };
         if in_comment {
             if c == '*' && chars.peek() == Some(&'/') {
                 chars.next();
                 in_comment = false;
+            }
+            continue;
+        }
+        let text = if block_depth > 0 { &mut current_decls } else { &mut current_selector };
+        if c == '\\' || quote.is_some() {
+            let keep = block_depth <= MAX_BLOCK_NESTING;
+            if keep {
+                text.push(c);
+            }
+            if c == '\\' {
+                if let Some(escaped) = chars.next().filter(|_| keep) {
+                    text.push(escaped);
+                }
+            } else if quote == Some(c) || (c == '\n' && quote != Some(')')) {
+                quote = None;
             }
             continue;
         }
@@ -7874,9 +7942,18 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
             in_comment = true;
             continue;
         }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == '('
+            && text.len() >= 3
+            && text.as_bytes()[text.len() - 3..].eq_ignore_ascii_case(b"url")
+            && !matches!(chars.peek(), Some('"' | '\'' | ' ' | '\t' | '\r' | '\n'))
+        {
+            quote = Some(')');
+        }
 
         if c == '{' {
-            if block_depth != 0 {
+            if block_depth != 0 && block_depth <= MAX_BLOCK_NESTING {
                 current_decls.push(c);
             }
             block_depth += 1;
@@ -7923,7 +8000,7 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
                 }
                 current_selector.clear();
                 current_decls.clear();
-            } else {
+            } else if block_depth <= MAX_BLOCK_NESTING {
                 current_decls.push(c);
             }
         } else if c == ';' && block_depth == 0 {
@@ -7937,7 +8014,9 @@ fn parse_stylesheet_for_viewport_preserving_containers_in_layer(
             }
             current_selector.clear();
         } else if block_depth > 0 {
-            current_decls.push(c);
+            if block_depth <= MAX_BLOCK_NESTING {
+                current_decls.push(c);
+            }
         } else {
             current_selector.push(c);
         }
@@ -8537,7 +8616,9 @@ pub(crate) fn supports_condition_applies(condition: &str) -> bool {
         .or_else(|| condition.strip_prefix("supports"))
         .unwrap_or(condition)
         .trim();
-    eval_supports_condition(condition).unwrap_or(false)
+    // rbrowser: the evaluator recurses per parenthesis, so nesting is capped like CSS math.
+    crate::style::css_math_nesting_is_safe(condition)
+        && eval_supports_condition(condition).unwrap_or(false)
 }
 
 fn eval_supports_condition(condition: &str) -> Option<bool> {
@@ -8556,7 +8637,14 @@ fn eval_supports_condition(condition: &str) -> Option<bool> {
             .get(3)
             .is_some_and(u8::is_ascii_whitespace)
     {
-        return eval_supports_condition(condition[3..].trim()).map(|result| !result);
+        let operand = condition[3..].trim();
+        // rbrowser: `not not (...)` is invalid, and following it recursed once per word.
+        if operand.get(..3).is_some_and(|word| word.eq_ignore_ascii_case("not"))
+            && operand.as_bytes().get(3).is_some_and(u8::is_ascii_whitespace)
+        {
+            return None;
+        }
+        return eval_supports_condition(operand).map(|result| !result);
     }
     let or_parts = split_supports_operator(condition, "or");
     let and_parts = split_supports_operator(condition, "and");
@@ -8768,6 +8856,10 @@ fn single_media_query_applies_for_viewport(
     // `not screen` selection without treating a word inside a feature as a
     // media type.
     if let Some(inner) = compact.strip_prefix("not") {
+        // rbrowser: only one `not` is valid; following a run of them recursed once per word.
+        if inner.starts_with("not") {
+            return false;
+        }
         return !single_media_query_applies_for_viewport(inner, viewport, media_type);
     }
     let compact = compact.strip_prefix("only").unwrap_or(&compact);
@@ -8922,11 +9014,13 @@ fn single_media_query_applies_for_viewport(
 /// `&` in the child is replaced by the parent; a child with no `&` becomes a
 /// descendant (`parent child`). Both may be comma lists, so the result is the
 /// cartesian product. `parent` is None only at the stylesheet top level, where
-/// the child is returned unchanged.
-fn combine_selectors(parent: &str, child: &str) -> String {
+/// the child is returned unchanged. None when the product exceeds
+/// `MAX_NESTED_SELECTOR_BYTES`.
+fn combine_selectors(parent: &str, child: &str) -> Option<String> {
     let pparts = split_selector_list(parent);
     let cparts = split_selector_list(child);
     let mut out: Vec<String> = Vec::new();
+    let mut size = 0usize;
     for c in &cparts {
         let c = c.trim();
         if c.is_empty() {
@@ -8934,14 +9028,19 @@ fn combine_selectors(parent: &str, child: &str) -> String {
         }
         for p in &pparts {
             let p = p.trim();
-            if c.contains('&') {
+            let copies = c.matches('&').count();
+            size += c.len() + copies.max(1) * p.len();
+            if size > MAX_NESTED_SELECTOR_BYTES {
+                return None;
+            }
+            if copies > 0 {
                 out.push(c.replace('&', p));
             } else {
                 out.push(format!("{} {}", p, c));
             }
         }
     }
-    out.join(", ")
+    Some(out.join(", "))
 }
 
 /// Flatten a rule body that may contain nested rules (CSS Nesting) into flat
@@ -8983,6 +9082,11 @@ fn denest(
             i += 1;
             continue;
         }
+        // rbrowser: an escaped quote neither opens nor closes a string (`.content-\[\'\'\]`).
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
         if let Some(q) = quote {
             if c == q {
                 quote = None;
@@ -8994,6 +9098,12 @@ fn denest(
             comment = true;
             i += 2;
             continue;
+        }
+        if c == b'(' {
+            if let Some(end) = crate::style::skip_unquoted_url(bytes, i) {
+                i = end;
+                continue;
+            }
         }
         match c {
             b'\'' | b'"' => quote = Some(c),
@@ -9013,6 +9123,9 @@ fn denest(
                             j += 2;
                             continue;
                         }
+                    } else if cj == b'\\' {
+                        j += 2;
+                        continue;
                     } else if let Some(qq) = q2 {
                         if cj == qq {
                             q2 = None;
@@ -9020,6 +9133,12 @@ fn denest(
                     } else if cj == b'/' && bytes.get(j + 1) == Some(&b'*') {
                         cm2 = true;
                         j += 2;
+                        continue;
+                    } else if let Some(end) = (cj == b'(')
+                        .then(|| crate::style::skip_unquoted_url(bytes, j))
+                        .flatten()
+                    {
+                        j = end;
                         continue;
                     } else if cj == b'\'' || cj == b'"' {
                         q2 = Some(cj);
@@ -9113,8 +9232,9 @@ fn denest(
                             );
                         }
                     }
-                } else if !pre.is_empty() {
-                    let full = combine_selectors(sel, pre);
+                } else if let Some(full) = combine_selectors(sel, pre)
+                    .filter(|full| !pre.is_empty() && layers.reserve_expanded(full.len()))
+                {
                     denest(
                         &full,
                         inner,
@@ -9127,7 +9247,8 @@ fn denest(
                         current_layer,
                     );
                 }
-                i = j;
+                // An escape at the very end steps past it.
+                i = j.min(n);
                 seg = i;
                 continue;
             }
@@ -9157,7 +9278,12 @@ fn denest(
         own.push(';');
     }
     if !own.trim().is_empty() {
-        for s in split_selector_list(sel) {
+        let selectors = split_selector_list(sel);
+        // 256 stands for the compiled rule itself.
+        if !layers.reserve_expanded(selectors.len().saturating_mul(own.len() + 256)) {
+            return;
+        }
+        for s in selectors {
             let s = s.trim();
             if !s.is_empty() {
                 rules.push(ParsedRule {
@@ -9521,11 +9647,11 @@ mod tests {
             ["a", " :is(b, c)", "[x=\"1,2\"]", " d\\,e"]
         );
 
-        // An unclosed nested block ending in a multi-byte char drops that char, as before.
+        // rbrowser: the quoted brace is text, so `.q` closes normally and only `.p` is unclosed.
         let tree = obscura_dom::parse_html("<html><body></body></html>");
         let sheet = Stylesheet::parse(&tree, &[".p { color: red; .q { content: '}' ; left: 1pxü }".to_string()]);
         let decls: Vec<_> = sheet.rules.iter().map(|rule| rule.normal_decls.as_str()).collect();
-        assert_eq!(decls, ["content:'}';left:1px;", "color:red;"]);
+        assert_eq!(decls, ["content:'}';left:1pxü;", "color:red;"]);
     }
 
     /// Everything a parse produces except compiled selectors (their keys, specificity and
@@ -12926,5 +13052,73 @@ mod tests {
             &["@container (min-width: 10px) { * { width: 1px } }".to_string()],
         );
         assert!(universal_sheet.node_matches_container_query_rule(&tree, &mut matcher, id("plain")));
+    }
+
+    fn flat(css: &str) -> Vec<(String, String)> {
+        parse_stylesheet(css).into_iter().map(|(s, d)| (s, d.replace(' ', ""))).collect()
+    }
+
+    #[test]
+    fn var_expansion_stops_at_the_byte_budget() {
+        let mut props = HashMap::from([("--a0".to_string(), "x".repeat(1024))]);
+        for level in 1..=12 {
+            props.insert(format!("--a{level}"), format!("var(--a{0}) var(--a{0})", level - 1));
+        }
+        assert_eq!(substitute_var_value("var(--a5)", &props, 0).unwrap().len(), 32 * 1024 + 31);
+        assert!(substitute_var_value("var(--a12)", &props, 0).is_none());
+    }
+
+    #[test]
+    fn nested_and_listed_selectors_cannot_multiply_without_limit() {
+        let nested = format!(".a{{{}color:red{}", "& &{".repeat(20), "}".repeat(21));
+        let rules = parse_stylesheet(&format!("{nested}.ok{{color:blue}}"));
+        assert_eq!(rules.last().unwrap().0, ".ok");
+        assert!(rules.iter().all(|(selector, _)| selector.len() <= MAX_NESTED_SELECTOR_BYTES));
+
+        let wide = format!("{}.z{{--x:{}}}.ok{{color:blue}}", ".a,".repeat(3000), "y".repeat(100_000));
+        let rules = parse_stylesheet(&wide);
+        assert_eq!(rules.iter().map(|rule| rule.0.as_str()).collect::<Vec<_>>(), [".ok"]);
+    }
+
+    #[test]
+    fn hostile_nesting_does_not_overflow_the_stack() {
+        let sheet = format!("{}.x{{color:red}}{}.ok{{color:blue}}", "@media screen{".repeat(10_000), "}".repeat(10_000));
+        assert_eq!(flat(&sheet), [(".ok".to_string(), "color:blue;".to_string())]);
+
+        let parens = format!("{}display:grid{}", "(".repeat(50_000), ")".repeat(50_000));
+        assert!(!supports_condition_applies(&parens));
+        assert!(!supports_condition_applies(&format!("{}(display:grid)", "not\n".repeat(50_000))));
+        assert!(supports_condition_applies("not (not (display:grid))"));
+
+        let screen = |query: &str| media_query_applies_for_viewport_and_type(query, (800.0, 600.0), CssMediaType::Screen);
+        assert!(screen("not print") && !screen("not screen"));
+        assert!(!screen(&format!("{} print", "not ".repeat(50_000))));
+    }
+
+    #[test]
+    fn braces_in_strings_and_urls_do_not_end_a_rule() {
+        for (css, first) in [
+            (".a{content:\"}\";color:red}.b{color:blue}", "content:\"}\";color:red;"),
+            (r#".a{content:"\"}";color:red}.b{color:blue}"#, r#"content:"\"}";color:red;"#),
+            (".a{background:url(it's};{.png);color:red}.b{color:blue}", "background:url(it's};{.png);color:red;"),
+            // An unescaped newline ends a string.
+            (".a{content:'x\n;color:red}.b{color:blue}", "content:'x\n;color:red;"),
+        ] {
+            assert_eq!(flat(css), [(".a".to_string(), first.to_string()), (".b".to_string(), "color:blue;".to_string())], "{css}");
+        }
+        // Tailwind's `content-['']` has escaped quotes in the selector.
+        let tailwind = r".content-\[\'\'\]:before{--c:'';color:red}.b{color:blue}";
+        assert_eq!(flat(tailwind).iter().map(|rule| rule.0.as_str()).collect::<Vec<_>>(), [r".content-\[\'\'\]:before", ".b"]);
+        assert_eq!(rule_list(tailwind).unwrap().len(), 2);
+        let nested = r".p{.x\'{color:red}.y{color:blue}}";
+        assert_eq!(flat(nested).iter().map(|rule| rule.0.as_str()).collect::<Vec<_>>(), [r".p .x\'", ".p .y"]);
+        // A backslash as the last byte must not step past the text.
+        flat("a{b{c\\");
+    }
+
+    #[test]
+    fn end_of_sheet_closes_open_blocks() {
+        assert_eq!(flat(".a{color:red"), [(".a".to_string(), "color:red;".to_string())]);
+        assert_eq!(flat("@media screen{.a{color:red}.b{color:blue").len(), 2);
     }
 }
