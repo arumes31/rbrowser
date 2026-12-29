@@ -513,10 +513,7 @@ impl DocumentScript {
     /// else is data or a module.
     fn is_classic(&self) -> bool {
         self.type_attribute.is_empty()
-            || matches!(
-                self.type_attribute.as_str(),
-                "text/javascript" | "application/javascript" | "text/ecmascript"
-            )
+            || crate::module_loader::is_javascript_mime(self.type_attribute.trim()) // rbrowser: full list
     }
 }
 

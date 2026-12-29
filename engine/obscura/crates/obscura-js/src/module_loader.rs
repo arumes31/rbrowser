@@ -350,6 +350,18 @@ type PageNetwork = Result<
     String,
 >;
 
+/// rbrowser: the one list of JavaScript MIME types; `type` attributes use it too. Pass lowercase.
+pub fn is_javascript_mime(mime: &str) -> bool {
+    matches!(mime,
+        "application/ecmascript" | "application/javascript"
+        | "application/x-ecmascript" | "application/x-javascript"
+        | "text/ecmascript" | "text/javascript" | "text/javascript1.0"
+        | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3"
+        | "text/javascript1.4" | "text/javascript1.5" | "text/jscript"
+        | "text/livescript" | "text/x-ecmascript" | "text/x-javascript"
+    )
+}
+
 async fn fetch_module(
     url: String,
     proxy_configured: bool,
@@ -366,6 +378,10 @@ async fn fetch_module(
 
     let requested = ModuleSpecifier::parse(&url)
         .map_err(|e| io_err(format!("Invalid module URL {}: {}", url, e)))?;
+    // rbrowser: only a local document may load local modules, whatever the context allows.
+    if requested.scheme() == "file" && document_url.scheme() != "file" {
+        return Err(io_err(format!("Blocked module URL scheme: {url}")));
+    }
     static NEXT_MODULE_REQUEST_ID: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(1);
     let request_id = format!("module-{}", NEXT_MODULE_REQUEST_ID.fetch_add(
@@ -485,14 +501,7 @@ async fn fetch_module(
     let code = if is_data {
         let mime = resp.content_type().unwrap_or("").split(';').next().unwrap_or("");
         // Module scripts require a JavaScript MIME type and always decode as UTF-8.
-        if !matches!(mime,
-            "application/ecmascript" | "application/javascript"
-            | "application/x-ecmascript" | "application/x-javascript"
-            | "text/ecmascript" | "text/javascript" | "text/javascript1.0"
-            | "text/javascript1.1" | "text/javascript1.2" | "text/javascript1.3"
-            | "text/javascript1.4" | "text/javascript1.5" | "text/jscript"
-            | "text/livescript" | "text/x-ecmascript" | "text/x-javascript"
-        ) {
+        if !is_javascript_mime(mime) {
             return Err(io_err(format!("Module data URL has non-JavaScript MIME type {mime}")));
         }
         let source = resp.body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&resp.body);
