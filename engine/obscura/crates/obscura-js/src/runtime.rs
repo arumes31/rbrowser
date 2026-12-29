@@ -10268,6 +10268,22 @@ mod tests {
         assert_eq!(rt.evaluate("location.hash").unwrap(), serde_json::json!("#two"));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn push_and_replace_state_fire_no_hashchange_but_traversal_does() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("push-state-hash", r#"
+            globalThis.__count = 0;
+            addEventListener('hashchange', () => __count++);
+            history.pushState(null, '', '#one');
+            history.replaceState(null, '', '#two');
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("[location.hash, __count]").unwrap(), serde_json::json!(["#two", 0]));
+        rt.evaluate("history.back()").unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("[location.hash, __count]").unwrap(), serde_json::json!(["", 1]));
+    }
+
     #[test]
     fn location_replace_with_a_fragment_replaces_the_history_entry() {
         let mut rt = setup_runtime("<html><body></body></html>");

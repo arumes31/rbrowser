@@ -89,6 +89,7 @@ const BACKSPACE_JS: &str = "(function() {\
     globalThis.__obscura_dispatchDomEvent(t, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
 })()";
 
+// rbrowser: a surrogate pair goes as one character, as with Backspace.
 const DELETE_JS: &str = "(function() {\
     var t = document.activeElement;\
     if (!t || (t.localName !== 'input' && t.localName !== 'textarea')) return;\
@@ -99,7 +100,10 @@ const DELETE_JS: &str = "(function() {\
     s = Math.max(0, Math.min(s, v.length));\
     e = (e == null) ? s : Math.max(0, Math.min(e, v.length));\
     var lo = Math.min(s, e), hi = Math.max(s, e);\
-    if (lo === hi) hi = Math.min(v.length, hi + 1);\
+    if (lo === hi) {\
+        var high = v.charCodeAt(hi), low = v.charCodeAt(hi + 1);\
+        hi = Math.min(v.length, hi + (high >= 0xD800 && high <= 0xDBFF && low >= 0xDC00 && low <= 0xDFFF ? 2 : 1));\
+    }\
     if (lo === hi) return;\
     globalThis.__obscura_setFieldValue(t, 'value', v.slice(0, lo) + v.slice(hi));\
     t.setSelectionRange(lo, lo);\
@@ -387,8 +391,7 @@ async fn handle_with_hit_source(
                             if (link) {{\
                                 var href = link.getAttribute('href');\
                                 if (href && !href.startsWith('javascript:')) {{\
-                                    if (href.startsWith('#')) history.pushState(null, '', href);\
-                                    else __obscura_followHyperlink(link, href);\
+                                    __obscura_followHyperlink(link, href);\
                                 }}\
                             }} else if (submitButton && submitButtonType !== 'button' && submitButtonType !== 'reset' && !globalThis.__obscura_isDisabled(submitButton)) {{\
                                 var form = submitButton.form;\
@@ -526,10 +529,11 @@ async fn handle_with_hit_source(
                             // it submits the containing form. Real Chrome distinguishes
                             // these two and we should too: previously every Enter tried
                             // to submit the nearest form even from a textarea.
+                            // rbrowser: a cancelled keypress stops it, and buttons and links are clicked.
                             let js = "(function() {\
                                 var target = document.activeElement;\
                                 if (!target) return;\
-                                globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {bubbles:true,key:'Enter',code:'Enter',keyCode:$VK,which:$VK,charCode:$VK,$MODIFIERS})));\
+                                if (!globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new KeyboardEvent('keypress', {bubbles:true,cancelable:true,key:'Enter',code:'Enter',keyCode:$VK,which:$VK,charCode:$VK,$MODIFIERS})))) return;\
                                 if (target.localName === 'textarea') {\
                                     if (target.hasAttribute('readonly')) return;\
                                     var value = target.value || '';\
@@ -540,6 +544,8 @@ async fn handle_with_hit_source(
                                     globalThis.__obscura_setFieldValue(target, 'value', value.slice(0, lower) + '\\n' + value.slice(upper));\
                                     target.setSelectionRange(lower + 1, lower + 1);\
                                     globalThis.__obscura_dispatchDomEvent(target, globalThis.__obscura_markTrusted(new Event('input', {bubbles:true})));\
+                                } else if (target.matches('button,a[href],input[type=button],input[type=submit],input[type=reset],input[type=image]')) {\
+                                    target.click();\
                                 } else {\
                                     var form = target.form;\
                                     if (form) {{ try {{ if (typeof form.requestSubmit === 'function') {{ form.requestSubmit(); }} else {{ form.submit(); }} }} catch(e) {{}} }}\

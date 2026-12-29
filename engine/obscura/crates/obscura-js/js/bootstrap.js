@@ -15597,7 +15597,6 @@ globalThis.atob = globalThis.atob || ((s) => {
       }
     }
     pushState(state, _title, url) {
-      const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'pushState');
       ensureInitialUrlCaptured();
       // Truncate forward entries (real Chrome drops the forward stack on a
@@ -15606,16 +15605,13 @@ globalThis.atob = globalThis.atob || ((s) => {
       stack.push({state: state ?? null, url: resolved});
       idx = stack.length - 1;
       forwardCleared = true;
-      applyVirtual('push');
-      fireHashChangeIfNeeded(prevUrl);
+      applyVirtual('push'); // rbrowser: no hashchange here or in replaceState, as the HTML spec says.
     }
     replaceState(state, _title, url) {
-      const prevUrl = __currentUrl();
       const resolved = resolveHistoryUrl(url, 'replaceState');
       ensureInitialUrlCaptured();
       stack[idx] = {state: state ?? null, url: resolved};
       applyVirtual('replace');
-      fireHashChangeIfNeeded(prevUrl);
     }
     go(n) {
       n = (n | 0);

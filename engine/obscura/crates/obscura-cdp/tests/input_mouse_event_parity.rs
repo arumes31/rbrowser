@@ -897,12 +897,11 @@ async fn clicking_a_hash_link_performs_same_document_navigation() {
             &sid,
         ).await;
     }
-    let result = evaluate(
-        &mut ctx,
-        5,
-        "JSON.stringify({hash: location.hash, changes: hashChanges})",
-        &sid,
-    ).await;
+    // hashchange is a queued task, as for location.hash.
+    let result = cdp(&mut ctx, 5, "Runtime.evaluate", json!({
+        "expression": "new Promise(done => setTimeout(() => done(JSON.stringify({hash: location.hash, changes: hashChanges})), 20))",
+        "awaitPromise": true, "returnByValue": true,
+    }), &sid).await;
     assert_eq!(result["result"]["value"], r##"{"hash":"#active","changes":1}"##);
 }
 
