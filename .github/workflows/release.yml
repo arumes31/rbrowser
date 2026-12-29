@@ -122,14 +122,14 @@ jobs:
       - name: Build release binary
         shell: pwsh
         run: |
-          $env:PATH = "C:\Strawberry\c\bin;$env:PATH"
+          $env:PATH += ";C:\Strawberry\c\bin" # for nasm; last, because its CMake is too old
           cargo build --release
 
       # What is published here installs itself on every user's machine.
       - name: Test before publishing
         shell: pwsh
         run: |
-          $env:PATH = "C:\Strawberry\c\bin;$env:PATH"
+          $env:PATH += ";C:\Strawberry\c\bin" # for nasm; last, because its CMake is too old
           cargo test --release --lib --test ui_input
 
       - name: Stage exe, zip archive, and checksums.txt
