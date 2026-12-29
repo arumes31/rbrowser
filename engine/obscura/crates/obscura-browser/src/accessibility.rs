@@ -133,7 +133,9 @@ fn map_role(data: &NodeData) -> &'static str {
 
             // Check explicit role attribute first
             if let Some(role_attr) = attrs.iter().find(|a| a.name.local.as_ref() == "role") {
-                return match role_attr.value.as_str() {
+                // rbrowser: `role` is a case-insensitive token list; its first token names the role.
+                let role = role_attr.value.split_ascii_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                return match role.as_str() {
                     "button" => "button",
                     "link" => "link",
                     "heading" => "heading",
@@ -184,9 +186,9 @@ fn map_role(data: &NodeData) -> &'static str {
                     let type_attr = attrs
                         .iter()
                         .find(|a| a.name.local.as_ref() == "type")
-                        .map(|a| a.value.as_str())
-                        .unwrap_or("text");
-                    match type_attr {
+                        .map(|a| a.value.to_ascii_lowercase()) // rbrowser: `type=CHECKBOX`
+                        .unwrap_or_default();
+                    match type_attr.as_str() {
                         "submit" | "reset" | "button" | "image" => "button",
                         "checkbox" => "checkbox",
                         "radio" => "radio",
@@ -200,7 +202,9 @@ fn map_role(data: &NodeData) -> &'static str {
                 "select" => {
                     if attrs.iter().any(|a| {
                         a.name.local.as_ref() == "multiple"
-                            || a.name.local.as_ref() == "size"
+                            // rbrowser: `size=1` is still a drop-down.
+                            || (a.name.local.as_ref() == "size"
+                                && a.value.trim().parse::<u32>().is_ok_and(|size| size > 1))
                     }) {
                         "listbox"
                     } else {
@@ -711,6 +715,15 @@ fn compute_properties(dom: &DomTree, node: &obscura_dom::Node) -> Vec<Value> {
 mod tests {
     use super::*;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn roles_ignore_case_extra_tokens_and_single_row_selects() {
+        let dom = parse_html("<input id=c type=CHECKBOX><div id=b role='Button link'></div><select id=s size=1></select><select id=l size=4></select>");
+        let nodes = build_ax_nodes(&dom);
+        for (id, role) in [("c", "checkbox"), ("b", "button"), ("s", "combobox"), ("l", "listbox")] {
+            assert_eq!(ax_node_for(&nodes, dom.get_element_by_id(id).unwrap())["role"]["value"], role, "#{id}");
+        }
+    }
 
     #[test]
     fn live_control_state_overrides_initial_attributes() {
