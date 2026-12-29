@@ -8908,7 +8908,9 @@ fn parse_background_size_fit(value: &str) -> Option<crate::ObjectFit> {
 }
 
 fn parse_image_repeat(value: &str) -> Option<(bool, bool)> {
-    let tokens: Vec<&str> = split_ws_paren(value)
+    // rbrowser: the first layer's; `no-repeat,` before the next layer was not recognised.
+    let layers = split_top_level(value, ',');
+    let tokens: Vec<&str> = split_ws_paren(layers.first()?)
         .into_iter()
         .filter(|token| {
             matches!(
@@ -11793,6 +11795,7 @@ mod tests {
             assert_eq!(style(&format!("background:{shorthand}")).background_color, Some([255, 0, 0, 255]), "{shorthand}");
         }
         assert_eq!(style("background:linear-gradient(red, blue)").background_color, None);
+        assert_eq!(style("background:linear-gradient(red, blue) 0 0/40px 40px no-repeat,#eee").background_repeat, Some((false, false)));
     }
 
     #[test]

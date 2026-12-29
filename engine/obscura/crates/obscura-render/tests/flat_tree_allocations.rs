@@ -20,7 +20,7 @@ fn fixed_coordinate_walk_does_not_copy_dom_payloads() {
     let child = tree.get_element_by_id("child").unwrap();
     let laid = layout_dom(&tree, (400.0, 300.0));
     let (actual, bytes) = allocations::measure(|| laid.viewport_fixed_nodes(&tree));
-    assert_eq!(actual, HashSet::from([fixed, child]),
+    assert_eq!(actual.into_iter().collect::<HashSet<_>>(), HashSet::from([fixed, child]),
         "fixed descendants share viewport coordinates; closed details content does not render");
     assert!(bytes < 16 * 1024, "fixed-coordinate traversal allocated {bytes} bytes");
 }
