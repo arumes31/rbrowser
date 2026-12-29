@@ -148,8 +148,9 @@ pub fn decode_response_with_name(
     content_type_header: Option<&str>,
 ) -> (String, &'static str) {
     let (encoding, _) = detect_encoding(bytes, content_type_header);
-    let (cow, _, _) = encoding.decode(bytes);
-    (cow.into_owned(), encoding.name())
+    // rbrowser: a BOM overrides the declared encoding; name the one that was used.
+    let (cow, used, _) = encoding.decode(bytes);
+    (cow.into_owned(), used.name())
 }
 
 const PCT_HEX: &[u8; 16] = b"0123456789ABCDEF";
@@ -366,6 +367,17 @@ fn meta_attribute<'a>(tag: &'a str, target: &str) -> Option<&'a str> {
     None
 }
 
+/// rbrowser: the HTML prescan's overrides: a page whose meta tag could be read as ASCII is not UTF-16.
+fn meta_encoding(encoding: &'static Encoding) -> &'static Encoding {
+    if encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE {
+        encoding_rs::UTF_8
+    } else if encoding == encoding_rs::X_USER_DEFINED {
+        encoding_rs::WINDOWS_1252
+    } else {
+        encoding
+    }
+}
+
 /// Scan the first 1024 bytes for a `<meta charset="...">` or
 /// `<meta http-equiv="Content-Type" content="...; charset=...">` declaration.
 /// We only look at ASCII bytes; valid meta-charset declarations are always
@@ -441,7 +453,7 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
             .filter(|value| !value.is_empty())
             .and_then(|value| Encoding::for_label(value.as_bytes()))
         {
-            return Some(enc);
+            return Some(meta_encoding(enc));
         }
 
         let is_legacy_declaration = meta_attribute(tag, "http-equiv")
@@ -451,7 +463,7 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
                 .and_then(charset_from_content_type)
                 .and_then(|value| Encoding::for_label(value.as_bytes()))
             {
-                return Some(enc);
+                return Some(meta_encoding(enc));
             }
         }
 
@@ -463,6 +475,21 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bom_names_the_encoding_and_meta_utf16_means_utf8() {
+        let (text, name) = decode_response_with_name("\u{feff}\u{e9}".as_bytes(), Some("text/html; charset=windows-1251"));
+        assert_eq!((text.as_str(), name), ("\u{e9}", "UTF-8"));
+        for (meta, expected) in [
+            (r#"<meta charset="utf-16">"#, "UTF-8"),
+            (r#"<meta http-equiv="content-type" content="text/html; charset=utf-16be">"#, "UTF-8"),
+            (r#"<meta charset="x-user-defined">"#, "windows-1252"),
+        ] {
+            let (text, name) = decode_response_with_name(format!("{meta}<p>ok").as_bytes(), None);
+            assert_eq!(name, expected, "{meta}");
+            assert!(text.ends_with("<p>ok"), "{text}");
+        }
+    }
 
     #[test]
     fn devtools_response_text_matches_chromium_mime_and_charset_boundaries() {

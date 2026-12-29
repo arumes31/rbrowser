@@ -166,7 +166,7 @@ async fn read_wreq_body_into(
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(BodyReadFailure::failed(response_too_large(url, limit)));
         }
-        body.push(&chunk);
+        body.push(&chunk).await;
     }
     Ok(())
 }
@@ -202,6 +202,20 @@ async fn send_on_net_runtime(request: wreq::RequestBuilder, url: &Url, retry_res
     })
     .await
     .map_err(|e| ObscuraNetError::Network(format!("request task failed: {e}")))
+}
+
+/// rbrowser: `RequestBuilder::headers` replaces what is set under the same names.
+#[cfg(feature = "stealth")]
+fn header_map<'a>(headers: impl Iterator<Item = (&'a String, &'a String)>) -> Result<wreq::header::HeaderMap, ObscuraNetError> {
+    let invalid = |name: &str| ObscuraNetError::Network(format!("invalid request header '{name}'"));
+    let mut map = wreq::header::HeaderMap::new();
+    for (name, value) in headers {
+        map.insert(
+            wreq::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid(name))?,
+            wreq::header::HeaderValue::from_str(value).map_err(|_| invalid(name))?,
+        );
+    }
+    Ok(map)
 }
 
 /// rbrowser: certificate store of the wreq transport. Without one wreq trusts only the Mozilla
@@ -480,6 +494,51 @@ impl StealthHttpClient {
         self.rebuilt.lock().map(|rebuilt| rebuilt.1).unwrap_or(0)
     }
 
+    /// rbrowser: fetches the intermediates `url`'s server left out and rebuilds the client with them.
+    /// False if there is nothing new to retry with. `sent_with`: the generation the failed request had.
+    async fn repair_chain(&self, url: &Url, sent_with: usize) -> Result<bool, ObscuraNetError> {
+        // One repair at a time: a request that failed while another repaired the chain,
+        // or a client built before that, retries with what was fetched meanwhile.
+        let _repair = CHAIN_REPAIR_LOCK.lock().await;
+        if fetched_generation() <= sent_with {
+            let proxy = self.proxy_url.clone();
+            let (task_url, allow, platform) = (url.clone(), self.allow_private_network, self.platform);
+            let added = crate::client::on_net_runtime(async move {
+                fetch_missing_intermediates(&task_url, proxy.as_deref(), allow, platform).await
+            }).await.unwrap_or(false);
+            if !added {
+                return Ok(false);
+            }
+        }
+        if self.generation() < fetched_generation() {
+            let generation = fetched_generation();
+            let rebuilt = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform)?;
+            if let Ok(mut slot) = self.rebuilt.lock() {
+                *slot = (Some(rebuilt), generation);
+            }
+        }
+        Ok(true)
+    }
+
+    /// rbrowser: a WebSocket handshake with the chain repair of [`Self::send`].
+    pub(crate) async fn send_websocket(
+        &self, url: &Url, build: impl Fn(&wreq::Client) -> wreq::ws::WebSocketRequestBuilder,
+    ) -> Result<wreq::ws::WebSocketResponse, ObscuraNetError> {
+        let sent_with = self.generation();
+        let result = match build(&self.client()?).send().await {
+            Err(error) if is_unknown_issuer(&error) => {
+                let mut origin = url.clone();
+                let _ = origin.set_scheme("https"); // the repair probes the server with a HEAD request
+                if !self.repair_chain(&origin, sent_with).await? {
+                    return Err(ObscuraNetError::Network(error.to_string()));
+                }
+                build(&self.client()?).send().await
+            }
+            result => result,
+        };
+        result.map_err(|error| ObscuraNetError::Network(error.to_string()))
+    }
+
     /// Sends on the network runtime. A handshake that fails for want of an issuer is retried
     /// once after fetching the intermediates the server left out (see
     /// [`fetch_missing_intermediates`]), on a client rebuilt with them.
@@ -491,28 +550,10 @@ impl StealthHttpClient {
         match send_on_net_runtime(request, url, retry_reset).await? {
             Err(error) if is_unknown_issuer(&error) => {
                 let Some(copy) = copy else { return Err(request_error(url, &error)) };
-                // One repair at a time: a request that failed while another repaired the chain,
-                // or a client built before that, retries with what was fetched meanwhile.
-                let _repair = CHAIN_REPAIR_LOCK.lock().await;
-                if fetched_generation() <= sent_with {
-                    let proxy = self.proxy_url.clone();
-                    let (task_url, allow, platform) = (url.clone(), self.allow_private_network, self.platform);
-                    let added = crate::client::on_net_runtime(async move {
-                        fetch_missing_intermediates(&task_url, proxy.as_deref(), allow, platform).await
-                    }).await.unwrap_or(false);
-                    if !added {
-                        return Err(request_error(url, &error));
-                    }
-                }
-                if self.generation() < fetched_generation() {
-                    let generation = fetched_generation();
-                    let rebuilt = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform)?;
-                    if let Ok(mut slot) = self.rebuilt.lock() {
-                        *slot = (Some(rebuilt), generation);
-                    }
+                if !self.repair_chain(url, sent_with).await? {
+                    return Err(request_error(url, &error));
                 }
                 let client = self.client()?;
-                drop(_repair);
                 let (_, request) = copy.build_split();
                 let request = request.map_err(|e| request_error(url, &e))?;
                 crate::client::on_net_runtime(async move { client.execute(request).await })
@@ -691,12 +732,9 @@ impl StealthHttpClient {
                     }
                 }
             }
-            for (k, v) in effective_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
-                if k.eq_ignore_ascii_case("origin") {
-                    continue;
-                }
-                req = req.header(k.as_str(), v.as_str());
-            }
+            // rbrowser: `header()` appends; a supplied header replaces the default of its name.
+            req = req.headers(header_map(effective_headers.iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent") && !k.eq_ignore_ascii_case("origin")))?);
             if let Some(origin) = request_origin_header(&request, &current_url, &request_origin, matches!(method, wreq::Method::GET | wreq::Method::HEAD)) {
                 req = req.header("origin", origin);
             }
@@ -735,9 +773,7 @@ impl StealthHttpClient {
 
             if request.sends_credentials_to(&current_url) {
                 for val in resp.headers().get_all("set-cookie") {
-                    if let Ok(s) = val.to_str() {
-                        self.cookie_jar.set_cookie(s, &current_url);
-                    }
+                    self.cookie_jar.set_cookie(&crate::client::header_text(val.as_bytes()), &current_url);
                 }
             }
 
@@ -746,18 +782,19 @@ impl StealthHttpClient {
                 crate::client::merge_response_header(
                     &mut response_headers,
                     k.as_str().to_lowercase(),
-                    v.to_str().unwrap_or("").to_string(),
+                    crate::client::header_text(v.as_bytes()),
                 );
             }
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get("location") {
-                    let location_str = location.to_str().map_err(|_| {
-                        ObscuraNetError::Network("Invalid redirect Location".into())
-                    })?;
-                    let next_url = current_url.join(location_str).map_err(|e| {
+                    let mut next_url = current_url.join(&crate::client::header_text(location.as_bytes())).map_err(|e| {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
+                    // rbrowser: a redirect keeps the fragment unless it brings its own.
+                    if next_url.fragment().is_none() {
+                        next_url.set_fragment(current_url.fragment());
+                    }
                     validate_url(&next_url, self.allow_private_network)?;
                     validate_request_mode(&request, &next_url)?;
                     referrer = referer.as_deref().map(Url::parse).transpose()
@@ -766,7 +803,9 @@ impl StealthHttpClient {
                         redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
                         if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
+                            // rbrowser: the same credentials as a scripted fetch drops.
+                            headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
+                                "authorization" | "proxy-authorization" | "cookie"));
                         }
                     }
                     redirects.push(current_url.clone());
@@ -905,37 +944,35 @@ impl StealthHttpClient {
                 }
             }
         }
-        for (k, v) in extra_headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
-            if (k.eq_ignore_ascii_case("sec-ch-ua") || k.eq_ignore_ascii_case("sec-ch-ua-platform"))
-                && headers.keys().any(|name| name.eq_ignore_ascii_case(k)) {
-                continue;
-            }
-            req = req.header(k.as_str(), v.as_str());
+        // rbrowser: `header()` appends; the request's own headers replace the extra ones, and both the defaults.
+        for supplied in [&*extra_headers, headers] {
+            req = req.headers(header_map(supplied.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")))?);
         }
         drop(extra_headers);
-        for (k, v) in headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")) {
-            req = req.header(k.as_str(), v.as_str());
-        }
         if !body.is_empty() {
             req = req.body(body.to_vec());
         }
 
         let in_flight = InFlightGuard::new(&self.in_flight);
-        let resp = self.send(req, url, false).await?;
+        // rbrowser: the client's 30 s include the body, which cut off streamed answers and long
+        // downloads. Here they bound the wait for the headers; internal loads bound the body themselves.
+        let req = req.timeout(Duration::from_secs(24 * 60 * 60));
+        let resp = tokio::time::timeout(Duration::from_secs(30), self.send(req, url, false)).await
+            .map_err(|_| ObscuraNetError::Network(format!("{url}: operation timed out")))??;
 
         let status = resp.status();
         if store_cookies {
             for val in resp.headers().get_all("set-cookie") {
-                if let Ok(s) = val.to_str() {
-                    self.cookie_jar.set_cookie(s, url);
-                }
+                self.cookie_jar.set_cookie(&crate::client::header_text(val.as_bytes()), url);
             }
         }
-        let response_headers: HashMap<String, String> = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+        // rbrowser: repeated header lines combine, as for documents; the last one used to win.
+        let mut response_headers = HashMap::new();
+        for (k, v) in resp.headers() {
+            crate::client::merge_response_header(
+                &mut response_headers, k.as_str().to_lowercase(), crate::client::header_text(v.as_bytes()),
+            );
+        }
         let body_url = url.clone();
         let stream = crate::client::BodyStreamSlot::default();
         let sink = crate::client::StreamingSink(stream.clone());
@@ -1443,6 +1480,86 @@ mod tests {
         assert_eq!(response.status(), wreq::StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "ok");
         assert_eq!(server.join().unwrap(), 2);
+    }
+
+    /// Answers each connection with the next response; returns the requests, one string each.
+    fn serve(responses: Vec<Vec<u8>>) -> (Url, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        (url, std::thread::spawn(move || responses.into_iter().map(|response| {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut bytes = [0; 4096];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let n = Read::read(&mut socket, &mut bytes).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&bytes[..n]);
+            }
+            Write::write_all(&mut socket, &response).unwrap();
+            String::from_utf8(request).unwrap()
+        }).collect()))
+    }
+
+    #[tokio::test]
+    async fn redirects_and_utf8_headers_behave_alike_on_both_clients() {
+        for stealth in [false, true] {
+            let ok = "HTTP/1.1 200 OK\r\nSet-Cookie: name=Jos\u{e9}\r\nX-Name: \u{e9}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let (target, target_server) = serve(vec![ok.into()]);
+            let (source, source_server) = serve(vec![format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}caf\u{e9}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into()]);
+            let jar = Arc::new(CookieJar::new());
+            let url = source.join("/start#part").unwrap();
+            let supplied = [("Cookie".to_string(), "own=1".to_string()), ("Accept".to_string(), "text/x".to_string())];
+            let supplied = Some(std::collections::HashMap::from(supplied));
+            let response = if stealth {
+                StealthHttpClient::with_proxy(jar.clone(), None, true).fetch_navigation_request(&url, "GET", None, supplied, None).await
+            } else {
+                crate::client::ObscuraHttpClient::with_full_options(jar.clone(), None, true)
+                    .fetch_navigation_request(&url, "GET", None, supplied, None).await
+            }.unwrap();
+            assert_eq!(response.url.as_str(), format!("{target}caf%C3%A9#part"), "stealth={stealth}");
+            assert_eq!(response.headers["x-name"], "\u{e9}");
+            assert_eq!(jar.get_cookie_header(&target), "name=Jos\u{e9}");
+            let first = source_server.join().unwrap().remove(0).to_ascii_lowercase();
+            assert_eq!(first.matches("\r\naccept:").count(), 1, "supplied headers replace the defaults: {first}");
+            assert!(first.contains("accept: text/x") && first.contains("cookie: own=1"), "{first}");
+            let second = target_server.join().unwrap().remove(0).to_ascii_lowercase();
+            assert!(!second.contains("cookie:"), "credentials must not cross origins: {second}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scripted_responses_combine_headers_and_outlive_the_client_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nVary: a\r\nVary: b\r\nLocation: /1\r\nLocation: /2\r\nContent-Length: 4\r\n\r\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            socket.write_all(b"late").await.unwrap();
+        });
+        let mut client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        client.client = Ok(wreq::Client::builder().no_proxy().timeout(Duration::from_millis(200)).build().unwrap());
+        let response = client
+            .send_single_headers_with_context("GET", &url, &std::collections::HashMap::new(), &[], None, false, 1024)
+            .await.unwrap();
+        assert_eq!(response.headers["vary"], "a, b");
+        assert_eq!(response.headers["location"], "/1");
+        assert_eq!(response.body.await.unwrap(), b"late");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn websocket_handshake_completes_an_incomplete_chain() {
+        let root = ca(None);
+        let intermediate = ca(Some((&root.0, &root.1)));
+        TEST_ROOTS.lock().unwrap().push(root.0.der().to_vec());
+        let mut url = incomplete_chain_server((&intermediate.0, &intermediate.1), intermediate.0.der().to_vec()).await;
+        url.set_scheme("wss").unwrap();
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let connected = client.send_websocket(&url, |client| client.websocket(url.as_str())).await;
+        assert!(connected.is_ok(), "{:?}", connected.err()); // the server then answers 200, not 101
     }
 
     #[tokio::test]

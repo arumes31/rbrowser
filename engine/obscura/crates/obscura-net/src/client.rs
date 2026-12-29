@@ -15,7 +15,7 @@ use url::Url;
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
 use crate::interceptor::{InterceptAction, RequestInterceptor};
 
-fn configured_root_paths() -> Vec<std::path::PathBuf> {
+pub(crate) fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(path) = std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
         paths.push(path.into());
@@ -67,10 +67,6 @@ fn configured_root_certificates() -> &'static [reqwest::Certificate] {
 /// `configured_root_paths` above. The stealth client (wreq) relies on this:
 /// supplying a store to `tls_cert_store` REPLACES the bundled webpki roots, so
 /// an empty value would otherwise build a near-empty store and break all HTTPS.
-///
-/// The only non-test caller is the stealth (wreq) client, so a plain build
-/// without the `stealth` feature sees it as unused.
-#[cfg_attr(not(feature = "stealth"), allow(dead_code))]
 pub(crate) fn custom_cert_store_requested(
     cert_file: Option<&std::ffi::OsStr>,
     cert_dir: Option<&std::ffi::OsStr>,
@@ -184,6 +180,12 @@ impl Response {
     }
 }
 
+/// rbrowser: a response header as text. `HeaderValue::to_str` takes ASCII only, which lost UTF-8
+/// cookies, redirect targets and file names.
+pub fn header_text(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
+}
+
 /// Fold one response header line into the collected header map.
 ///
 /// A plain `HashMap` insert keeps only the *last* value when a response repeats
@@ -193,9 +195,15 @@ impl Response {
 /// `Set-Cookie` is the exception (RFC 6265 forbids folding it): it is captured
 /// individually by the cookie jar via `get_all`, so the map keeps it only as a
 /// presence signal and last-wins there is fine.
-pub(crate) fn merge_response_header(map: &mut HashMap<String, String>, name: String, value: String) {
-    if name == "set-cookie" {
+pub fn merge_response_header(map: &mut HashMap<String, String>, name: String, value: String) {
+    // rbrowser: Content-Type is no list; browsers use the last one.
+    if name == "set-cookie" || name == "content-type" {
         map.insert(name, value);
+        return;
+    }
+    // rbrowser: neither is Location; joined, two of them would be one broken URL.
+    if name == "location" {
+        map.entry(name).or_insert(value);
         return;
     }
     map.entry(name)
@@ -955,13 +963,14 @@ impl BodyReadFailure {
 pub(crate) trait BodySink {
     fn len(&self) -> usize;
     fn reserve(&mut self, additional: usize);
-    fn push(&mut self, chunk: &[u8]);
+    /// rbrowser: waits while the page reads slower than the network delivers.
+    fn push(&mut self, chunk: &[u8]) -> impl std::future::Future<Output = ()> + Send;
 }
 
 impl BodySink for Vec<u8> {
     fn len(&self) -> usize { Vec::len(self) }
     fn reserve(&mut self, additional: usize) { self.reserve_exact(additional) }
-    fn push(&mut self, chunk: &[u8]) { self.extend_from_slice(chunk) }
+    async fn push(&mut self, chunk: &[u8]) { self.extend_from_slice(chunk) }
 }
 
 pub(crate) struct ChannelSink {
@@ -972,7 +981,7 @@ pub(crate) struct ChannelSink {
 impl BodySink for ChannelSink {
     fn len(&self) -> usize { self.sent }
     fn reserve(&mut self, _additional: usize) {}
-    fn push(&mut self, chunk: &[u8]) {
+    async fn push(&mut self, chunk: &[u8]) {
         self.sent += chunk.len();
         let _ = self.tx.send(chunk.to_vec());
     }
@@ -983,19 +992,23 @@ impl BodySink for ChannelSink {
 #[derive(Default)]
 pub struct BodyStream {
     pub kept: Vec<u8>,
-    pub to: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    pub to: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
     pub done: bool,
 }
 
+/// rbrowser: chunks (up to about 0.5 MiB each) a streamed body may be ahead of the page; then the
+/// socket is left alone, as in Chrome, so an endless response nobody reads cannot fill the memory.
+const STREAMED_CHUNKS_AHEAD: usize = 32;
+
 impl BodyStream {
     /// Starts handing chunks over, what was kept first; None once the read is over.
-    pub fn start_streaming(&mut self) -> Option<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>> {
+    pub fn start_streaming(&mut self) -> Option<tokio::sync::mpsc::Receiver<Vec<u8>>> {
         if self.done || self.to.is_some() {
             return None;
         }
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAMED_CHUNKS_AHEAD);
         if !self.kept.is_empty() {
-            let _ = tx.send(std::mem::take(&mut self.kept));
+            let _ = tx.try_send(std::mem::take(&mut self.kept));
         }
         self.to = Some(tx);
         Some(rx)
@@ -1010,11 +1023,16 @@ pub type BodyStreamSlot = Arc<Mutex<BodyStream>>;
 pub struct StreamingSink(pub BodyStreamSlot);
 
 impl StreamingSink {
-    pub fn push_chunk(&mut self, chunk: &[u8]) {
-        let Ok(mut stream) = self.0.lock() else { return };
-        match &stream.to {
-            Some(tx) => if !chunk.is_empty() { let _ = tx.send(chunk.to_vec()); },
-            None => stream.kept.extend_from_slice(chunk),
+    pub async fn push_chunk(&mut self, chunk: &[u8]) {
+        let tx = {
+            let Ok(mut stream) = self.0.lock() else { return };
+            match &stream.to {
+                Some(tx) => tx.clone(),
+                None => return stream.kept.extend_from_slice(chunk),
+            }
+        };
+        if !chunk.is_empty() {
+            let _ = tx.send(chunk.to_vec()).await;
         }
     }
 
@@ -1030,7 +1048,7 @@ impl StreamingSink {
 impl BodySink for StreamingSink {
     fn len(&self) -> usize { self.kept_len() }
     fn reserve(&mut self, _additional: usize) {}
-    fn push(&mut self, chunk: &[u8]) { self.push_chunk(chunk) }
+    async fn push(&mut self, chunk: &[u8]) { self.push_chunk(chunk).await }
 }
 
 impl Drop for StreamingSink {
@@ -1146,7 +1164,7 @@ async fn read_reqwest_body_into(
         if chunk.len() > limit.saturating_sub(body.len()) {
             return Err(BodyReadFailure::failed(response_too_large(url, limit)));
         }
-        body.push(&chunk);
+        body.push(&chunk).await;
     }
     Ok(())
 }
@@ -1166,6 +1184,37 @@ fn is_unclean_tls_eof(error: &(dyn std::error::Error + 'static)) -> bool {
 #[cfg(test)]
 mod body_on_net_runtime_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_streamed_body_waits_for_its_reader() {
+        let slot = BodyStreamSlot::default();
+        let mut sink = StreamingSink(slot.clone());
+        sink.push_chunk(b"kept").await;
+        let mut rx = slot.lock().unwrap().start_streaming().unwrap();
+        let writer = tokio::spawn(async move {
+            for _ in 0..2 * STREAMED_CHUNKS_AHEAD {
+                sink.push_chunk(b"x").await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!writer.is_finished(), "an unread stream must stop the download");
+        assert_eq!(rx.len(), STREAMED_CHUNKS_AHEAD);
+        assert_eq!(rx.recv().await.unwrap(), b"kept");
+        let mut rest = 0;
+        while rx.recv().await.is_some() { rest += 1; }
+        assert_eq!(rest, 2 * STREAMED_CHUNKS_AHEAD);
+    }
+
+    #[test]
+    fn explicit_max_age_counts_the_age_header() {
+        let lifetime = |age: &str, delay| response_cache_lifetime(&Response {
+            url: Url::parse("https://example.com/a.js").unwrap(), status: 200, body: Vec::new(), redirected_from: Vec::new(),
+            headers: [("cache-control".to_string(), "max-age=600".to_string()), ("age".to_string(), age.to_string())].into(),
+        }, Duration::from_secs(delay));
+        assert_eq!(lifetime("590", 1), Some(Duration::from_secs(9)));
+        assert_eq!(lifetime("600", 0), None);
+        assert_eq!(lifetime(&u64::MAX.to_string(), 5), None);
+    }
 
     #[test]
     fn document_body_keeps_reading_while_the_page_thread_is_busy() {
@@ -1434,7 +1483,11 @@ fn response_cache_lifetime_with_clock(
             }
         }
         if let Some(seconds) = max_age {
-            return (seconds > 0).then(|| Duration::from_secs(seconds));
+            // rbrowser: the time spent in caches on the way counts (RFC 9111 4.2.3).
+            let age = response.header("age").and_then(|age| age.trim().parse().ok()).unwrap_or(0);
+            return Duration::from_secs(seconds)
+                .checked_sub(Duration::from_secs(age).saturating_add(response_delay))
+                .filter(|left| !left.is_zero());
         }
     }
     heuristic_cache_lifetime(response, now()?, response_delay)
@@ -1570,9 +1623,10 @@ impl ObscuraHttpClient {
                 // SSRF guard: reject hostnames that resolve to a private/loopback IP.
                 .dns_resolver(Arc::new(SsrfGuardResolver::new(self.allow_private_network)));
 
-            if std::env::var_os("SSL_CERT_FILE").is_some()
-                || std::env::var_os("SSL_CERT_DIR").is_some()
-            {
+            // rbrowser: set but empty is unset, as on the other transport.
+            if custom_cert_store_requested(
+                std::env::var_os("SSL_CERT_FILE").as_deref(), std::env::var_os("SSL_CERT_DIR").as_deref(),
+            ) {
                 for certificate in configured_root_certificates() {
                     builder = builder.add_root_certificate(certificate.clone());
                 }
@@ -2135,9 +2189,7 @@ impl ObscuraHttpClient {
 
             if request.sends_credentials_to(&current_url) {
                 for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-                    if let Ok(s) = val.to_str() {
-                        self.cookie_jar.set_cookie(s, &current_url);
-                    }
+                    self.cookie_jar.set_cookie(&header_text(val.as_bytes()), &current_url);
                 }
             }
 
@@ -2146,18 +2198,19 @@ impl ObscuraHttpClient {
                 merge_response_header(
                     &mut response_headers,
                     k.as_str().to_lowercase(),
-                    v.to_str().unwrap_or("").to_string(),
+                    header_text(v.as_bytes()),
                 );
             }
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
-                    let location_str = location.to_str().map_err(|_| {
-                        ObscuraNetError::Network("Invalid redirect Location header".into())
-                    })?;
-                    let next_url = current_url.join(location_str).map_err(|e| {
+                    let mut next_url = current_url.join(&header_text(location.as_bytes())).map_err(|e| {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
+                    // rbrowser: a redirect keeps the fragment unless it brings its own.
+                    if next_url.fragment().is_none() {
+                        next_url.set_fragment(current_url.fragment());
+                    }
                     validate_url(&next_url, self.allow_private_network)?;
                     validate_request_mode(&request, &next_url)?;
                     referrer = referer.as_deref().map(Url::parse).transpose()
@@ -2166,7 +2219,9 @@ impl ObscuraHttpClient {
                         redirect_taints_origin(&request, &current_url, &next_url);
                     if next_url.origin() != current_url.origin() {
                         if let Some(headers) = request_headers.as_mut() {
-                            headers.retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
+                            // rbrowser: the same credentials as a scripted fetch drops.
+                            headers.retain(|name, _| !matches!(name.to_ascii_lowercase().as_str(),
+                                "authorization" | "proxy-authorization" | "cookie"));
                         }
                     }
                     redirects.push(current_url.clone());

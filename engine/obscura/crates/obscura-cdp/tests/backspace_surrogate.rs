@@ -72,3 +72,26 @@ async fn backspace_deletes_a_whole_surrogate_pair() {
         "caret must move to before the deleted character"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_removes_a_whole_surrogate_pair() {
+    let mut ctx = setup().await;
+    evaluate(&mut ctx, "field.value = 'a\\u{1F600}b'; field.setSelectionRange(1, 1);").await;
+    for expected in ["ab", "a", "a"] {
+        cdp(&mut ctx, "Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Delete", "code": "Delete"})).await;
+        assert_eq!(evaluate(&mut ctx, "field.value").await, json!(expected));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn enter_respects_a_cancelled_keypress_and_clicks_buttons() {
+    let mut ctx = setup().await;
+    evaluate(&mut ctx, "document.body.innerHTML = '<form><input id=i><button id=b type=button>x</button></form>'; \
+        globalThis.log = []; document.forms[0].onsubmit = e => { e.preventDefault(); log.push('submit'); }; \
+        b.onclick = () => log.push('click'); i.onkeypress = () => !globalThis.refuse; void 0").await;
+    for (setup, expected) in [("i.focus()", "submit"), ("globalThis.refuse = true; i.focus()", ""), ("b.focus()", "click")] {
+        evaluate(&mut ctx, &format!("log = []; {setup}; void 0")).await;
+        cdp(&mut ctx, "Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Enter", "code": "Enter", "text": "\r"})).await;
+        assert_eq!(evaluate(&mut ctx, "log.join()").await, json!(expected), "{setup}");
+    }
+}

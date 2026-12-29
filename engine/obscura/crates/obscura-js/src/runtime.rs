@@ -10307,6 +10307,22 @@ mod tests {
         assert_eq!(rt.evaluate("location.hash").unwrap(), serde_json::json!("#two"));
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn push_and_replace_state_fire_no_hashchange_but_traversal_does() {
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.execute_script("push-state-hash", r#"
+            globalThis.__count = 0;
+            addEventListener('hashchange', () => __count++);
+            history.pushState(null, '', '#one');
+            history.replaceState(null, '', '#two');
+        "#).unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("[location.hash, __count]").unwrap(), serde_json::json!(["#two", 0]));
+        rt.evaluate("history.back()").unwrap();
+        rt.run_event_loop_bounded(100).await.unwrap();
+        assert_eq!(rt.evaluate("[location.hash, __count]").unwrap(), serde_json::json!(["", 1]));
+    }
+
     #[test]
     fn location_replace_with_a_fragment_replaces_the_history_entry() {
         let mut rt = setup_runtime("<html><body></body></html>");
@@ -27159,6 +27175,45 @@ mod tests {
         assert!(headers_first, "fetch must expose headers while the body is still held");
         assert!(pending_body, "headers must not mark the unfinished body as network-idle");
         assert!(!rt.has_pending_network_requests());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unread_body_stream_stops_the_download() {
+        const TOTAL: usize = 64 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = format!("http://{}/resource", listener.local_addr().unwrap());
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = sent.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let listener = listener.into_std().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\n\
+                Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").as_bytes());
+            // What arrives before the page asks for the stream is kept whole, so let it ask first.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let chunk = vec![b'x'; 64 * 1024];
+            while counter.load(std::sync::atomic::Ordering::SeqCst) < TOTAL && stream.write_all(&chunk).is_ok() {
+                counter.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        rt.execute_script("unread-stream", &format!(
+            "globalThis.reader = null; fetch({target:?}).then(r => {{ reader = r.body.getReader(); }});")).unwrap();
+        assert!(rt.resolve_promises_until(|rt| rt.evaluate("reader !== null").unwrap() == serde_json::json!(true), 5_000).await);
+        let _ = rt.run_event_loop_bounded(1_000).await;
+        let ahead = sent.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(ahead < TOTAL / 2, "{ahead} bytes were downloaded for a reader that never read");
+        let read = rt.call_function_on_for_cdp("async () => { let total = 0; for (;;) { \
+            const {value, done} = await reader.read(); if (done) return total; total += value.length; } }",
+            None, &[], true, true).await.unwrap();
+        assert_eq!(read.value.unwrap().as_f64(), Some(TOTAL as f64));
     }
 
     #[tokio::test(flavor = "current_thread")]
