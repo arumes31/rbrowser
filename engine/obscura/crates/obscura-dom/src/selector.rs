@@ -232,7 +232,8 @@ impl<'i> parser::Parser<'i> for ObscuraSelectorParser {
         _location: cssparser::SourceLocation,
         name: CowRcStr<'i>,
     ) -> Result<PseudoClass, cssparser::ParseError<'i, Self::Error>> {
-        match name.as_ref() {
+        // rbrowser: pseudo-class names are ASCII case-insensitive (`a:Hover`).
+        match name.to_ascii_lowercase().as_str() {
             "hover" => Ok(PseudoClass::Hover),
             "active" => Ok(PseudoClass::Active),
             "focus" => Ok(PseudoClass::Focus),
@@ -511,7 +512,17 @@ impl<'a> Element for DomElement<'a> {
             PseudoClass::Checked => {
                 self.tree
                     .form_control_checked(self.node_id)
-                    .unwrap_or_else(|| self.has_boolean_attr("checked") || self.has_boolean_attr("selected"))
+                    // rbrowser: only inputs and options can be checked, whatever attributes others carry.
+                    .unwrap_or_else(|| self.tree.with_node(self.node_id, |node| {
+                        match node.as_element().map(|name| name.local.as_ref()) {
+                            Some("input") => node.get_attribute("checked").is_some()
+                                && node.get_attribute("type").is_some_and(|kind| {
+                                    kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio")
+                                }),
+                            Some("option") => node.get_attribute("selected").is_some(),
+                            _ => false,
+                        }
+                    }).unwrap_or(false))
             }
             PseudoClass::PopoverOpen => self.tree.popover_open(self.node_id),
             PseudoClass::Hover => self.tree.is_hovered(self.node_id),
@@ -538,7 +549,8 @@ impl<'a> Element for DomElement<'a> {
             .with_node(self.node_id, |n| {
                 n.as_element()
                     .map(|name| {
-                        matches!(name.local.as_ref(), "a" | "area" | "link")
+                        // rbrowser: `<link href>` is not a hyperlink, so `:link` must not match it.
+                        matches!(name.local.as_ref(), "a" | "area")
                             && n.get_attribute("href").is_some()
                     })
                     .unwrap_or(false)
@@ -662,7 +674,35 @@ thread_local! {
 }
 const SELECTOR_CACHE_CAP: usize = 256;
 
+/// rbrowser: the selector parser recurses per nested block without a limit of its own, so
+/// `':is('.repeat(3e6)` from a page overflowed the stack and took every tab down.
+/// shortcut: 128 levels, raise it when a real sheet nests deeper.
+const MAX_SELECTOR_NESTING: usize = 128;
+
+/// Walks the tokens the way the selector parser does, so strings, `url(` and stray closers agree.
+fn nests_too_deeply(input: &mut cssparser::Parser<'_, '_>, levels: usize) -> bool {
+    while let Ok(token) = input.next() {
+        if !matches!(token, cssparser::Token::Function(_) | cssparser::Token::ParenthesisBlock
+            | cssparser::Token::SquareBracketBlock | cssparser::Token::CurlyBracketBlock) {
+            continue;
+        }
+        // Leaving a block early is an error of its own, so an error means "too deep" as well.
+        if levels == 0 || input.parse_nested_block(|block| {
+            Ok::<_, cssparser::ParseError<'_, ()>>(nests_too_deeply(block, levels - 1))
+        }).unwrap_or(true) {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_selector_uncached(selector: &str) -> Result<SelectorList<ObscuraSelector>, String> {
+    // Counting the openers first keeps ordinary selectors at one tokenizer pass.
+    if selector.bytes().filter(|byte| matches!(byte, b'(' | b'[' | b'{')).count() > MAX_SELECTOR_NESTING
+        && nests_too_deeply(&mut cssparser::Parser::new(&mut cssparser::ParserInput::new(selector)), MAX_SELECTOR_NESTING)
+    {
+        return Err(format!("Selector nests deeper than {MAX_SELECTOR_NESTING} levels"));
+    }
     let mut parser_input = cssparser::ParserInput::new(selector);
     let mut parser = cssparser::Parser::new(&mut parser_input);
     SelectorList::parse(&ObscuraSelectorParser, &mut parser, ParseRelative::No)
@@ -1339,11 +1379,41 @@ mod tests {
     use crate::tree::{Attribute, NodeData, ShadowRootMode};
     use crate::tree_sink::parse_html;
 
-    use super::{DomElement, SelectorKey};
+    use super::{parse_selector, DomElement, SelectorKey};
 
     /// A query for a tag the document never held is answered without a walk.
     /// It must still agree with matching every element one by one, before and
     /// after such an element appears.
+    #[test]
+    fn pseudo_classes_ignore_case_and_only_match_their_own_elements() {
+        let tree = parse_html(
+            "<link id=sheet href=a.css><a id=a href=x></a><input id=box type=CHECKBOX checked>\
+             <div id=div checked selected></div><select><option id=opt selected></select><input id=text checked>",
+        );
+        let ids = |selector: &str| tree.query_selector_all(selector).unwrap().into_iter()
+            .map(|node| tree.with_node(node, |node| node.get_attribute("id").unwrap_or("").to_string()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids(":Link"), ["a"]);
+        assert_eq!(ids(":CHECKED"), ["box", "opt"]);
+        assert!(parse_selector("a:Hover").is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_selectors_are_rejected_before_the_recursive_parser() {
+        let nested = |depth: usize| format!("{}a{}", ":is(".repeat(depth), ")".repeat(depth));
+        assert!(parse_selector(&nested(100)).is_ok());
+        assert!(parse_selector(&nested(129)).unwrap_err().contains("nests deeper"));
+        // Closers of another kind and quotes in a bad `url(` do not hide the nesting.
+        for unit in [":not(", ":is(],", ":is(url(x\"),"] {
+            assert!(parse_selector(&unit.repeat(1_000_000)).unwrap_err().contains("nests deeper"), "{unit}");
+        }
+        // Many blocks side by side are fine.
+        assert!(parse_selector(&vec![":not(.a)"; 1000].join(",")).is_ok());
+        // Parentheses in strings and comments do not nest.
+        assert!(parse_selector(&format!("[title=\"{}\"]", "(".repeat(500))).is_ok());
+        assert!(parse_selector(&format!("a/*' {}*/", "(".repeat(500))).is_ok());
+    }
+
     #[test]
     fn tag_presence_prefilter_agrees_with_per_element_matching() {
         let tree = parse_html(
