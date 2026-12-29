@@ -185,9 +185,12 @@ impl BrowserState {
     /// consume any navigation that task queued. MCP owns its pages continuously,
     /// so leaving either half for the next tool call strands timers, fetches,
     /// and location/form/click navigations while the transport waits on stdin.
-    async fn advance_active_page_tasks(&mut self) -> Result<bool, String> {
-        let reached_idle = self.page_mut().run_autonomous_event_loop_turn().await?;
-        self.finish_active_page_turn(reached_idle).await
+    async fn advance_active_page_tasks(&mut self, limit: tokio::time::Duration) -> Result<(), String> {
+        // rbrowser: only the wait for a task may be cut short; a cancelled navigation is lost.
+        if let Ok(turn) = tokio::time::timeout(limit, self.page_mut().run_autonomous_event_loop_turn()).await {
+            self.finish_active_page_turn(turn?).await?;
+        }
+        Ok(())
     }
 
     // Complete navigation outside the cancelable wait: it consumes pending state before I/O.
@@ -1338,12 +1341,18 @@ async fn tool_wait_for_function(args: &Value, state: &mut BrowserState) -> Resul
     }
 }
 
+// rbrowser: keeps fractions of a second, and refuses values that would overflow the clock and panic.
+fn wait_deadline(args: &Value) -> Result<tokio::time::Instant, String> {
+    let secs = args.get("timeout").and_then(Value::as_f64).unwrap_or(30.0).max(0.0);
+    std::time::Duration::try_from_secs_f64(secs).ok()
+        .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout))
+        .ok_or_else(|| "timeout is too large".to_string())
+}
+
 async fn tool_wait_for(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let selector = args.get("selector").and_then(Value::as_str)
         .ok_or("Missing selector parameter")?;
-    let timeout_secs = args.get("timeout").and_then(Value::as_f64).unwrap_or(30.0) as u64;
-
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+    let deadline = wait_deadline(args)?;
     // Exponential backoff: 5 -> 10 -> 20 -> ... -> 200 ms. The old fixed
     // 200ms tick added up to a full poll cycle of latency every time;
     // a selector that appears in 30ms now returns in ~35ms instead of
@@ -1363,12 +1372,7 @@ async fn tool_wait_for(args: &Value, state: &mut BrowserState) -> Result<String,
         }
 
         let tick = tokio::time::Duration::from_millis(tick_ms);
-        match tokio::time::timeout(tick, state.advance_active_page_tasks()).await {
-            Ok(result) => {
-                result?;
-            }
-            Err(_) => {}
-        }
+        state.advance_active_page_tasks(tick).await?;
         if tick_ms < 200 { tick_ms = (tick_ms * 2).min(200); }
     }
 }
@@ -1570,8 +1574,6 @@ fn rebuild_interactive_refs(state: &mut BrowserState) -> Result<(), String> {
 }
 
 async fn tool_back(state: &mut BrowserState) -> Result<String, String> {
-    let history_url = state.page_mut().with_dom(|_| ()).map(|_| ());
-    let _ = history_url;
     // We track simple page history on the Page itself; navigate to the
     // entry before the cursor.
     let page = state.page_mut();
@@ -1579,16 +1581,7 @@ async fn tool_back(state: &mut BrowserState) -> Result<String, String> {
         return Err("No previous page in history.".to_string());
     }
     let prev_idx = page.history_index - 1;
-    let url = page.history[prev_idx].clone();
-    page.set_history_index(prev_idx);
-    let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
-    let stash = (page.history.clone(), page.history_index);
-    state.interactive_refs.clear();
-    state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
-    let page = state.page_mut();
-    page.history = stash.0;
-    page.history_index = stash.1;
-    Ok(format!("Back to {url}"))
+    Ok(format!("Back to {}", go_to_history_entry(state, prev_idx).await?))
 }
 
 async fn tool_forward(state: &mut BrowserState) -> Result<String, String> {
@@ -1597,16 +1590,29 @@ async fn tool_forward(state: &mut BrowserState) -> Result<String, String> {
         return Err("No forward page in history.".to_string());
     }
     let next_idx = page.history_index + 1;
-    let url = page.history[next_idx].clone();
-    page.set_history_index(next_idx);
+    Ok(format!("Forward to {}", go_to_history_entry(state, next_idx).await?))
+}
+
+async fn go_to_history_entry(state: &mut BrowserState, index: usize) -> Result<String, String> {
+    let page = state.page_mut();
+    let previous = page.history_index;
+    let url = page.history[index].clone();
+    page.set_history_index(index);
     let condition = obscura_browser::lifecycle::WaitUntil::DomContentLoaded;
     let stash = (page.history.clone(), page.history_index);
     state.interactive_refs.clear();
-    state.page_mut().navigate_with_wait(&url, condition).await.map_err(|e| e.to_string())?;
+    let result = state.page_mut().navigate_with_wait(&url, condition).await;
     let page = state.page_mut();
+    if let Err(error) = result {
+        // rbrowser: the old page is still shown, so the next back must start from it.
+        if page.url_string() != url {
+            page.set_history_index(previous);
+        }
+        return Err(error.to_string());
+    }
     page.history = stash.0;
     page.history_index = stash.1;
-    Ok(format!("Forward to {url}"))
+    Ok(url)
 }
 
 async fn tool_reload(state: &mut BrowserState) -> Result<String, String> {
@@ -1673,8 +1679,7 @@ fn tool_clear_cookies(state: &BrowserState) -> Result<String, String> {
 async fn tool_wait_for_text(args: &Value, state: &mut BrowserState) -> Result<String, String> {
     let needle = args.get("text").and_then(Value::as_str)
         .ok_or("Missing text parameter")?;
-    let timeout_secs = args.get("timeout").and_then(Value::as_f64).unwrap_or(30.0) as u64;
-    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+    let deadline = wait_deadline(args)?;
     let escaped = serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".to_string());
     let js = format!(r#"(function(){{
         var t = (document.body && (document.body.innerText || document.body.textContent)) || '';
@@ -1691,12 +1696,7 @@ async fn tool_wait_for_text(args: &Value, state: &mut BrowserState) -> Result<St
             return Err(format!("Timeout waiting for text {needle:?}"));
         }
         let tick = tokio::time::Duration::from_millis(tick_ms);
-        match tokio::time::timeout(tick, state.advance_active_page_tasks()).await {
-            Ok(result) => {
-                result?;
-            }
-            Err(_) => {}
-        }
+        state.advance_active_page_tasks(tick).await?;
         if tick_ms < 200 { tick_ms = (tick_ms * 2).min(200); }
     }
 }
@@ -1760,7 +1760,8 @@ fn tool_detect_forms(state: &mut BrowserState) -> Result<String, String> {
         return out;
     })()"#;
     let val = evaluate_tool_script(page, js)?;
-    if val.is_null() {
+    // rbrowser: a page without forms gives an empty array, not null.
+    if val.is_null() || val.as_array().is_some_and(Vec::is_empty) {
         return Ok("No forms found.".to_string());
     }
     serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
@@ -2156,7 +2157,8 @@ fn extract_text(dom: &obscura_dom::DomTree, node_id: obscura_dom::NodeId, contex
 /// of surrounding context so the agent can locate the section without
 /// pulling the whole page into its window.
 fn tool_search(args: &Value, state: &mut BrowserState) -> Result<String, String> {
-    let query = args.get("query").and_then(Value::as_str)
+    // rbrowser: an empty query matches at every step without ever moving on.
+    let query = args.get("query").and_then(Value::as_str).filter(|query| !query.is_empty())
         .ok_or("Missing query parameter")?;
     let case_sensitive = args.get("case_sensitive").and_then(Value::as_bool).unwrap_or(false);
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
@@ -2225,7 +2227,7 @@ fn search_body(
         let match_start = to_body(hs_abs);
         let match_end = to_body(hs_abs + needle.len());
         let mut start = match_start.saturating_sub(context);
-        let mut end = (match_end + context).min(body.len());
+        let mut end = match_end.saturating_add(context).min(body.len()); // rbrowser: context is the caller's number
         // start/end can land inside a multi-byte character; snap to char
         // boundaries before slicing or body[..start] panics (#257).
         while start > 0 && !body.is_char_boundary(start) { start -= 1; }
@@ -3599,6 +3601,71 @@ mod tests {
         }), &mut state).await.expect("a navigation longer than one poll must finish");
         assert_eq!(state.page_mut().url_string(), url);
         server.await.unwrap();
+    }
+
+    /// rbrowser: the wait tools poll in slices shorter than a server's answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn selector_and_text_waits_finish_a_navigation_longer_than_a_tick() {
+        use tokio::io::AsyncReadExt;
+
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        for tool in ["selector", "text"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/landed", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\nConnection: close\r\n\r\n<p id=landed>done</p>").await;
+            });
+            let mut state = BrowserState::new(None, None, false);
+            state.page_mut().navigate("data:text/html,<p>waiting</p>").await.unwrap();
+            evaluate_tool_script(state.page_mut(), &format!(
+                "setTimeout(() => location.href = {}, 0); true", serde_json::to_string(&url).unwrap()
+            )).unwrap();
+            let result = match tool {
+                "selector" => tool_wait_for(&json!({"selector": "#landed", "timeout": 3}), &mut state).await,
+                _ => tool_wait_for_text(&json!({"text": "done", "timeout": 3}), &mut state).await,
+            };
+            result.unwrap_or_else(|error| panic!("{tool}: {error}"));
+            assert_eq!(state.page_mut().url_string(), url, "{tool}");
+        }
+    }
+
+    /// rbrowser: caller numbers and empty strings that used to panic, spin or be rounded away.
+    #[tokio::test(flavor = "current_thread")]
+    async fn tools_bound_their_arguments() {
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>idle page</p>").await.unwrap();
+        let args = json!({"selector": "#none", "text": "none", "timeout": 1e300});
+        assert_eq!(tool_wait_for(&args, &mut state).await.unwrap_err(), "timeout is too large");
+        assert_eq!(tool_wait_for_text(&args, &mut state).await.unwrap_err(), "timeout is too large");
+        let started = std::time::Instant::now();
+        assert!(tool_wait_for(&json!({"selector": "#none", "timeout": 0.5}), &mut state).await.is_err());
+        assert!(started.elapsed() >= std::time::Duration::from_millis(500), "half a second is not zero");
+
+        assert!(tool_search(&json!({"query": ""}), &mut state).is_err());
+        let found = tool_search(&json!({"query": "idle", "context_chars": u64::MAX}), &mut state).unwrap();
+        assert!(found.contains("idle page"), "{found}");
+        assert_eq!(tool_detect_forms(&mut state).unwrap(), "No forms found.");
+    }
+
+    /// rbrowser: a failed back or forward leaves the cursor on the page still shown.
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_history_navigation_keeps_the_cursor() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gone = format!("http://{}/gone", listener.local_addr().unwrap());
+        drop(listener);
+        let mut state = BrowserState::new(None, None, false);
+        state.page_mut().navigate("data:text/html,<p>here</p>").await.unwrap();
+        let here = state.page_mut().url_string();
+        state.page_mut().set_history(vec![gone.clone(), here, gone], 1);
+        assert!(tool_back(&mut state).await.is_err());
+        assert_eq!(state.page_mut().history_index, 1);
+        assert!(tool_forward(&mut state).await.is_err());
+        assert_eq!(state.page_mut().history_index, 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
