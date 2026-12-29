@@ -5756,3 +5756,33 @@ fn a_functional_zero_basis_preserves_intrinsic_column_content() {
         assert_eq!(rect.height, 100.0, "{basis}: {rect:?}");
     }
 }
+
+#[test]
+fn hostile_depth_and_font_sizes_stay_bounded() {
+    // The engine lays out on a 512 MiB stack.
+    std::thread::Builder::new()
+        .stack_size(512 * 1024 * 1024)
+        .spawn(|| {
+            // The parser caps nesting at 512; scripts can append deeper.
+            let tree = parse_html("<style>body { counter-reset:c } div { counter-increment:c }</style><div id=top></div>");
+            let top = tree.get_element_by_id("top").unwrap();
+            let mut chain = vec![top];
+            for _ in 0..20_000 {
+                let child = tree.clone_node(top, false).unwrap();
+                tree.append_child(*chain.last().unwrap(), child);
+                chain.push(child);
+            }
+            let layout = layout_dom(&tree, (400.0, 200.0));
+            assert_eq!(layout.styles[&chain[1_000]].display, obscura_render::Display::Block);
+            assert_eq!(layout.styles[&chain[3_000]].display, obscura_render::Display::None);
+
+            let tree = parse_html("<style>#a { font-size:1e9px } #a::before { content:'x'; font-size:1e9px }</style><p id=a>x");
+            let layout = layout_dom(&tree, (400.0, 200.0));
+            let style = &layout.styles[&tree.get_element_by_id("a").unwrap()];
+            assert_eq!(style.font_size, Some(4096.0));
+            assert_eq!(style.before_pseudo.as_ref().unwrap().font_size, Some(4096.0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
