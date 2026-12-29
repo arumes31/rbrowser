@@ -32,6 +32,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `RBROWSER_RUSTLS` works in the real app; settings saved with a byte order mark are read.
 - "Restart to update" saves the profile before the new version starts.
 - Pages: `background` with position and colour in any order, `@import` with `layer` or `;` in the URL (Google Fonts), `inherit`, percent opacity, icons with framework attributes, iframe error pages, `_top`/`_parent` links, search forms, canvas `drawImage`, workers, and duplicate ids.
+- Network: answers that stream longer than 30 seconds are no longer cut off, an unread download stops filling memory, one broken cookie no longer blocks a whole site, and cookies, redirects, repeated headers and non-ASCII headers follow the standards.
+- Input: Enter presses the focused button or link, a page can cancel Enter, and Delete removes a whole emoji.
 - Deferred signed `calc()` insets on `position: absolute` and `position: relative` elements and pseudos.
 - Text baseline alignment for single-line `<input>` and `<select>` controls, plus UA `overflow: auto` on `<textarea>`.
 - HTML `[popover]` UA hiding rule and live `:popover-open` pseudo-class synchronization across DOM, JS, and render.

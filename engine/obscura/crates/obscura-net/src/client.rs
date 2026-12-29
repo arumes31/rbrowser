@@ -34,10 +34,10 @@ pub(crate) fn configured_root_paths() -> Vec<std::path::PathBuf> {
     paths
 }
 
-fn configured_root_certificates() -> &'static [reqwest::Certificate] {
+fn configured_root_certificates() -> Vec<reqwest::Certificate> {
     static ROOTS: OnceLock<Vec<reqwest::Certificate>> = OnceLock::new();
 
-    ROOTS.get_or_init(|| {
+    let load = || {
         let mut certificates = Vec::new();
         for path in configured_root_paths() {
             let bytes = match std::fs::read(&path) {
@@ -58,7 +58,9 @@ fn configured_root_certificates() -> &'static [reqwest::Certificate] {
             }
         }
         certificates
-    })
+    };
+    // rbrowser: tests change the variables, so there the first test must not decide for the others.
+    if cfg!(test) { load() } else { ROOTS.get_or_init(load).clone() }
 }
 
 /// Whether SSL_CERT_FILE / SSL_CERT_DIR request a custom TLS trust store. A
@@ -1628,7 +1630,7 @@ impl ObscuraHttpClient {
                 std::env::var_os("SSL_CERT_FILE").as_deref(), std::env::var_os("SSL_CERT_DIR").as_deref(),
             ) {
                 for certificate in configured_root_certificates() {
-                    builder = builder.add_root_certificate(certificate.clone());
+                    builder = builder.add_root_certificate(certificate);
                 }
             } else if let Some(tls) = crate::tls::client_config() {
                 // rbrowser: also accept servers that leave out their intermediate (tls.rs).
@@ -4020,11 +4022,6 @@ mod ssrf_tests {
 
         (port, ca_cert.pem())
     }
-
-    // The two configured-roots tests set/rely on SSL_CERT_FILE, which is
-    // cached once per process at client build. They are only correct under
-    // `cargo nextest` (one process per test), the same constraint the whole
-    // workspace already has.
 
     #[tokio::test]
     async fn configured_roots_trust_a_private_ca_via_ssl_cert_file() {

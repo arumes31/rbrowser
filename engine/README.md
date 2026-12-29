@@ -1146,3 +1146,13 @@ Every change is marked with an `rbrowser:` comment.
   the first rule; stylesheets and frame scripts with an HTTP error are ignored; 204/205 keep the page
   (`net::ERR_ABORTED`); `data:` URLs follow the Fetch standard (a raw `#` starts the fragment); only
   `file:` documents import `file:` modules.
+- **Scripted responses**: the 30 s limit covers the wait for the headers only; bodies may run up to 24 h, except
+  loads the page itself waits for. `Response.body` has backpressure: at most 32 unread chunks (about 0.5 MiB
+  each) are held, then the socket is left alone. Repeated header lines combine.
+- **Redirects**: 301/302 turn only POST into GET, the fragment is kept, and `Cookie` / `Proxy-Authorization`
+  set by the caller do not cross origins.
+- **Cookies**: those with control characters are dropped, also on import; the `Cookie` header is ordered by
+  path length, then age; two-digit expiry years count.
+- **`wss:`** uses `SSL_CERT_FILE`/`SSL_CERT_DIR` on rustls and repairs incomplete chains on the Chrome-like
+  transport.
+- **`history.pushState`/`replaceState`** fire no `hashchange`; a clicked hash link navigates like `location.hash`.
