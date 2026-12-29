@@ -1330,7 +1330,7 @@ async fn read_body_capped(
                 "response body exceeds the maximum of {max} bytes"
             )));
         }
-        buf.push_chunk(&chunk);
+        buf.push_chunk(&chunk).await;
     }
     Ok(buf.take_kept())
 }
@@ -1609,7 +1609,7 @@ struct FetchBodyResource {
 
 /// rbrowser: the chunks of a body read through `Response.body` (op_fetch_body_stream).
 struct FetchChunkResource {
-    rx: RefCell<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>,
+    rx: RefCell<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     cancel: Rc<CancelHandle>,
 }
 
@@ -1727,7 +1727,9 @@ async fn fetch_body_result(
     stream: obscura_net::client::BodyStreamSlot,
 ) -> Result<String, deno_error::JsErrorBox> {
     if internal_load {
-        let bytes = body.await?;
+        // rbrowser: the page waits for these, so a stalled body must still end.
+        let bytes = tokio::time::timeout(fetch_timeout(), body).await
+            .map_err(|_| deno_error::JsErrorBox::generic("operation timed out"))??;
         metadata["body"] = serde_json::json!(String::from_utf8_lossy(&bytes));
         metadata["bodyBase64"] = serde_json::json!(BASE64.encode(&bytes));
     } else {
@@ -4972,6 +4974,11 @@ fn page_fetch_sends_origin(method: &str, cross_origin: bool, mode: &str, destina
         && (!matches!(method, "GET" | "HEAD") || (mode == "cors" && destination != "Document"))
 }
 
+/// rbrowser: Fetch spec, HTTP-redirect fetch: 301/302 turn only POST into GET, 303 all but GET and HEAD.
+fn redirect_becomes_get(status: u16, method: &str) -> bool {
+    (matches!(status, 301 | 302) && method == "POST") || (status == 303 && !matches!(method, "GET" | "HEAD"))
+}
+
 /// Strip headers that must not survive a redirect. On a redirect that changes
 /// origin, credential headers (`Authorization`, `Proxy-Authorization`, an
 /// explicit `Cookie`) are removed so they are not forwarded to a different
@@ -5828,7 +5835,9 @@ async fn fetch_url_inner(
     let response = loop {
         let mut req = client
             .request(current_method.clone(), &current_url)
-            .timeout(fetch_timeout());
+            // rbrowser: reqwest's timeout includes the body and cut off streamed answers;
+            // fetch_timeout() bounds the wait for the headers below.
+            .timeout(std::time::Duration::from_secs(24 * 60 * 60));
 
         let current_is_cross_origin = request_origin(&current_url)
             .map(|request_origin| request_origin != page_origin)
@@ -5892,7 +5901,8 @@ async fn fetch_url_inner(
                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 PageInFlightGuard(counter.clone())
             });
-            on_net_runtime(req.send()).await?
+            tokio::time::timeout(fetch_timeout(), on_net_runtime(req.send())).await
+                .map_err(|_| deno_error::JsErrorBox::generic("operation timed out"))??
                 .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?
         };
 
@@ -5900,9 +5910,7 @@ async fn fetch_url_inner(
             if let Some(ref jar) = cookie_jar {
                 if let Ok(parsed_url) = url::Url::parse(&current_url) {
                     for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
-                        if let Ok(s) = val.to_str() {
-                            jar.set_cookie(s, &parsed_url);
-                        }
+                        jar.set_cookie(&obscura_net::client::header_text(val.as_bytes()), &parsed_url);
                     }
                 }
             }
@@ -5942,8 +5950,7 @@ async fn fetch_url_inner(
         let location_header = resp
             .headers()
             .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+            .map(|v| obscura_net::client::header_text(v.as_bytes()));
         let Some(location) = location_header else {
             // 3xx without a Location header is not actually a redirect.
             break resp;
@@ -5986,8 +5993,7 @@ async fn fetch_url_inner(
 
         // Browser semantics: 301/302/303 downgrade to GET with no body.
         // 307/308 preserve method and body.
-        let status_code = resp.status().as_u16();
-        let downgraded_to_get = status_code == 301 || status_code == 302 || status_code == 303;
+        let downgraded_to_get = redirect_becomes_get(resp.status().as_u16(), current_method.as_str());
         if downgraded_to_get {
             current_method = reqwest::Method::GET;
             current_body.clear();
@@ -6005,11 +6011,12 @@ async fn fetch_url_inner(
     let redirected = redirects_followed > 0;
     let status = response.status().as_u16();
 
-    let resp_headers: std::collections::HashMap<String, String> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
+    // rbrowser: repeated header lines combine; the last one used to win.
+    let mut resp_headers = std::collections::HashMap::new();
+    for (k, v) in response.headers() {
+        obscura_net::client::merge_response_header(
+            &mut resp_headers, k.to_string(), obscura_net::client::header_text(v.as_bytes()));
+    }
 
     let final_is_cross_origin = request_origin(&current_url)
         .map(|request_origin| request_origin != page_origin)
@@ -6265,7 +6272,7 @@ async fn stealth_fetch_all(
             .to_string());
         }
         // Browser semantics: 301/302/303 downgrade to GET with no body.
-        let downgraded_to_get = r.status == 301 || r.status == 302 || r.status == 303;
+        let downgraded_to_get = redirect_becomes_get(r.status, &current_method);
         if downgraded_to_get {
             current_method = "GET".to_string();
             current_body.clear();
@@ -7237,6 +7244,16 @@ mod tests {
     fn random_bytes_within_limits() {
         let buf = random_bytes(32).expect("an ordinary draw must succeed");
         assert_eq!(buf.len(), 32, "draw must return the requested length");
+    }
+
+    #[test]
+    fn redirects_change_only_the_methods_the_fetch_spec_names() {
+        for (status, method, get) in [
+            (301, "POST", true), (302, "POST", true), (302, "PUT", false), (301, "HEAD", false), (302, "DELETE", false),
+            (303, "PUT", true), (303, "HEAD", false), (307, "POST", false), (308, "POST", false),
+        ] {
+            assert_eq!(super::redirect_becomes_get(status, method), get, "{status} {method}");
+        }
     }
 
     // SEC-005 / #581 — op_fetch_url must not buffer an unbounded response body.

@@ -10816,25 +10816,26 @@ if (typeof Response === 'undefined') {
             const chunks = fetchBody && fetchBody.resource.consumers === 1
               ? __obscuraCore.ops.op_fetch_body_stream(fetchBody.resource.rid) : 0;
             if (chunks) {
-              this._bodyChunks = chunks;
-              (async () => {
-                try {
-                  for (;;) {
-                    const bytes = await __obscuraCore.ops.op_fetch_body_chunk(chunks);
-                    if (!bytes.length) break;
-                    controller.enqueue(bytes);
-                  }
-                  deliver(await fetchBody.promise);
-                } catch (error) {
-                  try { controller.error(error); } catch (e) {}
-                } finally {
-                  __obscuraCore.ops.op_try_close(chunks);
-                }
-              })();
+              this._bodyChunks = chunks; // read by pull()
               return;
             }
             if (fetchBody) fetchBody.promise.then(deliver, error => controller.error(error));
             else deliver(this._bodyBytes);
+          },
+          // rbrowser: one chunk per pull, so an unread stream stops the download (backpressure).
+          pull: async (controller) => {
+            const chunks = this._bodyChunks;
+            if (!chunks) return;
+            try {
+              const bytes = await __obscuraCore.ops.op_fetch_body_chunk(chunks);
+              if (bytes.length) { controller.enqueue(bytes); return; }
+              const rest = await this._fetchBody.promise;
+              if (rest.length) controller.enqueue(rest);
+              controller.close();
+            } catch (error) {
+              try { controller.error(error); } catch (e) {}
+            }
+            __obscuraCore.ops.op_try_close(chunks);
           },
           cancel: () => {
             this._bodyUsed = true;
@@ -14012,6 +14013,7 @@ function _abortResponseBody(response, reason) {
   response._bodyAborted = true;
   response._bodyAbortReason = reason;
   if (response._bodyStream) response._bodyStream._controller.error(reason);
+  if (response._bodyChunks) __obscuraCore.ops.op_try_close(response._bodyChunks); // rbrowser: no pull() follows
 }
 function _attachResponseAbort(response, signal) {
   if (signal && !response._bodyNull) {

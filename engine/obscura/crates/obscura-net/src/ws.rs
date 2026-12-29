@@ -120,15 +120,29 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let header = |name: &str| response.headers().get_all(name).iter()
-        .filter_map(|value| value.to_str().ok().map(str::to_string)).collect::<Vec<_>>();
+        .map(|value| crate::client::header_text(value.as_bytes())).collect::<Vec<_>>();
     let protocol = header("sec-websocket-protocol").into_iter().next().unwrap_or_default();
     spawn_pump(socket, protocol, header("set-cookie"), decode_tungstenite, encode_tungstenite)
+}
+
+/// Adds the certificates of a PEM bundle, or of one DER file; what does not parse is skipped.
+fn add_root_file(roots: &mut rustls::RootCertStore, bytes: &[u8]) {
+    use rustls::pki_types::{pem::PemObject, CertificateDer};
+    let mut certificates: Vec<_> = CertificateDer::pem_slice_iter(bytes).flatten().collect();
+    if certificates.is_empty() {
+        certificates.push(CertificateDer::from(bytes.to_vec()));
+    }
+    roots.add_parsable_certificates(certificates);
 }
 
 fn webpki_config() -> rustls::ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // rbrowser: SSL_CERT_FILE/SSL_CERT_DIR count for wss as they do for https.
+    for path in crate::client::configured_root_paths() {
+        add_root_file(&mut roots, &std::fs::read(path).unwrap_or_default());
+    }
     rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(rustls::ALL_VERSIONS).expect("ring supports TLS 1.2 and 1.3")
         .with_root_certificates(roots)
@@ -165,20 +179,21 @@ impl crate::wreq_client::StealthHttpClient {
     /// Connects through the Chrome-like client: its TLS handshake, certificate store, proxy and
     /// SSRF-guarded resolver.
     pub async fn connect_websocket(&self, handshake: WsHandshake) -> Result<WsConnection, ObscuraNetError> {
-        let client = self.client()?;
-        // The client defaults are a navigation's (Sec-Fetch-Dest: document, Accept: text/html).
-        let mut builder = client.websocket(handshake.url.as_str()).default_headers(false);
-        for (name, value) in handshake_headers(&handshake) {
-            if name != "Sec-WebSocket-Protocol" {
-                builder = builder.header(name, value);
+        let response = self.send_websocket(&handshake.url, |client| {
+            // The client defaults are a navigation's (Sec-Fetch-Dest: document, Accept: text/html).
+            let mut builder = client.websocket(handshake.url.as_str()).default_headers(false);
+            for (name, value) in handshake_headers(&handshake) {
+                if name != "Sec-WebSocket-Protocol" {
+                    builder = builder.header(name, value);
+                }
             }
-        }
-        if !handshake.protocols.is_empty() {
-            builder = builder.protocols(handshake.protocols.clone());
-        }
-        let response = builder.send().await.map_err(|error| ObscuraNetError::Network(error.to_string()))?;
+            if !handshake.protocols.is_empty() {
+                builder = builder.protocols(handshake.protocols.clone());
+            }
+            builder
+        }).await?;
         let set_cookies = response.headers().get_all("set-cookie").iter()
-            .filter_map(|value| value.to_str().ok().map(str::to_string)).collect();
+            .map(|value| crate::client::header_text(value.as_bytes())).collect();
         let socket = response.into_websocket().await.map_err(|error| ObscuraNetError::Network(error.to_string()))?;
         let protocol = socket.protocol().and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
         Ok(spawn_pump(socket, protocol, set_cookies, decode_wreq, encode_wreq))
@@ -271,6 +286,21 @@ async fn pump<S, M, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_files_are_read_as_pem_bundle_or_der() {
+        let certificate = || {
+            let key = rcgen::KeyPair::generate().unwrap();
+            rcgen::CertificateParams::new(vec!["a.test".to_string()]).unwrap().self_signed(&key).unwrap()
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        add_root_file(&mut roots, (certificate().pem() + &certificate().pem()).as_bytes());
+        assert_eq!(roots.len(), 2);
+        add_root_file(&mut roots, certificate().der());
+        assert_eq!(roots.len(), 3);
+        add_root_file(&mut roots, b"not a certificate");
+        assert_eq!(roots.len(), 3);
+    }
 
     /// Echoes text and binary, records Origin/Cookie/protocols, answers "bye" with close 4001.
     async fn echo_server() -> (u16, tokio::sync::oneshot::Receiver<(String, String, String, String)>) {
