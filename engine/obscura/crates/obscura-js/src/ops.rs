@@ -117,6 +117,13 @@ pub enum CachedNetworkResponseBody {
 }
 
 impl CachedNetworkResponseBody {
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw { bytes, .. } | Self::Bytes { bytes, .. } => bytes.len(),
+            Self::Encoded(body) => body.body.len(),
+        }
+    }
+
     pub fn raw(bytes: &[u8], content_type: Option<&str>) -> Self {
         Self::Raw { bytes: bytes.to_vec(), content_type: content_type.map(str::to_string) }
     }
@@ -278,7 +285,9 @@ impl NavigationTiming {
 /// This implementation retains insertion order for reproducible enumeration.
 const LOCAL_STORAGE_ORIGIN_LIMIT: usize = 5 * 1024 * 1024;
 const LOCAL_STORAGE_TOTAL_LIMIT: usize = 32 * 1024 * 1024;
-const LOCAL_STORAGE_ORIGIN_COUNT_LIMIT: usize = 256;
+// rbrowser: at 256, a profile that had stored for 256 sites refused every further one for good. The
+// byte limits bound the data; this only guards the map.
+const LOCAL_STORAGE_ORIGIN_COUNT_LIMIT: usize = 65_536;
 
 #[derive(Clone, Default)]
 struct OriginStorageEntries {
@@ -591,6 +600,10 @@ pub struct ObscuraState {
     pub pending_popups: Vec<PendingPopup>,
     /// rbrowser: the last popup token handed out; tokens start at 1, 0 names this page's opener.
     pub last_window_token: u32,
+    /// rbrowser: when real input last reached this document, and whether it ever did (see
+    /// `op_user_activation`). Host input sets it; script cannot.
+    pub(crate) last_user_activation: Option<std::time::Instant>,
+    pub(crate) had_user_activation: bool,
     /// rbrowser: messages, closes and navigations for windows in other pages (the opener or a popup).
     pub pending_window_requests: Vec<WindowRequest>,
     /// The tab's session history as the owning page sees it: entry URLs, the
@@ -612,6 +625,7 @@ pub struct ObscuraState {
     // `op_binding_called` op. Drained by the CDP layer after each dispatch
     // and emitted as `Runtime.bindingCalled` events.
     pub pending_binding_calls: Vec<(String, String)>,
+    pub(crate) pending_binding_bytes: usize,
     // Console calls and uncaught script exceptions, in occurrence order.
     // The CDP layer drains this after commands and autonomous event-loop turns.
     pub pending_runtime_events: VecDeque<RuntimeEvent>,
@@ -980,6 +994,9 @@ impl ObscuraState {
             intercept_url_patterns: Vec::new(),
             intercept_page_id: String::new(),
             pending_binding_calls: Vec::new(),
+            pending_binding_bytes: 0,
+            last_user_activation: None,
+            had_user_activation: false,
             pending_runtime_events: VecDeque::new(),
             runtime_events_enabled: false,
             pending_console_messages: VecDeque::new(),
@@ -1230,9 +1247,13 @@ pub(crate) fn record_network_completion(
     if max_entries > 0 && max_bytes > 0 && event.body_size <= max_bytes {
         gs.network_response_bodies.insert(event.request_id.clone(), body(&event));
         gs.network_response_body_order.push_back(event.request_id.clone());
-        while gs.network_response_body_order.len() > max_entries {
-            if let Some(oldest) = gs.network_response_body_order.pop_front() {
-                gs.network_response_bodies.remove(&oldest);
+        // rbrowser: also bounded in total: 128 bodies of 2 MiB held 256 MiB per tab.
+        const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+        let mut total = gs.network_response_bodies.values().map(CachedNetworkResponseBody::len).sum::<usize>();
+        while gs.network_response_body_order.len() > max_entries || total > MAX_TOTAL_BYTES {
+            let Some(oldest) = gs.network_response_body_order.pop_front() else { break };
+            if let Some(body) = gs.network_response_bodies.remove(&oldest) {
+                total -= body.len();
             }
         }
     }
@@ -1390,9 +1411,12 @@ async fn op_ws_connect(
     state: Rc<RefCell<OpState>>,
     #[string] url: String,
     #[serde] protocols: Vec<String>,
-    #[string] origin: String,
+    frame_id: u32,
 ) -> serde_json::Value {
     let fail = |error: String| serde_json::json!({ "error": error });
+    // rbrowser: read here, not from the page's `location`, which script can forge.
+    let origin = navigation_state(&state.borrow(), frame_id).map(|document| document_origin(&document.borrow()));
+    let Some(origin) = origin else { return fail("the document is gone".into()) };
     let Ok(parsed) = url::Url::parse(&url) else { return fail("invalid URL".into()) };
     if !matches!(parsed.scheme(), "ws" | "wss") {
         return fail("not a WebSocket URL".into());
@@ -1670,7 +1694,7 @@ fn op_fetch_url_sync(
     #[string] method: String,
     #[string] headers_json: String,
     #[buffer] body: JsBuffer,
-    #[string] origin: String,
+    frame_id: u32,
     #[string] credentials: String,
     timeout_ms: u32,
 ) -> Result<String, deno_error::JsErrorBox> {
@@ -1684,7 +1708,7 @@ fn op_fetch_url_sync(
         return Ok(serde_json::json!({ "syncUnavailable": true }).to_string());
     }
     let request = async {
-        let raw = fetch_url_inner(state.clone(), url, method, headers_json, body, origin, "cors".into(),
+        let raw = fetch_url_inner(state.clone(), url, method, headers_json, body, frame_id, "cors".into(),
             credentials, "XHR".into(), None).await?;
         let mut metadata: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))?;
@@ -1696,7 +1720,8 @@ fn op_fetch_url_sync(
         Ok(metadata.to_string())
     };
     let limit = std::time::Duration::from_millis(if timeout_ms == 0 { 120_000 } else { u64::from(timeout_ms) });
-    let timer = net_runtime().spawn(tokio::time::sleep(limit));
+    // rbrowser: built inside the task: a Sleep made here belongs to this blocked thread's timer.
+    let timer = net_runtime().spawn(async move { tokio::time::sleep(limit).await });
     let _scope = SyncFetchScope::enter();
     match block_on(select(Box::pin(request), timer)) {
         Either::Left((result, timer)) => { timer.abort(); result }
@@ -2187,15 +2212,32 @@ pub fn frame_state(op_state: &OpState, frame_id: u32) -> SharedState {
         return page();
     }
     match op_state.try_borrow::<Rc<RefCell<RealmStates>>>() {
-        Some(registry) => registry.borrow().by_frame_id(frame_id).unwrap_or_else(page),
+        Some(registry) => registry.borrow().by_frame_id(frame_id).unwrap_or_else(detached_state),
         None => page(),
     }
+}
+
+/// rbrowser: what a retired frame's still running script gets: no document, storage or cookies.
+/// It must never fall back to the page's state, which can be another origin's.
+fn detached_state() -> SharedState {
+    let mut state = ObscuraState::new();
+    state.inherited_origin = Some("null".to_string());
+    Rc::new(RefCell::new(state))
+}
+
+/// rbrowser: a document's serialized origin. Security checks use this, never an origin that page
+/// script computed (a page can replace `URL` or `location` helpers).
+pub(crate) fn document_origin(state: &ObscuraState) -> String {
+    state.inherited_origin.clone().unwrap_or_else(|| {
+        url::Url::parse(&state.url).map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| "null".to_string())
+    })
 }
 
 /// The state of the realm running right now, or the page's when the caller is
 /// the page itself.
 ///
-/// A page with no frames pays only an `is_empty` check: looking up the current
+/// A page that never had a frame pays only a counter check: looking up the current
 /// context is not free, and `op_dom` is the hottest op in the system.
 pub fn realm_state(scope: &mut v8::PinScope, op_state: &OpState) -> SharedState {
     let page = || op_state.borrow::<SharedState>().clone();
@@ -2204,19 +2246,20 @@ pub fn realm_state(scope: &mut v8::PinScope, op_state: &OpState) -> SharedState 
         None => return page(),
     };
     let registry = registry.borrow();
-    if registry.entries.is_empty() {
+    if registry.last_frame_context == 0 {
         return page();
     }
     // Not `get_current_context`: an op is a native function bound in the page
     // realm, so V8 reports that realm as current no matter who called it. This
     // one answers "whose code is running", which is the question.
     let current = scope.get_entered_or_microtask_context();
-    registry
-        .entries
-        .iter()
-        .find(|(context, _, _)| *context == current)
-        .map(|(_, _, state)| state.clone())
-        .unwrap_or_else(page)
+    if let Some((_, _, state)) = registry.entries.iter().find(|(context, _, _)| *context == current) {
+        return state.clone();
+    }
+    // rbrowser: the page, or a retired frame, which its initialization marked with its frame id.
+    let owner = current.get_embedder_data(scope, DOCUMENT_OWNER_SLOT)
+        .and_then(|owner| owner.uint32_value(scope)).unwrap_or(0);
+    if owner == 0 { page() } else { detached_state() }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -4748,6 +4791,10 @@ fn op_console_msg(
         _ => tracing::info!(target: "obscura::console", "{}", msg),
     }
 
+    // rbrowser: the queues hold 1,024 entries each; without a size bound a page logging a huge
+    // string in a loop ends the process. shortcut: longer messages reach DevTools cut short.
+    const MAX_CONSOLE_MESSAGE: usize = 64 * 1024;
+    let msg = &msg[..msg.floor_char_boundary(MAX_CONSOLE_MESSAGE)];
     let page = state.borrow::<SharedState>().clone();
     let mut page = page.borrow_mut();
     if page.console_messages_enabled {
@@ -4760,8 +4807,13 @@ fn op_console_msg(
     if !page.runtime_events_enabled {
         return;
     }
-    let Ok(args) = serde_json::from_str::<Vec<serde_json::Value>>(args_json) else {
-        return;
+    let args = if args_json.len() > MAX_CONSOLE_MESSAGE {
+        vec![serde_json::json!({ "type": "string", "value": msg })]
+    } else {
+        let Ok(args) = serde_json::from_str::<Vec<serde_json::Value>>(args_json) else {
+            return;
+        };
+        args
     };
     if page.pending_runtime_events.len() >= 1_024 {
         page.pending_runtime_events.pop_front();
@@ -4947,7 +4999,7 @@ fn page_fetch_metadata(
     if destination == "Document" {
         headers.push(("upgrade-insecure-requests", "1".to_string()));
     }
-    // A frame realm can share the page's state, so the document URL counts only for its own origin.
+    // An inherited or opaque origin differs from the document URL's; the URL counts only for its own.
     let referrer = url::Url::parse(document_url).ok()
         .filter(|url| url.origin().ascii_serialization() == page_origin)
         .or(source);
@@ -5337,7 +5389,7 @@ async fn op_fetch_url(
     #[string] method: String,
     #[string] headers_json: String,
     #[buffer] body: JsBuffer,
-    #[string] origin: String,
+    frame_id: u32,
     #[string] mode: String,
     #[string] credentials: String,
     #[serde] options: FetchOptions,
@@ -5351,7 +5403,7 @@ async fn op_fetch_url(
     let cancel = cancel_rid.map(|rid| state.borrow().resource_table.get::<FetchCancelResource>(rid)
         .map(|resource| resource.0.clone())
         .map_err(|error| deno_error::JsErrorBox::generic(error.to_string()))).transpose()?;
-    let future = fetch_url_inner(state, url, method, headers_json, body, origin, mode, credentials,
+    let future = fetch_url_inner(state, url, method, headers_json, body, frame_id, mode, credentials,
         destination, cancel.clone());
     match cancel {
         Some(cancel) => future.or_cancel(cancel).await
@@ -5368,8 +5420,8 @@ enum FetchOptions {
 }
 
 async fn fetch_url_inner(
-    state: Rc<RefCell<OpState>>, url: String, method: String, headers_json: String,
-    body: JsBuffer, origin: String, mode: String, credentials: String,
+    state: Rc<RefCell<OpState>>, url: String, method: String, mut headers_json: String,
+    body: JsBuffer, frame_id: u32, mut mode: String, credentials: String,
     destination: String, cancel: Option<Rc<CancelHandle>>,
 ) -> Result<String, deno_error::JsErrorBox> {
     let (resource_type, resource_type_name) = match destination.as_str() {
@@ -5383,9 +5435,36 @@ async fn fetch_url_inner(
         "Ping" => (ResourceType::Other, "Ping"),
         _ => (ResourceType::Fetch, "Fetch"),
     };
-    let document_url = state.borrow().borrow::<SharedState>().borrow().url.clone();
+    // rbrowser: the origin and the referrer are the calling document's, read here: the page can
+    // replace the `URL` its script would compute them with.
+    let (document_url, page_origin) = {
+        let state = state.borrow();
+        let document = navigation_state(&state, frame_id)
+            .ok_or_else(|| deno_error::JsErrorBox::type_error("Failed to fetch: the document is gone"))?;
+        let document = document.borrow();
+        (document.url.clone(), document_origin(&document))
+    };
     let internal_load = destination == "Media" || matches!(resource_type,
         ResourceType::Script | ResourceType::Stylesheet | ResourceType::Document);
+    // rbrowser: the mode is page input. Only "no-cors" (opaque) may skip the CORS checks, and only
+    // for requests a form could send, since those get no preflight.
+    if !internal_load {
+        if mode == "no-cors" {
+            if !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+                return Err(deno_error::JsErrorBox::type_error(format!("Failed to fetch: '{method}' is unsupported in no-cors mode.")));
+            }
+            let mut headers: HashMap<String, String> = serde_json::from_str(&headers_json).unwrap_or_default();
+            headers.retain(|name, value| is_cors_safelisted_request_header(name, value));
+            headers_json = serde_json::json!(headers).to_string();
+        } else {
+            if mode == "same-origin" && request_origin(&url).as_ref() != Some(&page_origin) {
+                return Err(deno_error::JsErrorBox::type_error("Failed to fetch: cross-origin request in same-origin mode"));
+            }
+            // shortcut: a same-origin request redirected to another origin gets the CORS check
+            // instead of a network error; tell the modes apart if a site depends on it.
+            mode = "cors".to_string();
+        }
+    }
     let body = body.to_vec();
     tracing::debug!(
         "op_fetch_url called: {} {} (intercept check pending)",
@@ -5547,7 +5626,7 @@ async fn fetch_url_inner(
                         &b,
                         &bb,
                         &url,
-                        &origin,
+                        &page_origin,
                         &mode,
                         credentials,
                         internal_load,
@@ -5646,12 +5725,7 @@ async fn fetch_url_inner(
     };
 
     let initial_request_origin = request_origin(&url).unwrap_or_default();
-    let page_origin = if origin.is_empty() {
-        initial_request_origin.clone()
-    } else {
-        origin.clone()
-    };
-    let is_cross_origin = !page_origin.is_empty() && initial_request_origin != page_origin;
+    let is_cross_origin = initial_request_origin != page_origin;
 
     let req_method: reqwest::Method = method.parse().unwrap_or(reqwest::Method::GET);
 
@@ -8211,11 +8285,60 @@ fn op_navigate(
     });
 }
 
-/// rbrowser: queues a new window for the page's top-level browsing context and returns its token
-/// (0 when nothing was queued or the window is noopener). The page checked user activation; frames
-/// open windows for the page too.
+/// rbrowser: `target="_top"`/`_parent` from a frame. As in Chrome a frame of another origin needs the
+/// user to have clicked or typed in it, so an embedded ad cannot take the page away on its own.
+/// shortcut: a sandboxed frame never may; read allow-top-navigation when a site needs it.
 #[op2(fast)]
-fn op_open_window(state: &OpState, #[string] url: &str, opener: bool, referrer: bool) -> u32 {
+fn op_navigate_ancestor(
+    state: &OpState, #[string] url: &str, #[string] method: &str, #[string] body: &str, frame_id: u32, top: bool,
+) {
+    let Some(frame) = navigation_state(state, frame_id) else { return };
+    let (parent, origin, active, sandboxed) = {
+        let frame = frame.borrow();
+        (frame.parent_frame_id, document_origin(&frame), frame.had_user_activation, frame.sandbox_opaque_origin)
+    };
+    let Some(target) = navigation_state(state, if top { 0 } else { parent }) else { return };
+    let mut target = target.borrow_mut();
+    let same_origin = origin != "null" && origin == document_origin(&target);
+    if sandboxed || !(same_origin || active && window_url_allowed(url)) { return; }
+    target.pending_navigation = Some(PendingNavigation {
+        url: url.into(), method: method.into(), body: body.as_bytes().to_vec(), content_type: None,
+    });
+}
+
+/// rbrowser: whether a loaded URL is same-origin with the document. Script cannot answer it: a page
+/// that replaced `URL` could have read any frame it embeds.
+#[op2(fast)]
+fn op_url_same_origin(state: &OpState, #[string] url: &str, frame_id: u32) -> bool {
+    navigation_state(state, frame_id).is_some_and(|document| {
+        let origin = document_origin(&document.borrow());
+        origin != "null" && url::Url::parse(url).is_ok_and(|url| url.origin().ascii_serialization() == origin)
+    })
+}
+
+/// rbrowser: whether script may open this URL in another window. Checked here because a page can
+/// replace the string and RegExp methods its script would check with.
+fn window_url_allowed(url: &str) -> bool {
+    url == "about:blank" || url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// rbrowser: Chrome's popup blocker: a click or key press allows one new window for 5 s.
+fn consume_user_activation(state: &OpState, frame_id: u32) -> bool {
+    navigation_state(state, frame_id).is_some_and(|document| document.borrow_mut().last_user_activation.take()
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5)))
+}
+
+/// rbrowser: whether the document ever received real input (sticky activation, for beforeunload).
+#[op2(fast)]
+fn op_had_user_activation(state: &OpState, frame_id: u32) -> bool {
+    navigation_state(state, frame_id).is_some_and(|document| document.borrow().had_user_activation)
+}
+
+/// rbrowser: queues a new window for the page's top-level browsing context and returns its token
+/// (0 when nothing was queued or the window is noopener). Frames open windows for the page too.
+#[op2(fast)]
+fn op_open_window(state: &OpState, #[string] url: &str, opener: bool, referrer: bool, frame_id: u32) -> u32 {
+    if !window_url_allowed(url) || !consume_user_activation(state, frame_id) { return 0; }
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     // A page that loops on window.open must not queue without bound.
@@ -8234,7 +8357,8 @@ fn op_open_window(state: &OpState, #[string] url: &str, opener: bool, referrer: 
 
 /// rbrowser: a form POST whose target is a new window (noopener, as `target=_blank` forms are).
 #[op2]
-fn op_open_window_post(state: &OpState, #[string] url: &str, #[buffer] body: JsBuffer, #[string] content_type: &str, referrer: bool) {
+fn op_open_window_post(state: &OpState, #[string] url: &str, #[buffer] body: JsBuffer, #[string] content_type: &str, referrer: bool, frame_id: u32) {
+    if !window_url_allowed(url) || !consume_user_activation(state, frame_id) { return; }
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
     if gs.pending_popups.len() < 16 {
@@ -8247,8 +8371,16 @@ fn op_open_window_post(state: &OpState, #[string] url: &str, #[buffer] body: JsB
 fn push_window_request(state: &OpState, request: WindowRequest) {
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
-    // Same bound as frame messages: a page posting in a loop must not grow the queue without end.
-    if gs.pending_window_requests.len() < frame_message_queue_entry_limit() {
+    // Same bounds as frame messages: a page posting in a loop must not grow the queue without end.
+    let size = |request: &WindowRequest| match request {
+        WindowRequest::Message { target_origin, data_json, .. } => target_origin.len() + data_json.len(),
+        WindowRequest::Navigate { url, .. } => url.len(),
+        WindowRequest::Close { .. } => 0,
+    };
+    let bytes = gs.pending_window_requests.iter().map(size).sum::<usize>() + size(&request);
+    if gs.pending_window_requests.len() < frame_message_queue_entry_limit()
+        && bytes <= frame_message_queue_byte_limit()
+    {
         gs.pending_window_requests.push(request);
     }
 }
@@ -8267,10 +8399,7 @@ fn op_post_window_message(
     }
     let source = realm_state(scope, state);
     let source = source.borrow();
-    let origin = source.inherited_origin.clone().unwrap_or_else(|| {
-        url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
-            .unwrap_or_else(|_| "null".to_string())
-    });
+    let origin = document_origin(&source);
     drop(source);
     push_window_request(state, WindowRequest::Message {
         token, origin, target_origin: target_origin.to_string(), data_json: data_json.to_string(),
@@ -8290,6 +8419,7 @@ fn op_close_window(state: &OpState, token: u32) {
 
 #[op2(fast)]
 fn op_navigate_window(state: &OpState, token: u32, #[string] url: &str) {
+    if !window_url_allowed(url) { return; }
     push_window_request(state, WindowRequest::Navigate { token, url: url.to_string() });
 }
 
@@ -8349,10 +8479,7 @@ fn op_post_frame_message(
     if source_frame_id == 0 && target_frame_id == 0 {
         return false; // The page's self-post uses its existing local task queue.
     }
-    let origin = source.inherited_origin.clone().unwrap_or_else(|| {
-        url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
-            .unwrap_or_else(|_| "null".to_string())
-    });
+    let origin = document_origin(&source);
     drop(source);
     let source_context_id = state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
         .context_for_frame(source_frame_id);
@@ -8403,10 +8530,7 @@ fn op_post_frame_message_with_ports(
         let source = realm_state(scope, state);
         let source = source.borrow();
         let source_frame_id = source.frame_id;
-        let origin = source.inherited_origin.clone().unwrap_or_else(|| {
-            url::Url::parse(&source.url).map(|url| url.origin().ascii_serialization())
-                .unwrap_or_else(|_| "null".to_string())
-        });
+        let origin = document_origin(&source);
         drop(source);
         let source_context_id = state.borrow::<Rc<RefCell<RealmStates>>>().borrow()
             .context_for_frame(source_frame_id);
@@ -8448,6 +8572,21 @@ fn op_post_frame_message_with_ports(
     })).unwrap_or(0)
 }
 
+/// rbrowser: whether a message posted by `source_origin` with `target_origin` may reach a document of
+/// `receiver_origin`. The host asks before it runs the receiver's script, which a page can replace.
+pub fn target_origin_allows(target_origin: &str, source_origin: &str, receiver_origin: &str) -> bool {
+    match target_origin {
+        "" | "*" => true,
+        "/" => receiver_origin == source_origin,
+        target_origin => {
+            let expected = url::Url::parse(target_origin)
+                .map(|url| url.origin().ascii_serialization())
+                .unwrap_or_else(|_| target_origin.to_string());
+            receiver_origin == expected
+        }
+    }
+}
+
 #[op2]
 fn op_take_frame_ports<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
@@ -8458,26 +8597,14 @@ fn op_take_frame_ports<'s, 'i>(
         let target = realm_state(scope, state);
         let target = target.borrow();
         let target_frame_id = target.frame_id;
-        let receiver_origin = target.inherited_origin.clone().unwrap_or_else(|| {
-            url::Url::parse(&target.url).map(|url| url.origin().ascii_serialization())
-                .unwrap_or_else(|_| "null".to_string())
-        });
+        let receiver_origin = document_origin(&target);
         drop(target);
         let gs = state.borrow::<SharedState>().clone();
         let registry = gs.borrow().pending_port_transfers.clone();
         let values = registry.and_then(|registry| {
             let mut registry = registry.borrow_mut();
             let record = registry.get(&transfer_id)?;
-            let allowed_origin = match record.target_origin.as_str() {
-                "" | "*" => true,
-                "/" => receiver_origin == record.source_origin,
-                target_origin => {
-                    let expected = url::Url::parse(target_origin)
-                        .map(|url| url.origin().ascii_serialization())
-                        .unwrap_or_else(|_| target_origin.to_string());
-                    receiver_origin == expected
-                }
-            };
+            let allowed_origin = target_origin_allows(&record.target_origin, &record.source_origin, &receiver_origin);
             if record.target_frame_id != target_frame_id || !allowed_origin { return None; }
             registry.remove(&transfer_id).map(|record| record.values)
         }).unwrap_or_default();
@@ -9010,6 +9137,15 @@ fn posted_task_owner(state: &OpState, frame_id: u32) -> Option<SharedState> {
 fn op_binding_called(state: &OpState, #[string] name: &str, #[string] payload: &str) {
     let gs = state.borrow::<SharedState>().clone();
     let mut gs = gs.borrow_mut();
+    // rbrowser: any page can call this in a loop. One call may be large (an add-on stores filter
+    // lists this way), so the bound is on everything waiting, with a cost per entry.
+    const MAX_PENDING_BINDING_BYTES: usize = 64 * 1024 * 1024;
+    let bytes = gs.pending_binding_bytes.saturating_add(name.len() + payload.len() + 64);
+    if bytes > MAX_PENDING_BINDING_BYTES {
+        tracing::warn!("dropping a call of binding {name}: too much is already queued");
+        return;
+    }
+    gs.pending_binding_bytes = bytes;
     gs.pending_binding_calls
         .push((name.to_string(), payload.to_string()));
 }
@@ -10338,6 +10474,9 @@ pub fn build_extension() -> Extension {
         op_session_storage(),
         op_navigate(),
         op_open_window(),
+        op_had_user_activation(),
+        op_navigate_ancestor(),
+        op_url_same_origin(),
         op_open_window_post(),
         op_post_window_message(),
         op_close_window(),
@@ -10485,7 +10624,7 @@ fn invalidate_waapi_render(state: &mut ObscuraState, node: NodeId) {
 
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_waapi_create(state: &OpState, #[string] input: &str) -> bool {
+fn op_waapi_create(state: &OpState, #[string] input: &str, frame_id: u32) -> bool {
     let Ok(input) = serde_json::from_str::<WaapiCreateInput>(input) else {
         return false;
     };
@@ -10498,7 +10637,8 @@ fn op_waapi_create(state: &OpState, #[string] input: &str) -> bool {
     {
         return false;
     }
-    let shared = state.borrow::<SharedState>().clone();
+    // rbrowser: node and animation ids count per document, so a frame's must not hit the page's.
+    let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let node = NodeId::new(input.node);
     if state
@@ -10561,11 +10701,11 @@ fn op_waapi_create(state: &OpState, #[string] input: &str) -> bool {
 
 #[cfg(feature = "render")]
 #[op2(fast)]
-fn op_waapi_control(state: &OpState, id: f64, #[string] action: &str, value: f64) -> bool {
+fn op_waapi_control(state: &OpState, id: f64, #[string] action: &str, value: f64, frame_id: u32) -> bool {
     if !id.is_finite() || id < 0.0 {
         return false;
     }
-    let shared = state.borrow::<SharedState>().clone();
+    let shared = frame_state(state, frame_id);
     let mut state = shared.borrow_mut();
     let id = id as u64;
     let Some(node) = state.animation_timeline.waapi_node(id) else {

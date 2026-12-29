@@ -234,6 +234,10 @@ impl FrameRealm {
         parent: &mut ObscuraJsRuntime,
         message: &crate::ops::PendingFrameMessage,
     ) -> Result<(), String> {
+        // rbrowser: checked here: the document's script could replace the function called below.
+        let Some(state) = self.realms.borrow().by_frame_id(self.frame_id) else { return Ok(()) };
+        let receiver = crate::ops::document_origin(&state.borrow());
+        if !crate::ops::target_origin_allows(&message.target_origin, &message.origin, &receiver) { return Ok(()); }
         self.execute_script(parent, &format!(
             "globalThis.__obscura_deliverMessage({}, {}, {}, {}, {}, {});",
             encode_json_argument(&message.data_json),
@@ -2335,5 +2339,37 @@ mod tests {
             ]
         "#).unwrap();
         assert_eq!(result_c, serde_json::json!([true, 2, false]));
+    }
+
+    /// A function of a removed frame ran with the page's state: cookies, storage and DOM of another origin.
+    #[test]
+    fn a_removed_frames_code_does_not_act_as_the_page() {
+        let mut parent = page("https://parent.example/", "<html><body><p id=secret>x</p></body></html>");
+        parent.evaluate("localStorage.setItem('token', 'secret')").unwrap();
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/", "<html><body></body></html>").unwrap();
+        let probe = "(() => { const read = f => { try { return String(f()); } catch (e) { return e.name; } };\
+            return [read(() => localStorage.getItem('token')), read(() => document.getElementById('secret')), read(() => document.URL)].join('|'); })()";
+        assert_eq!(frame.evaluate(&mut parent, probe).unwrap(), "null|null|https://child.example/");
+        parent.forget_frame_state(1);
+        let after = frame.evaluate(&mut parent, probe).map(|value| value.to_string()).unwrap_or_default();
+        assert!(!after.contains("secret") && !after.contains("[object") && !after.contains("parent.example"), "{after}");
+        assert_eq!(parent.evaluate(probe).unwrap(), "secret|[object HTMLParagraphElement]|https://parent.example/");
+    }
+
+    #[test]
+    fn a_frame_navigates_its_embedder_only_after_input_or_from_the_same_origin() {
+        let html = "<html><body><a id=a href='https://next.example/' target=_top>x</a></body></html>";
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        let foreign = FrameRealm::new(&mut parent, 1, 0, "https://child.example/", html).unwrap();
+        let own = FrameRealm::new(&mut parent, 2, 0, "https://parent.example/frame", html).unwrap();
+        let click = "document.getElementById('a').click()";
+        foreign.execute_script(&mut parent, click).unwrap();
+        foreign.execute_script(&mut parent, "void open('https://next.example/', '_parent')").unwrap();
+        assert!(parent.take_pending_navigation_request().is_none());
+        parent.note_user_activation(1);
+        foreign.execute_script(&mut parent, click).unwrap();
+        assert_eq!(parent.take_pending_navigation_request().map(|n| n.url), Some("https://next.example/".to_string()));
+        own.execute_script(&mut parent, click).unwrap();
+        assert_eq!(parent.take_pending_navigation_request().map(|n| n.url), Some("https://next.example/".to_string()));
     }
 }

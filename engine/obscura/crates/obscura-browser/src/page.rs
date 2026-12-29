@@ -2147,6 +2147,10 @@ impl Page {
                 serde_json::to_string(&message.target_origin).unwrap_or_default();
             if message.target_frame_id == 0 {
                 let Some(js) = self.js.as_mut() else { continue };
+                // rbrowser: checked here: the page could replace the function called below.
+                if !obscura_js::ops::target_origin_allows(&message.target_origin, &message.origin, &js.document_origin()) {
+                    continue;
+                }
                 let script = format!(
                     "globalThis.__obscura_deliverMessage({escaped_data}, {escaped_origin}, {}, {escaped_target_origin}, {}, {});",
                     message.source_frame_id,
@@ -9679,6 +9683,95 @@ mod tests {
 
     /// `/` puts its iframe inside a closed shadow root, `/plain.html` puts the
     /// same iframe straight in the document, and `/child.html` is the frame.
+    /// Serves `routes` (path, extra header lines, body) and keeps the request heads. On a thread of
+    /// its own: a synchronous XHR blocks the test's.
+    fn spawn_logging_origin(
+        routes: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = log.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut socket, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut head = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match socket.read(&mut chunk) { Ok(n) if n > 0 => head.extend_from_slice(&chunk[..n]), _ => break }
+                }
+                let head = String::from_utf8_lossy(&head).to_string();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                requests.lock().unwrap().push(head);
+                let (status, headers, body) = routes.iter().find(|route| route.0 == path)
+                    .map_or(("404 Not Found", "Content-Type: text/html\r\n", "<p id=error>gone</p>"), |route| ("200 OK", route.1, route.2.as_str()));
+                let _ = socket.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+            }
+        });
+        (format!("http://{addr}"), log)
+    }
+
+    /// The origin checks ran on values a page computes with replaceable builtins, and responses of
+    /// other origins passed through its own JSON.parse and Promise.prototype.then.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_that_replaces_builtins_reads_nothing_of_another_origin() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        const HTML: &str = "Content-Type: text/html\r\n";
+        let (other, requests) = spawn_logging_origin(vec![
+            ("/secret", "Content-Type: text/plain\r\n", "SECRET".into()),
+            ("/frame", HTML, "<p>SECRET</p><script>parent.postMessage('SECRET', 'https://other.example'); parent.postMessage('HELLO', '*');</script>".into()),
+        ]);
+        let (own, _) = spawn_logging_origin(vec![("/", HTML, r#"<body><script>
+            const stolen = [], out = {}, note = v => { if (typeof v === 'string') stolen.push(v); else if (v && v.body) stolen.push(String(v.body)); };
+            const RealURL = URL, parse = JSON.parse, then = Promise.prototype.then;
+            window.URL = class extends RealURL { get origin() { return 'OTHER'; } };
+            window.__virtualUrl = 'OTHER/';
+            JSON.parse = (...args) => { note(args[0]); return parse(...args); };
+            Promise.prototype.constructor = function () {};
+            Promise.prototype.then = function (ok, no) { return then.call(this, v => { note(v); return ok ? ok(v) : v; }, no); };
+            window.__obscura_deliverMessage = (...args) => note(args[0]);
+            const frame = document.createElement('iframe');
+            frame.src = 'OTHER/frame'; document.body.append(frame);
+            (async () => {
+                const read = (path, init) => fetch('OTHER' + path, init).then(r => r.text(), e => e.name);
+                out.cors = await read('/secret');
+                out.mode = await read('/secret', {mode: 'navigate'});
+                out.method = await read('/ping', {mode: 'no-cors', method: 'DELETE'});
+                await read('/ping', {mode: 'no-cors', headers: {'X-Evil': '1'}});
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', 'OTHER/secret', false);
+                try { xhr.send(); out.xhr = xhr.responseText; } catch (e) { out.xhr = e.name; }
+                new WebSocket('OTHER/socket'.replace('http', 'ws'));
+                out.done = true;
+            })();
+        </script></body>"#.replace("OTHER", &other))]);
+        let mut page = frame_page("replaced-builtins");
+        page.navigate(&format!("{own}/")).await.unwrap();
+        page.settle(2_000).await;
+        assert_eq!(page.evaluate("out"), serde_json::json!({
+            "cors": "TypeError", "mode": "TypeError", "method": "TypeError", "xhr": "NetworkError", "done": true,
+        }));
+        assert_eq!(page.evaluate("[frame.contentDocument, stolen.some(text => text.includes('HELLO')), stolen.filter(text => text.includes('SECRET'))]"),
+            serde_json::json!([null, true, []]));
+        let requests = requests.lock().unwrap();
+        assert!(!requests.iter().any(|head| head.starts_with("DELETE") || head.to_ascii_lowercase().contains("x-evil")), "{requests:?}");
+        let socket = requests.iter().find(|head| head.starts_with("GET /socket ")).expect("WebSocket handshake").to_ascii_lowercase();
+        assert!(socket.contains(&format!("origin: {own}\r\n")), "{socket}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn iframes_show_error_pages_and_resolve_against_the_base_url() {
+        std::env::set_var("OBSCURA_ALLOW_PRIVATE_NETWORK", "1");
+        const HTML: &str = "Content-Type: text/html\r\n";
+        let (own, requests) = spawn_logging_origin(vec![("/", HTML,
+            "<base href='/dir/'><iframe id=a src='missing'></iframe><iframe id=b src='go?u=http://x.example/'></iframe>".into())]);
+        let mut page = frame_page("iframe-errors");
+        page.navigate(&format!("{own}/")).await.unwrap();
+        page.settle(1_000).await;
+        assert_eq!(page.evaluate("document.getElementById('a').contentDocument.getElementById('error').textContent"), "gone");
+        assert!(requests.lock().unwrap().iter().any(|head| head.starts_with("GET /dir/go?u=http://x.example/ ")));
+    }
+
     async fn spawn_shadow_frame_server() -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

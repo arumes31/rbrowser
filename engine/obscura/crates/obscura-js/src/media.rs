@@ -92,6 +92,8 @@ struct MediaTable {
     next: u32,
     players: HashMap<u32, Arc<dyn MediaPlayer>>,
     sources: HashMap<u32, Arc<dyn MediaSourceBuffers>>,
+    /// rbrowser: the frame each id belongs to.
+    frames: HashMap<u32, u32>,
 }
 
 impl MediaTable {
@@ -105,6 +107,23 @@ impl MediaTable {
         self.next += 1;
         self.next
     }
+}
+
+/// rbrowser: stops what a removed frame was playing.
+pub(crate) fn close_frame_players(state: &mut OpState, frame_id: u32) {
+    let table = MediaTable::of(state);
+    let (closed, kept) = std::mem::take(&mut table.frames).into_iter().partition(|(_, frame)| *frame == frame_id);
+    table.frames = kept;
+    let closed: HashMap<u32, u32> = closed;
+    for id in closed.keys() {
+        table.players.remove(id);
+        table.sources.remove(id);
+    }
+}
+
+/// rbrowser: whether `frame_id` still has a document that can control a player.
+fn frame_is_live(state: &OpState, frame_id: u32) -> bool {
+    frame_id == 0 || state.borrow::<Rc<RefCell<crate::ops::RealmStates>>>().borrow().by_frame_id(frame_id).is_some()
 }
 
 fn info_json(id: u32, info: &MediaInfo) -> String {
@@ -141,6 +160,7 @@ pub async fn op_media_open(
     state: Rc<RefCell<OpState>>,
     #[buffer] bytes: JsBuffer,
     #[string] mime: String,
+    frame_id: u32,
 ) -> Result<String, deno_error::JsErrorBox> {
     let backend = backend().ok_or_else(|| deno_error::JsErrorBox::generic("no media backend"))?;
     let bytes = bytes.to_vec();
@@ -150,8 +170,10 @@ pub async fn op_media_open(
         .map_err(deno_error::JsErrorBox::generic)?;
     let info = player.info();
     let mut st = state.borrow_mut();
+    if !frame_is_live(&st, frame_id) { return Err(deno_error::JsErrorBox::generic("the document is gone")); }
     let table = MediaTable::of(&mut st);
     let id = table.id();
+    table.frames.insert(id, frame_id);
     table.players.insert(id, player);
     Ok(info_json(id, &info))
 }
@@ -230,16 +252,19 @@ pub fn op_media_close(state: &mut OpState, id: u32) {
     let table = MediaTable::of(state);
     table.players.remove(&id);
     table.sources.remove(&id);
+    table.frames.remove(&id);
 }
 
 /// A new MediaSource; returns its id, or 0 without a backend.
 #[op2(fast)]
-pub fn op_mse_create(state: &mut OpState) -> u32 {
+pub fn op_mse_create(state: &mut OpState, frame_id: u32) -> u32 {
+    if !frame_is_live(state, frame_id) { return 0; }
     let Some(backend) = backend() else { return 0 };
     let Some(source) = guarded(None, || Some(backend.media_source())) else { return 0 };
     let table = MediaTable::of(state);
     let id = table.id();
     table.sources.insert(id, source);
+    table.frames.insert(id, frame_id);
     id
 }
 
