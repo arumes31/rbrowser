@@ -1132,3 +1132,17 @@ Every change is marked with an `rbrowser:` comment.
 - **MCP, WebDriver, CLI** (not used by rBrowser): waits no longer lose a slow navigation; notifications
   get 202; event streams count as connections; navigations from scripts and timers are followed; special
   keys are pressed; `scrape --eval` reports errors; a failed accept does not end a server.
+- **Origin checks in Rust** (`ops.rs`): fetch, sync XHR, WebSocket, postMessage targets and iframe access
+  use the calling document's origin from Rust, not values the page can forge. Code of a removed frame
+  gets an empty opaque document.
+- **User activation from the host** (`op_open_window`, `op_navigate_ancestor`): only CDP mouse and key input
+  allows a popup (one per input, within 5 s), beforeunload dialogs and `_top`/`_parent` navigation from
+  frames of another origin.
+- **Limits on page data**: console 64 KiB per message and 1,000 objects, 64 MiB queued binding calls, 8 MiB
+  window messages, response bodies 16 MiB (scripts) and 32 MiB (page) per tab, IndexedDB 256 MiB with
+  64 MiB per origin, expanded author CSS 64 MiB, selectors 128 levels.
+- **Media lifetime**: removed frames close their players; elements removed from the document pause.
+- **Stylesheets and documents** (`page.rs`): `@import` honours `layer` and `supports()` and counts only before
+  the first rule; stylesheets and frame scripts with an HTTP error are ignored; 204/205 keep the page
+  (`net::ERR_ABORTED`); `data:` URLs follow the Fetch standard (a raw `#` starts the fragment); only
+  `file:` documents import `file:` modules.
