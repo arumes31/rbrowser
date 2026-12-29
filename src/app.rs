@@ -112,6 +112,7 @@ pub struct BrowserApp {
     addons_open: bool,
     addons_status: Option<String>,
     title_polled: Instant,
+    requests_polled: Instant,
     import_sources: Option<Vec<crate::import::Source>>,
     import_status: Option<String>,
     profile: Option<PathBuf>,
@@ -153,6 +154,7 @@ impl BrowserApp {
             addons_open: false,
             addons_status: None,
             title_polled: Instant::now(),
+            requests_polled: Instant::now(),
             import_sources: None,
             import_status: None,
             settings: Settings::open(profile.as_deref()),
@@ -616,9 +618,6 @@ impl BrowserApp {
             return;
         }
         self.title_polled = Instant::now();
-        if let Some(arg) = self.profile.as_deref().and_then(crate::store::take_open_request) {
-            self.open_argument(ctx, &arg);
-        }
         // A busy page answers late: don't queue more questions meanwhile.
         let waiting: Vec<u64> = self.pending.values().filter_map(|p| if let Pending::Title(k) = p { Some(*k) } else { None }).collect();
         let tabs: Vec<(u64, String)> = self.tabs.iter().filter(|t| !waiting.contains(&t.key)).filter_map(|t| Some((t.key, t.session.clone()?))).collect();
@@ -1132,10 +1131,8 @@ impl BrowserApp {
                     let text = self.url_text.clone();
                     self.navigate(&text);
                     ui.memory_mut(|m| m.request_focus(self.page_id));
-                } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    if let Some(t) = self.tabs.get(self.active) {
-                        self.url_text = display_url(&t.url);
-                    }
+                } else if let Some(t) = self.tabs.get(self.active) {
+                    self.url_text = display_url(&t.url); // it may have changed while the user typed
                 }
             }
 
@@ -1452,6 +1449,19 @@ impl BrowserApp {
 }
 
 impl eframe::App for BrowserApp {
+    /// Unlike `ui` this also runs while the window is minimized, where a link from another program must open too.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        const EVERY: Duration = Duration::from_secs(1);
+        ctx.request_repaint_after(EVERY);
+        if self.requests_polled.elapsed() < EVERY {
+            return;
+        }
+        self.requests_polled = Instant::now();
+        for arg in self.profile.as_deref().map(crate::store::take_open_requests).unwrap_or_default() {
+            self.open_argument(ctx, &arg);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }

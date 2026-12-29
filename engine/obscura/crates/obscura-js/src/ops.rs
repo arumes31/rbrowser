@@ -1629,6 +1629,17 @@ struct FetchBodyResource {
     cancel: Rc<CancelHandle>,
     opaque: bool,
     stream: obscura_net::client::BodyStreamSlot,
+    frame_id: u32,
+}
+
+/// rbrowser: a removed frame's responses end with it; a streamed one could run on for a day.
+pub(crate) fn close_frame_fetches(state: &mut OpState, frame_id: u32) {
+    let rids: Vec<_> = state.resource_table.names().map(|(rid, _)| rid).collect();
+    for rid in rids {
+        if state.resource_table.get::<FetchBodyResource>(rid).is_ok_and(|body| body.frame_id == frame_id) {
+            let _ = state.resource_table.close(rid);
+        }
+    }
 }
 
 /// rbrowser: the chunks of a body read through `Response.body` (op_fetch_body_stream).
@@ -1750,7 +1761,11 @@ async fn fetch_body_result(
     internal_load: bool,
     cancel: Option<Rc<CancelHandle>>,
     stream: obscura_net::client::BodyStreamSlot,
+    frame_id: u32,
 ) -> Result<String, deno_error::JsErrorBox> {
+    if !crate::media::frame_is_live(&state.borrow(), frame_id) {
+        return Err(deno_error::JsErrorBox::type_error("Failed to fetch: the document is gone"));
+    }
     if internal_load {
         // rbrowser: the page waits for these, so a stalled body must still end.
         let bytes = tokio::time::timeout(fetch_timeout(), body).await
@@ -1762,6 +1777,7 @@ async fn fetch_body_result(
             body: RefCell::new(Some(body)), cancel: cancel.unwrap_or_else(CancelHandle::new_rc),
             opaque: metadata["opaque"].as_bool().unwrap_or(false),
             stream,
+            frame_id,
         });
         metadata["bodyRid"] = serde_json::json!(rid);
     }
@@ -5876,6 +5892,7 @@ async fn fetch_url_inner(
                 custom_headers.clone(),
                 body.clone(),
                 page_origin.clone(),
+                frame_id,
                 mode.clone(),
                 credentials,
                 callbacks.clone(),
@@ -6179,7 +6196,7 @@ async fn fetch_url_inner(
         tracing::debug!("op_fetch_url completed: {} {} ({} bytes)", method, url, resp_bytes.len());
         Ok(resp_bytes)
     });
-    fetch_body_result(&state, metadata, body, internal_load, cancel, stream).await
+    fetch_body_result(&state, metadata, body, internal_load, cancel, stream, frame_id).await
 }
 
 /// Assemble a `Response` for the on_response interception callbacks from the
@@ -6216,6 +6233,7 @@ async fn stealth_fetch_all(
     custom_headers: HashMap<String, String>,
     body: Vec<u8>,
     page_origin: String,
+    frame_id: u32,
     mode: String,
     credentials: FetchCredentials,
     callbacks: Option<Arc<CallbackRegistry>>,
@@ -6443,7 +6461,7 @@ async fn stealth_fetch_all(
         } else { network_guard.event = None; }
         Ok(resp_bytes)
     });
-    fetch_body_result(&state, metadata, body, internal_load, cancel, stream).await
+    fetch_body_result(&state, metadata, body, internal_load, cancel, stream, frame_id).await
 }
 
 pub(crate) fn glob_match(pattern: &str, url: &str) -> bool {

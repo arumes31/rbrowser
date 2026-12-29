@@ -10848,6 +10848,12 @@ if (typeof Response === 'undefined') {
       this._bodyUsed = true;
       if (this._bodyAborted) throw this._bodyAbortReason;
     }
+    async _allBytes() {
+      this._consumeBody();
+      // rbrowser: once `.body` started streaming, the bytes come from that stream only.
+      const stream = this._streamSource || (this._bodyChunks && this._bodyStream);
+      return stream ? _readResponseStream(stream) : this._fetchBody ? this._fetchBody.promise : this._bodyBytes;
+    }
     get body() {
       if (this._streamSource) return this._streamSource;
       if (this._bodyNull) return null;
@@ -10883,7 +10889,7 @@ if (typeof Response === 'undefined') {
               if (rest.length) controller.enqueue(rest);
               controller.close();
             } catch (error) {
-              try { controller.error(error); } catch (e) {}
+              try { controller.error(this._bodyAborted ? this._bodyAbortReason : error); } catch (e) {}
             }
             __obscuraCore.ops.op_try_close(chunks);
           },
@@ -10902,24 +10908,28 @@ if (typeof Response === 'undefined') {
         stream.getReader = function () {
           const reader = getReader();
           const read = reader.read.bind(reader), cancel = reader.cancel.bind(reader);
-          reader.read = function () { response._bodyUsed = true; return read(); };
-          reader.cancel = function (reason) { response._bodyUsed = true; return cancel(reason); };
+          reader.read = function () { if (response._bodyStream === stream) response._bodyUsed = true; return read(); }; // not after clone()
+          reader.cancel = function (reason) { if (response._bodyStream === stream) response._bodyUsed = true; return cancel(reason); };
           return reader;
         };
         stream.releaseLock = function () {
-          response._bodyUsed = true;
+          if (response._bodyStream === stream) response._bodyUsed = true;
           stream.locked = false;
         };
       }
       return this._bodyStream;
     }
     get bodyUsed() { return this._bodyUsed || !!this._streamSource?._disturbed; }
-    async text() { this._consumeBody(); return _decodeBodyWithCharset(this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes, this.headers); }
-    async json() { this._consumeBody(); return JSON.parse(await _decodeBodyWithCharset(this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes, this.headers)); }
-    async arrayBuffer() { this._consumeBody(); return _arrayBufferFromBytes(this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes); }
-    async blob() { this._consumeBody(); return new Blob([this._streamSource ? await _readResponseStream(this._streamSource) : this._fetchBody ? await this._fetchBody.promise : this._bodyBytes]); }
+    async text() { return _decodeBodyWithCharset(await this._allBytes(), this.headers); }
+    async json() { return JSON.parse(await _decodeBodyWithCharset(await this._allBytes(), this.headers)); }
+    async arrayBuffer() { return _arrayBufferFromBytes(await this._allBytes()); }
+    async blob() { return new Blob([await this._allBytes()]); }
     clone() {
       if (this.bodyUsed || this._streamSource?.locked || this._bodyStream?.locked) throw new TypeError('Body is already consumed or locked');
+      if (this._bodyChunks && !this._streamSource) { // rbrowser: already streaming: both copies read that stream
+        this._streamSource = this._bodyStream;
+        this._bodyStream = null;
+      }
       if (this._streamSource) {
         const [left, right] = this._streamSource.tee();
         this._streamSource = left;
@@ -15256,7 +15266,10 @@ function _structuredClone(value, seen, crossRealm = false) {
     throw new DOMException("Failed to execute 'structuredClone': MessagePort requires transfer.", "DataCloneError");
   }
   // rbrowser: immutable, so the clone is the object itself (it became an empty plain object).
-  if (value instanceof WebAssembly.Module || value instanceof Blob) return value;
+  // A page may have removed either global.
+  const WasmModule = globalThis.WebAssembly?.Module, BlobClass = globalThis.Blob;
+  if (typeof WasmModule === 'function' && value instanceof WasmModule
+      || typeof BlobClass === 'function' && value instanceof BlobClass) return value;
   const tag = crossRealm ? Object.prototype.toString.call(value) : null;
   // Typed arrays: copy the underlying buffer slice. DataView has no .slice(),
   // so slice its buffer over the view's range and wrap a fresh view.
@@ -20690,6 +20703,7 @@ globalThis.Worker = class Worker {
       worker._timers.add(id);
       return id;
     });
+    const clearTimer = _markNative(function(id) { worker._timers.delete(id); clearTimeout(id); });
     const scope = {
       get location() {
         if (!workerLocation) {
@@ -20731,8 +20745,8 @@ globalThis.Worker = class Worker {
       btoa: globalThis.btoa,
       setTimeout: timer(globalThis.setTimeout),
       setInterval: timer(globalThis.setInterval),
-      clearTimeout: globalThis.clearTimeout,
-      clearInterval: globalThis.clearInterval,
+      clearTimeout: clearTimer,
+      clearInterval: clearTimer,
       scheduler: globalThis.scheduler,
       Scheduler: globalThis.Scheduler,
       // Only URL resolution is worker-local; transport and its security policy stay shared.

@@ -123,8 +123,8 @@ pub(crate) fn close_frame_players(state: &mut OpState, frame_id: u32) {
     }
 }
 
-/// rbrowser: whether `frame_id` still has a document that can control a player.
-fn frame_is_live(state: &OpState, frame_id: u32) -> bool {
+/// rbrowser: whether `frame_id` still has a document that can control a player or read a response.
+pub(crate) fn frame_is_live(state: &OpState, frame_id: u32) -> bool {
     frame_id == 0 || state.borrow::<Rc<RefCell<crate::ops::RealmStates>>>().borrow().by_frame_id(frame_id).is_some()
 }
 

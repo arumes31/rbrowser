@@ -48,9 +48,13 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 /// overwrite each other's bookmarks, cookies and add-ons. Keep the file open until exit.
 pub fn lock_profile(dir: &Path) -> Result<Option<File>, Running> {
     let _ = std::fs::create_dir_all(dir);
-    let Ok(file) = File::create(dir.join("lock")) else { return Ok(None) };
+    let path = dir.join("lock");
+    // Opening is enough to lock, so a read-only lock file works too. A folder that can't be opened
+    // at all can't be saved to either.
+    let Ok(file) = File::create(&path).or_else(|_| File::open(&path)) else { return Ok(None) };
     match file.try_lock() {
         Err(TryLockError::WouldBlock) => Err(Running),
+        // Also a drive without file locks: better unprotected than no browser.
         _ => Ok(Some(file)),
     }
 }
@@ -62,15 +66,20 @@ pub struct Running;
 pub fn send_open_request(dir: &Path, arg: &str) -> std::io::Result<()> {
     let tmp = dir.join(format!("open-request.{}.tmp", std::process::id()));
     std::fs::write(&tmp, arg)?;
-    std::fs::rename(&tmp, dir.join("open-request"))
+    std::fs::rename(&tmp, dir.join(format!("open-request.{}", std::process::id())))
 }
 
-/// What another start handed over since the last call.
-pub fn take_open_request(dir: &Path) -> Option<String> {
-    let path = dir.join("open-request");
-    let arg = std::fs::read_to_string(&path).ok()?;
-    std::fs::remove_file(&path).ok()?;
-    Some(arg)
+/// What other starts handed over since the last call.
+pub fn take_open_requests(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    entries.flatten().map(|entry| entry.path())
+        .filter(|path| path.file_stem().is_some_and(|name| name == "open-request"))
+        .filter_map(|path| {
+            let arg = std::fs::read_to_string(&path).ok()?;
+            std::fs::remove_file(&path).ok()?;
+            Some(arg)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -82,12 +91,24 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rbrowser-lock-{}", std::process::id()));
         let first = lock_profile(&dir).unwrap();
         assert!(first.is_some() && lock_profile(&dir).is_err());
-        assert_eq!(take_open_request(&dir), None);
+        assert!(take_open_requests(&dir).is_empty());
         send_open_request(&dir, "https://example.com/").unwrap();
-        assert_eq!(take_open_request(&dir).as_deref(), Some("https://example.com/"));
-        assert_eq!(take_open_request(&dir), None, "taken once");
+        std::fs::write(dir.join("open-request.1"), "https://example.org/").unwrap(); // another process
+        let mut taken = take_open_requests(&dir);
+        taken.sort();
+        assert_eq!(taken, ["https://example.com/", "https://example.org/"]);
+        assert!(take_open_requests(&dir).is_empty(), "taken once");
         drop(first);
-        assert!(lock_profile(&dir).is_ok(), "free again after exit");
+        let lock = dir.join("lock");
+        let set_readonly = |on| {
+            let mut permissions = std::fs::metadata(&lock).unwrap().permissions();
+            permissions.set_readonly(on);
+            std::fs::set_permissions(&lock, permissions).unwrap();
+        };
+        set_readonly(true);
+        let again = lock_profile(&dir).unwrap();
+        assert!(again.is_some() && lock_profile(&dir).is_err(), "free again after exit, also when read-only");
+        set_readonly(false);
         let _ = std::fs::remove_dir_all(dir);
     }
 

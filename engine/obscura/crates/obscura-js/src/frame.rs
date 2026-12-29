@@ -2353,6 +2353,45 @@ mod tests {
         assert_eq!(parent.evaluate(probe).unwrap(), "secret|[object HTMLParagraphElement]|https://parent.example/");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_removed_frames_streams_are_disconnected() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/", listener.local_addr().unwrap());
+        let stage = std::sync::Arc::new(AtomicU8::new(0)); // 1: connected, 2: disconnected
+        let seen = stage.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+            seen.store(1, Ordering::SeqCst);
+            while stream.write_all(b"x").is_ok() { std::thread::sleep(std::time::Duration::from_millis(10)); }
+            seen.store(2, Ordering::SeqCst);
+        });
+        let mut parent = page("https://parent.example/", "<html><body></body></html>");
+        parent.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        let frame = FrameRealm::new(&mut parent, 1, 0, "https://child.example/", "<html><body></body></html>").unwrap();
+        frame.execute_script(&mut parent, &format!(
+            "fetch({target:?}).then(async r => {{ window.got = 0; const reader = r.body.getReader(); \
+             for (;;) {{ const {{done}} = await reader.read(); if (done) break; window.got++; }} }});")).unwrap();
+        for _ in 0..50 {
+            let _ = parent.run_event_loop_bounded(100).await;
+            if frame.evaluate(&mut parent, "window.got > 3").unwrap() == serde_json::json!(true) { break; }
+        }
+        assert_eq!(frame.evaluate(&mut parent, "window.got > 3").unwrap(), serde_json::json!(true), "the stream works");
+        assert_eq!(stage.load(Ordering::SeqCst), 1);
+        parent.forget_frame_state(1);
+        for _ in 0..50 {
+            let _ = parent.run_event_loop_bounded(100).await;
+            if stage.load(Ordering::SeqCst) == 2 { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await; // an idle loop returns at once
+        }
+        panic!("still connected");
+    }
+
     #[test]
     fn a_frame_navigates_its_embedder_only_after_input_or_from_the_same_origin() {
         let html = "<html><body><a id=a href='https://next.example/' target=_top>x</a></body></html>";

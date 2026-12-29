@@ -128,7 +128,15 @@ impl Addons {
                 let manifest = read_manifest(staging)?;
                 // Localized: many Chrome extensions are all named "__MSG_appName__".
                 gecko_id(&manifest).unwrap_or_else(|| {
-                    let name = localize(manifest["name"].as_str().unwrap_or_default(), &load_messages(staging, &manifest));
+                    let raw = manifest["name"].as_str().unwrap_or_default();
+                    let name = localize(raw, &load_messages(staging, &manifest));
+                    // Up to version 0.1.0 the id came from the placeholder and from ASCII letters only;
+                    // such an install keeps it.
+                    let ascii: String = raw.chars().map(|c| if c.is_ascii() { c } else { '-' }).collect();
+                    let old_id = format!("{}@rbrowser", slug(&ascii));
+                    if self.list.iter().any(|a| a.meta.id == old_id && a.name == name) {
+                        return old_id;
+                    }
                     format!("{}@rbrowser", slug(&name))
                 })
             }
@@ -175,7 +183,8 @@ impl Addons {
     /// Removes the add-on, its files and its stored data.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         let Some(i) = self.list.iter().position(|a| a.meta.id == id) else { return Ok(()) };
-        for path in ["local", "sync"].iter().filter_map(|area| self.storage_path(id, area)).chain(self.old_storage_path(id)) {
+        let old = self.old_storage_path(id).filter(|old| !self.old_storage_shared(id, old));
+        for path in ["local", "sync"].iter().filter_map(|area| self.storage_path(id, area)).chain(old) {
             let _ = std::fs::remove_file(path);
         }
         let addon = self.list.remove(i);
@@ -249,21 +258,28 @@ impl Addons {
         Some(self.root.as_ref()?.join("storage").join(format!("{file}.json")))
     }
 
+    /// Whether another add-on still has to take its data from this file.
+    fn old_storage_shared(&self, id: &str, old: &Path) -> bool {
+        self.list.iter().map(|a| &a.meta.id).any(|other| other != id
+            && self.old_storage_path(other).is_some_and(|path| path == old)
+            && self.storage_path(other, "local").is_some_and(|path| !path.exists()))
+    }
+
+    /// Both areas start with what the add-on had stored before they were kept apart.
+    fn migrate_storage(&self, id: &str) {
+        let (Some(local), Some(sync), Some(old)) = (self.storage_path(id, "local"), self.storage_path(id, "sync"), self.old_storage_path(id)) else { return };
+        if !local.exists() && old.exists() {
+            let shared = self.old_storage_shared(id, &old);
+            let _ = std::fs::copy(&old, sync);
+            let _ = if shared { std::fs::copy(old, local).map(|_| ()) } else { std::fs::rename(old, local) };
+        }
+    }
+
     fn storage_for(&mut self, id: &str, area: &str) -> &mut Map<String, Value> {
         let key = (id.to_string(), area.to_string());
         if !self.storage.contains_key(&key) {
-            let loaded = match self.storage_path(id, area) {
-                Some(path) if path.exists() => store::load(&path),
-                Some(path) if area == "local" => {
-                    if let Some(old) = self.old_storage_path(id) {
-                        let _ = std::fs::rename(old, &path);
-                    }
-                    store::load(&path)
-                }
-                // What an add-on had stored before the areas were kept apart.
-                Some(_) => self.storage_for(id, "local").clone(),
-                None => Map::new(),
-            };
+            self.migrate_storage(id);
+            let loaded = self.storage_path(id, area).map(|path| store::load(&path)).unwrap_or_default();
             self.storage.insert(key.clone(), loaded);
         }
         self.storage.get_mut(&key).expect("inserted above")
@@ -733,6 +749,16 @@ mod tests {
         }
         assert_eq!(addons.list.iter().map(|a| a.meta.id.as_str()).collect::<Vec<_>>(), ["first@rbrowser", "second@rbrowser", "脚本@rbrowser"]);
         assert!(addons.install(&dir).unwrap_err().contains("manifest.json"), "a folder that is no extension");
+        addons.list[0].meta.id = "msg-appname@rbrowser".into(); // as version 0.1.0 named it
+        addons.install(&dir.join("First")).unwrap();
+        addons.install(&dir.join("Second")).unwrap();
+        assert_eq!(addons.list.iter().map(|a| a.meta.id.as_str()).collect::<Vec<_>>(), ["msg-appname@rbrowser", "second@rbrowser", "脚本@rbrowser"]);
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("manifest.json"), r#"{"name":"Übersetzer","version":"1"}"#).unwrap();
+        addons.install(&plain).unwrap();
+        addons.list[3].meta.id = "bersetzer@rbrowser".into();
+        assert_eq!(addons.install(&plain).unwrap(), "bersetzer@rbrowser");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -769,7 +795,10 @@ mod tests {
         std::fs::write(addons.old_storage_path(&ids[0]).unwrap(), r#"{"old":1}"#).unwrap();
         let get = |a: &mut Addons, id: &str, area: &str| a.storage_call(id, area, "get", &[Value::Null]).unwrap().0;
         assert_eq!(get(&mut addons, &ids[0], "sync"), json!({ "old": 1 }));
-        assert_eq!(get(&mut addons, &ids[1], "local"), json!({}), "the other script does not see it");
+        assert_eq!(get(&mut addons, &ids[1], "local"), json!({ "old": 1 }), "it was the other script's file too");
+        assert!(!addons.old_storage_path(&ids[0]).unwrap().exists(), "taken over by both");
+        addons.storage_call(&ids[1], "local", "set", &[json!({ "l": 1 })]).unwrap();
+        assert_eq!(get(&mut addons, &ids[1], "sync"), json!({ "old": 1 }), "local data stays out of sync");
         addons.storage_call(&ids[0], "sync", "set", &[json!({ "s": 2 })]).unwrap();
         addons.storage_call(&ids[0], "session", "set", &[json!({ "t": 3 })]).unwrap();
         addons.storage_call(&ids[0], "local", "clear", &[]).unwrap();

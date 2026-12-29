@@ -373,6 +373,26 @@ fn typing_an_address_survives_page_and_tab_changes() {
     h.engine(json!({ "method": "Target.targetDestroyed", "params": { "targetId": "t1" } }));
     h.frame(vec![]);
     assert_eq!(h.address(), "rust-lang", "a background tab closed");
+    h.click(Pos2::new(500.0, 400.0));
+    h.frame(vec![]);
+    assert_eq!(h.address(), "https://late.example/", "the page's address once the user leaves the field");
+}
+
+#[test]
+fn a_link_from_another_program_opens_while_the_window_is_minimized() {
+    let dir = std::env::temp_dir().join(format!("rbrowser-minimized-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, out) = mpsc::channel();
+    let (_inject, rx) = mpsc::channel();
+    let mut app = BrowserApp::new(Cdp::from_sender(tx), rx, None, Some(dir.clone()), Default::default());
+    rbrowser::store::send_open_request(&dir, "https://example.org/").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let before = out.try_iter().count();
+    // What eframe calls for a minimized window: no `ui`.
+    let output = egui::Context::default().run_logic(&RawInput::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut eframe::Frame::_new_kittest()));
+    assert!(output.viewport_commands[&ViewportId::ROOT].contains(&egui::ViewportCommand::Minimized(false)));
+    assert!(before > 0 && out.try_iter().any(|m| m.contains("Target.createTarget")), "a second tab");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

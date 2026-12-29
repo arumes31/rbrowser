@@ -1310,7 +1310,9 @@ impl ObscuraJsRuntime {
     pub fn forget_frame_state(&mut self, frame_id: u32) {
         self.realm_states().borrow_mut().forget_frame(frame_id);
         // rbrowser: its players would play on with nothing left to pause them.
-        crate::media::close_frame_players(&mut self.runtime().op_state().borrow_mut(), frame_id);
+        let state = self.runtime().op_state();
+        crate::media::close_frame_players(&mut state.borrow_mut(), frame_id);
+        crate::ops::close_frame_fetches(&mut state.borrow_mut(), frame_id);
     }
 
     /// Pending initial realms can already own children before Page adopts them.
@@ -27217,6 +27219,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_body_that_started_streaming_can_still_be_cloned_and_read_whole() {
+        const TOTAL: usize = 24 * 1024 * 1024; // more than the channel holds
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/resource", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let _ = stream.read(&mut [0u8; 4096]);
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {TOTAL}\r\n\
+                    Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n").as_bytes());
+                std::thread::sleep(std::time::Duration::from_millis(300)); // let the page ask for the stream first
+                let _ = stream.write_all(&vec![b'x'; TOTAL]);
+            }
+        });
+        let mut rt = setup_runtime("<html><body></body></html>");
+        rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            std::sync::Arc::new(obscura_net::CookieJar::new()), None, true,
+        )));
+        let script = format!("async () => {{ \
+            const one = await fetch({target:?}); one.body; const whole = (await one.text()).length; \
+            const two = await fetch({target:?}); two.body; const copy = two.clone(); const unread = two.bodyUsed; \
+            const both = await Promise.all([two.arrayBuffer(), copy.arrayBuffer()]); \
+            return [whole, unread, both[0].byteLength, both[1].byteLength]; }}");
+        let read = rt.call_function_on_for_cdp(&script, None, &[], true, true);
+        let read = tokio::time::timeout(std::time::Duration::from_secs(60), read).await.expect("the body never ended").unwrap();
+        assert_eq!(read.value.unwrap(), serde_json::json!([TOTAL, false, TOTAL, TOTAL]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn repeated_fetch_clone_cancellation_preserves_the_other_body() {
         let (mut rt, release, server) = held_fetch_body_runtime().await;
         let headers_first = rt.resolve_promises_until(
@@ -32862,7 +32894,8 @@ mod tests {
             const url = URL.createObjectURL(new Blob([`
                 onmessage = e => { e.data.list.push(2); const reply = {list: e.data.list, blob: e.data.blob instanceof Blob};
                     postMessage(reply); reply.list.push(3); };
-                globalThis.ticks ??= 0; setInterval(() => postMessage('tick'), 1);`]));
+                globalThis.ticks ??= 0; setInterval(() => postMessage('tick'), 1);
+                for (let i = 0; i < 9; i++) clearTimeout(setTimeout(() => 0, 1e6));`]));
             const worker = new Worker(url), sent = {list: [1], blob: new Blob(['x'])}, got = [];
             let ticks = 0, reply;
             const answered = new Promise(done => { worker.onmessage = e => { if (e.data === 'tick') ticks++; else { reply = e.data; done(); } }; });
@@ -32872,10 +32905,10 @@ mod tests {
             while (!ticks) await new Promise(done => setTimeout(done, 2));
             let refused;
             try { worker.postMessage(() => 0); } catch (e) { refused = e.name; }
+            const before = worker._timers.size; // the interval; not the cleared ones
             worker.terminate();
-            const timers = worker._timers.size;
-            return [sent.list, reply.list, reply.blob, refused, timers];
-        "#).await, serde_json::json!([[1, "late"], [1, 2], true, "DataCloneError", 0]));
+            return [sent.list, reply.list, reply.blob, refused, before, worker._timers.size];
+        "#).await, serde_json::json!([[1, "late"], [1, 2], true, "DataCloneError", 1, 0]));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -32883,6 +32916,9 @@ mod tests {
         let mut rt = setup_runtime("<form id=f action='/find?old=1#end'><input name=q value='a b'></form>");
         rt.evaluate("document.getElementById('f').submit()").unwrap();
         assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/find?q=a+b#end".to_string()));
+        rt.evaluate("(globalThis.savedWasm = WebAssembly, globalThis.WebAssembly = undefined, 1)").unwrap();
+        assert_eq!(rt.evaluate("structuredClone({a: 'b'}).a").unwrap(), serde_json::json!("b"));
+        rt.evaluate("globalThis.WebAssembly = savedWasm").unwrap();
         // navigate() loads the document; it left the old page under a new URL.
         assert_eq!(rt.evaluate("(() => { navigation.navigate('/other'); return location.pathname; })()").unwrap(), serde_json::json!("/test"));
         assert_eq!(rt.take_pending_navigation_request().map(|n| n.url), Some("http://example.com/other".to_string()));
