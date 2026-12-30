@@ -11,6 +11,7 @@ Persistent state lives in `%LOCALAPPDATA%\rBrowser` (override with `RBROWSER_PRO
 | `extensions/` | Installed add-ons and userscripts, and what they stored |
 | `storage/` | Per-origin cookies and `localStorage` |
 | `adblock/` | Downloaded EasyList and EasyPrivacy filter lists (refreshed weekly) |
+| `edge/` | Cookies, logins and cache of tabs in the real Edge engine |
 | `lock`, `open-request.*` | Keep one rBrowser per profile: a second start hands its address or add-on file to the running window |
 
 `%LOCALAPPDATA%\rBrowser\fonts` is a cache of links to the system fonts, whatever the profile. Do not put files there.
@@ -33,12 +34,23 @@ Persistent state lives in `%LOCALAPPDATA%\rBrowser` (override with `RBROWSER_PRO
   "keep_tabs_playing_media": true,
   "keep_tabs_with_unsaved_forms": true,
   "chrome_like_network": true,
+  "identify_as": "chrome",
   "auto_update": true
 }
 ```
 
 Set `unload_tabs_after_minutes` to `0` to disable automatic background tab unloading.
 Set `auto_update` to `false` to disable background update checks against GitHub Releases (manual checks stay available under **Bookmarks → Check for updates**).
+Set `identify_as` to `"chrome"`, `"edge"` or `"firefox"`: the browser new tabs say they are. See below.
+
+## Which browser a tab is
+
+Right-click a tab:
+
+- **Identify as Chrome, Edge or Firefox**: the page still runs in rBrowser's own engine, but the tab sends that browser's User-Agent, headers and TLS/HTTP2 handshake, and scripts see its `navigator` values. Tabs opened from the page stay the same browser. Tabs share their cookies. With `chrome_like_network: false` the handshake stays rBrowser's own. It is an imitation: a site that looks closely (at JavaScript engine details, for example) can still tell.
+- **Use the real Edge engine**: this tab runs in Microsoft Edge (WebView2, part of Windows 11). For sites that do not work in rBrowser's engine. The ad blocker, add-ons and tab unloading do not work there, and its cookies and logins are separate, in `<profile>/edge/`. Chrome and Firefox offer no engine that another program can embed.
+
+A change loads the page again and lasts until the tab is closed.
 
 ## Ad Blocker
 

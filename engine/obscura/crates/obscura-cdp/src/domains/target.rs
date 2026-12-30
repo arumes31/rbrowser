@@ -90,6 +90,11 @@ pub async fn handle(
             // rbrowser: a window a page opened (see server.rs take_live_pending_popups). The opener
             // flag is an owned preload, so every document of the tab has it before its scripts run.
             if let Some(opener) = params.get("__openerId").and_then(|v| v.as_str()) {
+                // It is the same browser as its opener, from its first request on.
+                let user_agent = ctx.get_page_mut(opener).and_then(|page| page.user_agent_override().map(String::from));
+                if let (Some(ua), Some(page)) = (user_agent, ctx.get_page_mut(&page_id)) {
+                    page.set_user_agent_override(&ua).await;
+                }
                 let token = params.get("__openerToken").and_then(Value::as_u64).unwrap_or(0) as u32;
                 // shortcut: a new opener document numbers its popups from 1 again, so an older popup with
                 // the same token loses its link; give tokens to the page instead if that shows up.

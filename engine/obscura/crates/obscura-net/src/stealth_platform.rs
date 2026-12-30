@@ -125,6 +125,40 @@ impl std::str::FromStr for StealthPlatform {
     }
 }
 
+/// rbrowser: the browser a User-Agent names. The handshake, the client hints, the Accept headers
+/// and what scripts see (bootstrap.js) all follow from it, so they cannot contradict each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserFamily {
+    Chrome,
+    Edge,
+    Firefox,
+}
+
+pub(crate) const CHROME_ACCEPT_DOCUMENT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+/// Wildcards also permit JXL, which the renderer cannot decode.
+pub(crate) const CHROME_ACCEPT_IMAGE: &str = "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon";
+
+impl BrowserFamily {
+    pub fn from_user_agent(ua: &str) -> Self {
+        if ua.contains("Firefox/") {
+            Self::Firefox
+        } else if ua.contains("Edg/") {
+            Self::Edge
+        } else {
+            Self::Chrome
+        }
+    }
+
+    /// The Accept header this browser sends where Chrome sends `chrome`.
+    pub fn accept(self, chrome: &str) -> &str {
+        match (self, chrome) {
+            (Self::Firefox, CHROME_ACCEPT_DOCUMENT) => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            (Self::Firefox, CHROME_ACCEPT_IMAGE) => "image/avif,image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            _ => chrome,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

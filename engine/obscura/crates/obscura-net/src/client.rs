@@ -13,6 +13,7 @@ use tokio::sync::{RwLock, watch};
 use url::Url;
 
 use crate::cookies::{same_site, CookieJar, SameSiteContext};
+use crate::stealth_platform::BrowserFamily;
 use crate::interceptor::{InterceptAction, RequestInterceptor};
 
 pub(crate) fn configured_root_paths() -> Vec<std::path::PathBuf> {
@@ -375,10 +376,9 @@ impl ResourceRequest {
 
     pub(crate) fn accept(&self) -> &'static str {
         match self.resource_type {
-            ResourceType::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+            ResourceType::Document => crate::stealth_platform::CHROME_ACCEPT_DOCUMENT,
             ResourceType::Stylesheet => "text/css,*/*;q=0.1",
-            // Wildcards also permit JXL, which the renderer cannot decode.
-            ResourceType::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/png,image/jpeg,image/gif,image/bmp,image/x-icon,image/vnd.microsoft.icon",
+            ResourceType::Image => crate::stealth_platform::CHROME_ACCEPT_IMAGE,
             ResourceType::Script
             | ResourceType::Font
             | ResourceType::Xhr
@@ -1535,7 +1535,13 @@ fn heuristic_cache_lifetime(response: &Response, now: u64, response_delay: Durat
 /// User-Agent string, using Chromium's per-major-version GREASE algorithm so
 /// both HTTP paths agree with navigator.userAgentData instead of
 /// shipping a fixed Linux/Chrome-145 hint that contradicts a Windows profile.
-pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
+/// `None` for Firefox, which sends none.
+pub(crate) fn client_hints(ua: &str) -> Option<(String, String)> {
+    let brand = match BrowserFamily::from_user_agent(ua) {
+        BrowserFamily::Chrome => "Google Chrome",
+        BrowserFamily::Edge => "Microsoft Edge",
+        BrowserFamily::Firefox => return None,
+    };
     let major: usize = ua
         .split("Chrome/")
         .nth(1)
@@ -1553,16 +1559,16 @@ pub(crate) fn chrome_client_hints(ua: &str) -> (String, String) {
     let brands = [
         (grease_brand, GREASE_VER[major % 3].to_string()),
         ("Chromium".to_string(), major.to_string()),
-        ("Google Chrome".to_string(), major.to_string()),
+        (brand.to_string(), major.to_string()),
     ];
-    let p = PERMS[major % 6];
-    let sec_ch_ua = p
-        .iter()
-        .map(|&i| format!("\"{}\";v=\"{}\"", brands[i].0, brands[i].1))
-        .collect::<Vec<_>>()
-        .join(", ");
+    // rbrowser: the permutation says where each brand goes, not which brand comes next.
+    let mut ordered = [const { String::new() }; 3];
+    for (&place, (name, version)) in PERMS[major % 6].iter().zip(&brands) {
+        ordered[place] = format!("\"{name}\";v=\"{version}\"");
+    }
+    let sec_ch_ua = ordered.join(", ");
     let platform = crate::StealthPlatform::from_user_agent(ua).ua_platform();
-    (sec_ch_ua, format!("\"{platform}\""))
+    Some((sec_ch_ua, format!("\"{platform}\"")))
 }
 
 impl ObscuraHttpClient {
@@ -1600,6 +1606,27 @@ impl ObscuraHttpClient {
             allow_private_network,
             allow_file_access: AtomicBool::new(false),
         }
+    }
+
+    /// rbrowser: this client under another User-Agent, for one page of a shared context. Cookies and
+    /// open connections stay shared; the resource cache does not (it is keyed by User-Agent anyway).
+    pub async fn copy_with_user_agent(&self, ua: &str) -> Self {
+        let mut copy = Self::with_full_options(self.cookie_jar.clone(), self.proxy_url.as_deref(), self.allow_private_network);
+        copy.client = self.client.clone();
+        copy.user_agent = RwLock::new(ua.to_string());
+        copy.accept_language = RwLock::new(match self.accept_language.read().await.as_str() {
+            // The engine's defaults; what a client set stays.
+            "en-US,en;q=0.9" | "en-US,en;q=0.5" => {
+                let firefox = BrowserFamily::from_user_agent(ua) == BrowserFamily::Firefox;
+                if firefox { "en-US,en;q=0.5" } else { "en-US,en;q=0.9" }.to_string()
+            }
+            set => set.to_string(),
+        });
+        copy.extra_headers = RwLock::new(self.extra_headers.read().await.clone());
+        copy.timeout = self.timeout;
+        copy.block_trackers = self.block_trackers;
+        copy.set_allow_file_access(self.allow_file_access());
+        copy
     }
 
     pub fn allow_file_access(&self) -> bool {
@@ -2043,22 +2070,23 @@ impl ObscuraHttpClient {
             }
 
             let ua = self.user_agent.read().await.clone();
-            let (sec_ch_ua, sec_ch_ua_platform) = chrome_client_hints(&ua);
             let mut headers = HeaderMap::new();
             // Chrome's top-level navigation header order. (reqwest appends
             // accept-encoding/host after these, so accept-encoding lands after
             // accept-language rather than before it; the rest matches Chrome.)
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua"),
-                HeaderValue::from_str(&sec_ch_ua)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
-            );
-            headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
-            headers.insert(
-                HeaderName::from_static("sec-ch-ua-platform"),
-                HeaderValue::from_str(&sec_ch_ua_platform)
-                    .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
-            );
+            if let Some((sec_ch_ua, sec_ch_ua_platform)) = client_hints(&ua) {
+                headers.insert(
+                    HeaderName::from_static("sec-ch-ua"),
+                    HeaderValue::from_str(&sec_ch_ua)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"Not:A-Brand\";v=\"99\", \"Google Chrome\";v=\"145\", \"Chromium\";v=\"145\"")),
+                );
+                headers.insert(HeaderName::from_static("sec-ch-ua-mobile"), HeaderValue::from_static("?0"));
+                headers.insert(
+                    HeaderName::from_static("sec-ch-ua-platform"),
+                    HeaderValue::from_str(&sec_ch_ua_platform)
+                        .unwrap_or_else(|_| HeaderValue::from_static("\"Windows\"")),
+                );
+            }
             if request.mode == RequestMode::Navigate {
                 headers.insert(HeaderName::from_static("upgrade-insecure-requests"), HeaderValue::from_static("1"));
             }
@@ -2067,7 +2095,7 @@ impl ObscuraHttpClient {
             }));
             headers.insert(
                 reqwest::header::ACCEPT,
-                HeaderValue::from_static(request.accept()),
+                HeaderValue::from_static(BrowserFamily::from_user_agent(&ua).accept(request.accept())),
             );
             headers.insert(
                 HeaderName::from_static("sec-fetch-site"),

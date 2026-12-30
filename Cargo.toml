@@ -35,9 +35,18 @@ adblock = { version = "0.13.10", default-features = false, features = ["embedded
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }  # http2 also turns it on in Obscura's client (same crate, features unify)
 sha2 = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+# Tabs that run in the real Edge engine (edge_view.rs).
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse"] }
+raw-window-handle = "0.6"
+
 [profile.dev.package."*"]
 opt-level = 2 # the engine (layout, raster, JPEG) is unusably slow unoptimized
 
 [dev-dependencies]
 regex = "1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_UI_WindowsAndMessaging"] }
 

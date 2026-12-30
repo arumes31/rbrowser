@@ -4,7 +4,7 @@ rBrowser embeds Obscura with a Chrome-like TLS and HTTP/2 transport (`wreq`/Bori
 
 ## Network Transport
 
-- Presents Chrome 145 TLS/HTTP/2 fingerprints by default (`--no-default-features` or `RBROWSER_RUSTLS=1` switches to rustls / Chrome 143).
+- Tabs present Chrome 148, Edge 148 or Firefox 151: User-Agent, client hints, `Accept` headers and TLS/HTTP/2 fingerprint (right-click a tab, or `identify_as`; Chrome's handshake is the same from 132 to 148). The fingerprint needs BoringSSL (`--no-default-features` or `RBROWSER_RUSTLS=1` switches to rustls, which changes only the headers).
 - Trusts Mozilla root certificates, the Windows certificate store, and `SSL_CERT_FILE` / `SSL_CERT_DIR`.
 - Fetches missing intermediate certificates via AIA automatically on Windows, matching Chrome.
 - Supports `EventSource` and real `WebSocket` connections (e.g., live Twitch chat).

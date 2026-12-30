@@ -1,6 +1,7 @@
 //! User settings in `<profile>/settings.json`. Written with the defaults on first start, so the
 //! file documents every option.
 
+use crate::identity::Identity;
 use crate::store;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -18,13 +19,15 @@ pub struct Settings {
     /// Connect with Chrome's TLS and HTTP/2 handshake (the wreq transport) instead of rustls.
     /// Takes effect on the next start; ignored in builds without the `chrome-network` feature.
     pub chrome_like_network: bool,
+    /// The browser new tabs say they are: "chrome", "edge" or "firefox".
+    pub identify_as: Identity,
     /// Check GitHub Releases for updates automatically and offer one-click install.
     pub auto_update: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true, chrome_like_network: true, auto_update: true }
+        Self { unload_tabs_after_minutes: 15, keep_tabs_playing_media: true, keep_tabs_with_unsaved_forms: true, chrome_like_network: true, identify_as: Identity::Chrome, auto_update: true }
     }
 }
 
@@ -53,7 +56,7 @@ mod tests {
         assert_eq!(Settings::open(Some(&dir)), Settings::default());
         let text = std::fs::read_to_string(dir.join("settings.json")).unwrap();
         assert!(text.contains("\"unload_tabs_after_minutes\": 15") && text.contains("\"keep_tabs_playing_media\": true")
-            && text.contains("\"chrome_like_network\": true") && text.contains("\"auto_update\": true"), "{text}");
+            && text.contains("\"chrome_like_network\": true") && text.contains("\"identify_as\": \"chrome\"") && text.contains("\"auto_update\": true"), "{text}");
         std::fs::write(dir.join("settings.json"), r#"{ "unload_tabs_after_minutes": 0 }"#).unwrap();
         let s = Settings::open(Some(&dir));
         assert_eq!((s.unload_tabs_after_minutes, s.keep_tabs_playing_media, s.auto_update), (0, true, true));

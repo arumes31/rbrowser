@@ -161,22 +161,12 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .ok_or("Emulation.setUserAgentOverride requires userAgent")?;
             let accept_language = params.get("acceptLanguage").and_then(Value::as_str);
-            let http_client = ctx
-                .get_session_page(session_id)
-                .ok_or("No page for session")?
-                .http_client
-                .clone();
+            let page = ctx.get_session_page_mut(session_id).ok_or("No page for session")?;
             if !user_agent.is_empty() {
-                http_client.set_user_agent(user_agent).await;
-                if let Some(js) = ctx
-                    .get_session_page_mut(session_id)
-                    .and_then(|page| page.js.as_mut())
-                {
-                    js.set_user_agent(user_agent);
-                }
+                page.set_user_agent_override(user_agent).await;
             }
             if let Some(accept_language) = accept_language {
-                http_client.set_accept_language(accept_language).await;
+                page.http_client.set_accept_language(accept_language).await;
             }
             Ok(json!({}))
         }
@@ -293,6 +283,41 @@ mod tests {
             ),
             json!([1024, 768, 1024, 768, 1440, 900, 1440, 900, 2])
         );
+    }
+
+    /// rbrowser: tabs share one context, but each can be another browser.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_user_agent_makes_one_page_another_browser() {
+        let mut ctx = CdpContext::new();
+        let mut look = Vec::new();
+        for (session, ua) in [
+            ("chrome", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"),
+            ("edge", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0"),
+            ("firefox", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0"),
+        ] {
+            let page = ctx.create_page();
+            let id = Some(session.to_string());
+            ctx.sessions.insert(session.into(), page.clone());
+            handle("setUserAgentOverride", &json!({ "userAgent": ua }), &mut ctx, &id).await.unwrap();
+            crate::domains::page::handle("navigate", &json!({ "url": "data:text/html,<iframe srcdoc='x'></iframe>" }), &mut ctx, &id).await.unwrap();
+            // A window it opens is the same browser.
+            let popup = crate::domains::target::handle("createTarget", &json!({ "url": "data:text/html,popup", "__openerId": page, "__openerToken": 1 }), &mut ctx, &None).await.unwrap();
+            for target in [page.as_str(), popup["targetId"].as_str().unwrap()] {
+                let page = ctx.get_page_mut(target).unwrap();
+                assert_eq!(page.http_client.user_agent.read().await.as_str(), ua);
+                look.push(page.evaluate("[navigator.userAgent.split(' ').pop(), navigator.appVersion.slice(0, 13), navigator.vendor, navigator.platform, navigator.oscpu, \
+                    navigator.userAgentData && navigator.userAgentData.brands.map(b => b.brand).join('|'), typeof chrome, 'deviceMemory' in navigator, \
+                    'connection' in navigator, 'getBattery' in navigator].join()"));
+            }
+            let page = ctx.get_page_mut(&page).unwrap();
+            let frame = page.evaluate("(() => { try { const f = document.querySelector('iframe').contentWindow; return [f.navigator.userAgent.split(' ').pop(), f.navigator.vendor, f.eval('typeof chrome')].join() } catch (e) { return String(e.stack) } })()");
+            let expected = match session { "chrome" => "Safari/537.36,Google Inc.,object", "edge" => "Edg/148.0.0.0,Google Inc.,object", _ => "Firefox/151.0,,undefined" };
+            assert_eq!(frame, json!(expected));
+        }
+        let chrome = json!("Safari/537.36,5.0 (Windows ,Google Inc.,Win32,,Chromium|Google Chrome|Not/A)Brand,object,true,true,true");
+        let edge = json!("Edg/148.0.0.0,5.0 (Windows ,Google Inc.,Win32,,Chromium|Microsoft Edge|Not/A)Brand,object,true,true,true");
+        let firefox = json!("Firefox/151.0,5.0 (Windows),,Win32,Windows NT 10.0; Win64; x64,,undefined,false,false,false");
+        assert_eq!(look, [chrome.clone(), chrome, edge.clone(), edge, firefox.clone(), firefox]);
     }
 
     #[tokio::test]

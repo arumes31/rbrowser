@@ -1156,3 +1156,10 @@ Every change is marked with an `rbrowser:` comment.
 - **`wss:`** uses `SSL_CERT_FILE`/`SSL_CERT_DIR` on rustls and repairs incomplete chains on the Chrome-like
   transport.
 - **`history.pushState`/`replaceState`** fire no `hashchange`; a clicked hash link navigates like `location.hash`.
+- **One browser per page** (`page.rs` `set_user_agent_override`, `stealth_platform.rs` `BrowserFamily`):
+  `Emulation.setUserAgentOverride` changed the HTTP client of every page in the context and never reached the
+  stealth client. It now belongs to its page and to the windows that page opens. The User-Agent decides the rest:
+  handshake profile, `sec-ch-ua` (none for Firefox), `Accept`, and in `bootstrap.js` the brands, `vendor`,
+  `oscpu` and the Chromium-only objects. The brand order follows real Chrome: the permutation table says where
+  each brand goes. shortcut: V8 itself (error texts, `Error.captureStackTrace`) still tells a Firefox tab apart,
+  and CORS preflights go through the rustls client, as before.

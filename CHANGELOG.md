@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Landing-page README with light/dark animated SVGs, 1080p walkthrough GIF, WebP hero demo, and real Obscura screenshot cards.
 - Dedicated documentation guides under `docs/` (`architecture.md`, `addons.md`, `compatibility.md`, `configuration.md`).
 - Community templates, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, root Apache-2.0 `LICENSE`, and GitHub Actions workflows.
+- Right-click a tab to make it identify as Chrome, Edge or Firefox (`identify_as` in `settings.json` sets the default), or to run it in the real Edge engine.
 - Optional `PROBE_WIDTH` and `PROBE_HEIGHT` overrides in `tests/zz_probe.rs`.
 
 ### Security
@@ -19,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - One rBrowser per profile: a second start hands its address or add-on file to the running window. Two at once overwrote each other's bookmarks, cookies and add-ons.
 - Releases are tested before they are published, and CI also runs the UI, end-to-end, media, DOM and network tests.
+- The address bar searches with Google instead of DuckDuckGo.
 - Quiet tabs wake up far less often.
 - Release builds work again on GitHub's current Windows image, and pull requests that touch them build the shipped version.
 
@@ -31,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Typing in the address bar survives page loads and closing other tabs; iframes no longer change the shown address; local paths and IPv6 addresses open instead of being searched.
 - Pages are drawn again at the right scale after moving to a screen with another display scaling.
 - `RBROWSER_RUSTLS` works in the real app; settings saved with a byte order mark are read.
+- The `sec-ch-ua` header and `navigator.userAgentData` list the brands in the order Chrome uses, and a changed User-Agent applies to its own tab instead of all tabs.
 - "Restart to update" saves the profile before the new version starts.
 - Pages: `background` with position and colour in any order, `@import` with `layer` or `;` in the URL (Google Fonts), `inherit`, percent opacity, icons with framework attributes, iframe error pages, `_top`/`_parent` links, search forms, canvas `drawImage`, workers, and duplicate ids.
 - Network: answers that stream longer than 30 seconds are no longer cut off, an unread download stops filling memory, one broken cookie no longer blocks a whole site, and cookies, redirects, repeated headers and non-ASCII headers follow the standards.

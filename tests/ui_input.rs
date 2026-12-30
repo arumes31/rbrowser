@@ -415,3 +415,56 @@ fn a_new_display_scale_reaches_the_page() {
     h.frame(vec![]);
     assert_eq!(scale(&h), Some(json!(1.5)));
 }
+
+/// The User-Agent a session was told to use, if any.
+fn user_agent(sent: &[Value], session: &str) -> Option<String> {
+    sent.iter().find(|m| m["method"] == "Emulation.setUserAgentOverride" && m["sessionId"] == session)
+        .and_then(|m| m["params"]["userAgent"].as_str()).map(String::from)
+}
+
+#[test]
+fn a_tab_can_be_another_browser_and_passes_it_on() {
+    let mut h = Harness::new();
+    h.engine(json!({ "method": "Target.targetInfoChanged", "params": { "targetInfo": {
+        "targetId": "t1", "type": "page", "title": "Example", "url": "https://example.com/" } } }));
+    h.frame(vec![]);
+    h.click_widget("Tab 1", PointerButton::Secondary);
+    h.click_widget("Firefox", PointerButton::Primary);
+    let sent = h.sent();
+    assert!(user_agent(&sent, "s1").expect("told the engine").ends_with("Firefox/151.0"));
+    let at = |method: &str| sent.iter().position(|m| m["method"] == method).unwrap_or_else(|| panic!("no {method}"));
+    assert!(at("Emulation.setUserAgentOverride") < at("Page.reload"), "the reload is already the new browser");
+
+    // A page that has not arrived yet is asked for again, not the one before it.
+    h.app.open_url_in_active("https://slow.example/");
+    h.click_widget("Tab 1", PointerButton::Secondary);
+    h.sent();
+    h.click_widget("Edge", PointerButton::Primary);
+    assert!(h.sent().iter().any(|m| m["method"] == "Page.navigate" && m["params"]["url"] == "https://slow.example/"));
+    h.click_widget("Tab 1", PointerButton::Secondary);
+    h.click_widget("Firefox", PointerButton::Primary);
+    h.sent();
+
+    // A link that opens a new tab stays the same browser; Ctrl+T starts with the default again.
+    h.engine(json!({ "method": "Page.windowOpen", "sessionId": "t1-session", "params": { "url": "https://example.com/next" } }));
+    h.frame(vec![]);
+    let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").expect("new tab");
+    h.engine(json!({ "id": create["id"], "result": { "targetId": "t2" } }));
+    h.frame(vec![]);
+    let attach = h.sent().into_iter().find(|m| m["method"] == "Target.attachToTarget").expect("attach");
+    h.engine(json!({ "id": attach["id"], "result": { "sessionId": "s2" } }));
+    h.frame(vec![]);
+    let sent = h.sent();
+    let at = |method: &str| sent.iter().position(|m| m["method"] == method).unwrap_or_else(|| panic!("no {method}"));
+    assert!(user_agent(&sent, "s2").unwrap().ends_with("Firefox/151.0"));
+    assert!(at("Emulation.setUserAgentOverride") < at("Page.navigate"));
+
+    h.frame(vec![key(Key::T, Modifiers::CTRL)]);
+    let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").expect("new tab");
+    h.engine(json!({ "id": create["id"], "result": { "targetId": "t3" } }));
+    h.frame(vec![]);
+    let attach = h.sent().into_iter().find(|m| m["method"] == "Target.attachToTarget").expect("attach");
+    h.engine(json!({ "id": attach["id"], "result": { "sessionId": "s3" } }));
+    h.frame(vec![]);
+    assert!(user_agent(&h.sent(), "s3").unwrap().contains("Chrome/148"));
+}

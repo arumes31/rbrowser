@@ -408,6 +408,8 @@ pub struct Page {
     navigation_commit_notifier: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
+    /// rbrowser: the User-Agent of this page alone (Emulation.setUserAgentOverride).
+    user_agent_override: Option<String>,
 }
 
 const MAX_STYLESHEET_IMPORT_DEPTH: u8 = 4;
@@ -1766,24 +1768,7 @@ impl Page {
         // triggering a Target.closeTarget and "Frame has been detached".
         let frame_id = id.clone();
         #[cfg(feature = "stealth")]
-        let stealth_client = if context.stealth {
-            // The wreq client backing StealthHttpClient does not speak SOCKS5.
-            // Callers must validate the proxy scheme up front and fail loudly
-            // (see obscura-cli) rather than silently rewriting socks5:// to
-            // http://, which only works when the upstream happens to be a
-            // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
-            // like `ssh -ND` (#160).
-            let mut client = StealthHttpClient::with_proxy_and_platform(
-                context.cookie_jar.clone(),
-                context.proxy_url.as_deref(),
-                context.allow_private_network,
-                context.stealth_platform,
-            ).with_user_agent(context.user_agent_override.clone());
-            client.allow_file_access = context.allow_file_access;
-            Some(Arc::new(client))
-        } else {
-            None
-        };
+        let stealth_client = Self::stealth_client_for(&context, context.user_agent_override.clone());
 
         Page {
             id,
@@ -1840,6 +1825,60 @@ impl Page {
             navigation_commit_notifier: None,
             #[cfg(feature = "stealth")]
             stealth_client,
+            user_agent_override: None,
+        }
+    }
+
+    #[cfg(feature = "stealth")]
+    fn stealth_client_for(context: &BrowserContext, user_agent: Option<String>) -> Option<Arc<StealthHttpClient>> {
+        if !context.stealth {
+            return None;
+        }
+        // The wreq client backing StealthHttpClient does not speak SOCKS5.
+        // Callers must validate the proxy scheme up front and fail loudly
+        // (see obscura-cli) rather than silently rewriting socks5:// to
+        // http://, which only works when the upstream happens to be a
+        // Clash-style mixed-mode proxy and breaks plain SOCKS5 servers
+        // like `ssh -ND` (#160).
+        let mut client = StealthHttpClient::with_proxy_and_platform(
+            context.cookie_jar.clone(),
+            context.proxy_url.as_deref(),
+            context.allow_private_network,
+            context.stealth_platform,
+        ).with_user_agent(user_agent);
+        client.allow_file_access = context.allow_file_access;
+        Some(Arc::new(client))
+    }
+
+    pub fn user_agent_override(&self) -> Option<&str> {
+        self.user_agent_override.as_deref()
+    }
+
+    /// rbrowser: makes this page another browser from its next request on: handshake, headers and
+    /// script-visible identity (see `obscura_net::BrowserFamily`). The context, which other pages
+    /// share, stays as it is. What only one browser has (`window.chrome`) changes with the next document.
+    pub async fn set_user_agent_override(&mut self, user_agent: &str) {
+        if self.user_agent_override.as_deref() == Some(user_agent) {
+            return;
+        }
+        self.user_agent_override = Some(user_agent.to_string());
+        self.http_client = Arc::new(self.http_client.copy_with_user_agent(user_agent).await);
+        #[cfg(feature = "stealth")]
+        if let Some(old) = self.stealth_client.take() {
+            self.stealth_client = Self::stealth_client_for(&self.context, Some(user_agent.to_string()));
+            if let Some(client) = &self.stealth_client {
+                client.set_extra_headers(old.extra_headers.read().await.clone()).await;
+            }
+        }
+        if let Some(js) = &mut self.js {
+            js.set_http_client(self.http_client.clone());
+            #[cfg(feature = "stealth")]
+            if let Some(client) = &self.stealth_client {
+                js.set_stealth_client(client.clone());
+            }
+            let platform = obscura_net::StealthPlatform::from_user_agent(user_agent);
+            js.set_user_agent(user_agent);
+            js.set_platform(platform.navigator_platform(), platform.ua_platform(), platform.ua_platform_version());
         }
     }
 
@@ -2950,7 +2989,7 @@ impl Page {
         if self.stealth_client.is_some() {
             // A --user-agent override names its own OS; the wire hints are
             // derived from it, so navigator must follow it too.
-            let override_ua = self.context.user_agent_override.as_deref();
+            let override_ua = self.user_agent_override.as_deref().or(self.context.user_agent_override.as_deref());
             let p = override_ua
                 .map(obscura_net::StealthPlatform::from_user_agent)
                 .unwrap_or(self.context.stealth_platform);
@@ -2981,6 +3020,10 @@ impl Page {
                 &self.context.ua_platform,
                 &self.context.ua_platform_version,
             );
+        }
+        if let Some(ua) = self.user_agent_override.as_deref() {
+            let platform = obscura_net::StealthPlatform::from_user_agent(ua);
+            rt.set_platform(platform.navigator_platform(), platform.ua_platform(), platform.ua_platform_version());
         }
         if let Some(locale) = &self.locale_override {
             rt.set_locale(locale);

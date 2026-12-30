@@ -27,7 +27,7 @@ pub use encoding::{
 };
 pub use robots::RobotsCache;
 pub use blocklist::is_blocked as is_tracker_blocked;
-pub use stealth_platform::StealthPlatform;
+pub use stealth_platform::{BrowserFamily, StealthPlatform};
 #[cfg(feature = "stealth")]
 pub use wreq_client::{
     StealthHttpClient, STEALTH_NAVIGATOR_PLATFORM, STEALTH_UA_PLATFORM,

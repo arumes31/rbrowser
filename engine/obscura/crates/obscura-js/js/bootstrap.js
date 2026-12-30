@@ -9706,13 +9706,40 @@ function _uaBrands() {
     brand: 'Not' + _GREASE_CHARS[seed % 11] + 'A' + _GREASE_CHARS[(seed + 1) % 11] + 'Brand',
     version: _GREASE_VER[seed % 3],
   };
-  var ordered = [
+  var brands = [
     grease,
     {brand: 'Chromium', version: String(seed)},
-    {brand: 'Google Chrome', version: String(seed)},
+    {brand: / Edg\//.test(globalThis.__obscura_ua || '') ? 'Microsoft Edge' : 'Google Chrome', version: String(seed)},
   ];
-  var p = _BRAND_PERMS[seed % 6];
-  return [ordered[p[0]], ordered[p[1]], ordered[p[2]]];
+  // rbrowser: the permutation says where each brand goes, not which brand comes next.
+  var ordered = [];
+  _BRAND_PERMS[seed % 6].forEach(function(place, i) { ordered[place] = brands[i]; });
+  return ordered;
+}
+
+// rbrowser: a page that claims to be Firefox (User-Agent) must not show what only Chromium has.
+// Runs before the document's scripts; every document starts in a fresh realm.
+function _applyBrowserFamily() {
+  const ua = globalThis.__obscura_ua || '';
+  if (!/ Firefox\//.test(ua)) return;
+  const nav = globalThis.navigator;
+  // Most members were moved from navigator to one of its prototypes.
+  const owner = (name) => {
+    let object = nav;
+    while (object && !Object.prototype.hasOwnProperty.call(object, name)) object = Object.getPrototypeOf(object);
+    return object || Object.getPrototypeOf(nav);
+  };
+  delete globalThis.chrome;
+  delete globalThis.NetworkInformation;
+  delete globalThis.performance.memory;
+  for (const name of ['userAgentData', 'connection', 'getBattery', 'deviceMemory']) delete owner(name)[name];
+  const os = (/\((.*?)(?:; rv:[^)]*)?\)/.exec(ua) || [])[1] || '';
+  const values = { vendor: '', productSub: '20100101', oscpu: os, buildID: '20181001000000', appVersion: '5.0 (' + os.split(/[ ;]/)[0] + ')' };
+  for (const name of Object.keys(values)) {
+    const get = _markNative(function() { return values[name]; });
+    _markNativeGetter(get, name);
+    Object.defineProperty(owner(name), name, { get, set: undefined, enumerable: true, configurable: true });
+  }
 }
 
 // Fingerprint surfaces (UA, plugins, webdriver, etc.) live on the prototype
@@ -19415,7 +19442,7 @@ class _IframeWindow {
     this.performance = globalThis.performance;
     this.crypto = globalThis.crypto;
     this.console = globalThis.console;
-    this.chrome = globalThis.chrome;
+    if (globalThis.chrome) this.chrome = globalThis.chrome;
 
     try {
       const u = new URL(url);
@@ -23534,6 +23561,7 @@ globalThis.__obscura_init = (function(skipFrames, onWrittenLoad) {
     usedJSHeapSize: Math.floor(_totalHeap * (0.3 + _fpRand(621) * 0.5)),
   };
   globalThis.Notification.permission = "default";
+  _applyBrowserFamily();
 
   // userAgentData brands and getHighEntropyValues now derive the Chrome
   // version from navigator.userAgent and read the platform from the page
