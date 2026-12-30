@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - One rBrowser per profile: a second start hands its address or add-on file to the running window. Two at once overwrote each other's bookmarks, cookies and add-ons.
 - Releases are tested before they are published, and CI also runs the UI, end-to-end, media, DOM and network tests.
+- The address bar searches with Google instead of DuckDuckGo.
 - Quiet tabs wake up far less often.
 - Release builds work again on GitHub's current Windows image, and pull requests that touch them build the shipped version.
 

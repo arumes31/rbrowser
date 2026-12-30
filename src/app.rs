@@ -642,7 +642,9 @@ impl BrowserApp {
             "Page.windowOpen" => {
                 // A noopener window (target=_blank link, window.open with noopener): a new tab of its own.
                 if let Some(url) = params["url"].as_str() {
-                    let from = self.tabs.iter().position(|t| t.session.as_deref() == Some(session.as_str()));
+                    // Its session is "<target>-session", not the attached one ("<target>-session-1").
+                    let opener = session.split_once("-session").map(|(target, _)| target);
+                    let from = self.tabs.iter().position(|t| opener.is_some() && t.target_id.as_deref() == opener);
                     self.new_tab_from(url.to_string(), from);
                     // A form POST (target=_blank) is submitted in the new tab.
                     let post: serde_json::Map<String, Value> = ["__method", "__body", "__bodyBase64", "__contentType", "__initiator"].into_iter()
@@ -1308,7 +1310,7 @@ impl BrowserApp {
             let out = egui::TextEdit::singleline(&mut self.url_text)
                 .id(edit_id)
                 .frame(egui::Frame::NONE)
-                .hint_text("Search with DuckDuckGo or enter address")
+                .hint_text("Search with Google or enter address")
                 .text_color(TEXT)
                 .font(egui::FontId::proportional(14.0))
                 .desired_width(inner.width())
@@ -1955,7 +1957,7 @@ pub fn normalize_url(input: &str) -> Option<String> {
         }
     }
     let q: String = url::form_urlencoded::byte_serialize(s.as_bytes()).collect();
-    Some(format!("https://html.duckduckgo.com/html/?q={q}"))
+    Some(format!("https://www.google.com/search?q={q}"))
 }
 
 fn mouse_button(b: PointerButton) -> Option<(&'static str, u32)> {
@@ -2140,9 +2142,9 @@ mod tests {
         assert_eq!(n("[::1]:8080/x"), "http://[::1]:8080/x");
         assert_eq!(n(r"C:\My Files\a.html"), "file:///C:/My%20Files/a.html");
         assert_eq!(n("about:blank"), "about:blank");
-        assert_eq!(n("rust lang"), "https://html.duckduckgo.com/html/?q=rust+lang");
-        assert_eq!(n("hello"), "https://html.duckduckgo.com/html/?q=hello");
-        assert_eq!(n("a&b"), "https://html.duckduckgo.com/html/?q=a%26b");
+        assert_eq!(n("rust lang"), "https://www.google.com/search?q=rust+lang");
+        assert_eq!(n("hello"), "https://www.google.com/search?q=hello");
+        assert_eq!(n("a&b"), "https://www.google.com/search?q=a%26b");
         assert_eq!(normalize_url("   "), None);
     }
 }

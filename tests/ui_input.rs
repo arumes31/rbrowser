@@ -446,7 +446,7 @@ fn a_tab_can_be_another_browser_and_passes_it_on() {
     h.sent();
 
     // A link that opens a new tab stays the same browser; Ctrl+T starts with the default again.
-    h.engine(json!({ "method": "Page.windowOpen", "sessionId": "s1", "params": { "url": "https://example.com/next" } }));
+    h.engine(json!({ "method": "Page.windowOpen", "sessionId": "t1-session", "params": { "url": "https://example.com/next" } }));
     h.frame(vec![]);
     let create = h.sent().into_iter().find(|m| m["method"] == "Target.createTarget").expect("new tab");
     h.engine(json!({ "id": create["id"], "result": { "targetId": "t2" } }));
