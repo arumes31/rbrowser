@@ -1,6 +1,6 @@
 # Architecture
 
-rBrowser compiles [Obscura](https://github.com/h4ckf0r0day/obscura)'s Rust/V8 engine directly into `rbrowser.exe`. There is no Chromium, no WebView2, and no separate engine executable.
+rBrowser compiles [Obscura](https://github.com/h4ckf0r0day/obscura)'s Rust/V8 engine directly into `rbrowser.exe`. There is no Chromium and no separate engine executable. The one exception is opt-in: a tab the user moves to the real Edge engine is a WebView2 child window (`src/edge_view.rs`).
 
 ```text
 +------------ rbrowser.exe ----------------------------------------+

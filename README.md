@@ -95,6 +95,8 @@
   </tr>
 </table>
 
+Right-click a tab to make it identify as Chrome, Edge or Firefox, or to run that tab in the real Edge engine for sites rBrowser cannot show. See [docs/configuration.md][docs-config].
+
 ## How It Works
 
 <picture>
@@ -168,7 +170,7 @@ Every commit to `main` automatically builds and publishes a Windows x64 release 
 <details>
 <summary><strong><code>settings.json</code> defaults and shortcuts</strong></summary>
 
-First launch writes `<profile>/settings.json` with `unload_tabs_after_minutes: 15`, `keep_tabs_playing_media: true`, `keep_tabs_with_unsaved_forms: true`, `chrome_like_network: true`, and `auto_update: true`. See [docs/configuration.md][docs-config] for full details and keyboard shortcuts.
+First launch writes `<profile>/settings.json` with `unload_tabs_after_minutes: 15`, `keep_tabs_playing_media: true`, `keep_tabs_with_unsaved_forms: true`, `chrome_like_network: true`, `identify_as: "chrome"`, and `auto_update: true`. See [docs/configuration.md][docs-config] for full details and keyboard shortcuts.
 
 </details>
 

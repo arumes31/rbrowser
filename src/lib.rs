@@ -3,7 +3,10 @@ pub mod app;
 pub mod blocker;
 pub mod bookmarks;
 pub mod cdp;
+#[cfg(windows)]
+pub mod edge_view;
 pub mod engine;
+pub mod identity;
 pub mod import;
 pub mod intercept;
 #[cfg(windows)]

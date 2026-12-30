@@ -16,6 +16,8 @@ use url::Url;
 
 #[cfg(feature = "stealth")]
 use crate::stealth_platform::StealthPlatform;
+#[cfg(feature = "stealth")]
+use crate::stealth_platform::BrowserFamily;
 
 pub const STEALTH_USER_AGENT: &str = StealthPlatform::Windows.user_agent();
 pub const STEALTH_NAVIGATOR_PLATFORM: &str = StealthPlatform::Windows.navigator_platform();
@@ -23,7 +25,7 @@ pub const STEALTH_UA_PLATFORM: &str = StealthPlatform::Windows.ua_platform();
 pub const STEALTH_UA_PLATFORM_VERSION: &str = StealthPlatform::Windows.ua_platform_version();
 #[cfg(feature = "stealth")]
 use crate::client::{
-    chrome_client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
+    client_hints, cors_required, env_allows_private_network, error_chain, request_error, fetch_file_url, is_forbidden_ip,
     redirect_taints_origin, request_fetch_site, request_origin_header, request_referrer, response_too_large,
     same_site_context, serialized_request_origin, validate_cors_response, validate_request_mode,
     validate_url, CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
@@ -301,7 +303,7 @@ fn ca_issuers_url(der: &[u8]) -> Option<Url> {
 /// Returns whether a new intermediate was added. Runs at most once per host and process.
 #[cfg(feature = "stealth")]
 async fn fetch_missing_intermediates(
-    url: &Url, proxy_url: Option<&str>, allow_private_network: bool, platform: StealthPlatform,
+    url: &Url, proxy_url: Option<&str>, allow_private_network: bool, platform: StealthPlatform, family: BrowserFamily,
 ) -> bool {
     use btls::x509::X509;
     let Some(host) = url.host_str() else { return false };
@@ -314,9 +316,9 @@ async fn fetch_missing_intermediates(
         tried.push(key);
     }
     // Only to read the certificate the server presents: no cookies, no body, nothing but HEAD /.
-    // Same Chrome handshake as the page's requests, so the origin sees no other ClientHello.
+    // Same handshake as the page's requests, so the origin sees no other ClientHello.
     let mut builder = wreq::Client::builder()
-        .emulation(wreq_util::Emulation::builder().profile(wreq_util::Profile::Chrome145).platform(platform.wreq()).build())
+        .emulation(emulation(platform, family))
         .tls_cert_verification(false)
         .tls_info(true)
         .timeout(Duration::from_secs(10))
@@ -361,6 +363,19 @@ async fn fetch_missing_intermediates(
     added
 }
 
+/// rbrowser: the handshake, HTTP/2 settings and default headers of a browser.
+#[cfg(feature = "stealth")]
+fn emulation(platform: StealthPlatform, family: BrowserFamily) -> wreq_util::Emulation {
+    wreq_util::Emulation::builder()
+        .profile(match family {
+            BrowserFamily::Chrome => wreq_util::Profile::Chrome145,
+            BrowserFamily::Edge => wreq_util::Profile::Edge148,
+            BrowserFamily::Firefox => wreq_util::Profile::Firefox151,
+        })
+        .platform(platform.wreq())
+        .build()
+}
+
 #[cfg(feature = "stealth")]
 pub struct StealthHttpClient {
     client: Result<wreq::Client, ObscuraNetError>,
@@ -376,6 +391,7 @@ pub struct StealthHttpClient {
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     platform: StealthPlatform,
+    family: BrowserFamily,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String)>,
 }
@@ -419,7 +435,7 @@ impl StealthHttpClient {
     ) -> Self {
         let generation = fetched_generation();
         Self {
-            client: Self::build_client(proxy_url, allow_private_network, platform),
+            client: Self::build_client(proxy_url, allow_private_network, platform, BrowserFamily::Chrome),
             rebuilt: std::sync::Mutex::new((None, generation)),
             proxy_url: proxy_url.map(str::to_owned),
             allow_private_network,
@@ -431,6 +447,7 @@ impl StealthHttpClient {
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             platform,
+            family: crate::BrowserFamily::Chrome,
             user_agent: None,
             user_agent_hints: None,
         }
@@ -440,15 +457,11 @@ impl StealthHttpClient {
         proxy_url: Option<&str>,
         allow_private_network: bool,
         platform: StealthPlatform,
+        family: BrowserFamily,
     ) -> Result<wreq::Client, ObscuraNetError> {
         let proxy = proxy_url.map(crate::client::stealth_proxy).transpose()?;
-        let emulation_opts = wreq_util::Emulation::builder()
-            .profile(wreq_util::Profile::Chrome145)
-            .platform(platform.wreq())
-            .build();
-
         let mut builder = wreq::Client::builder()
-            .emulation(emulation_opts)
+            .emulation(emulation(platform, family))
             // Read a folded header line (obs-fold) as Chrome does instead of
             // failing the response. Set after `emulation()`, which overwrites
             // `http1_options`; the Chrome profile leaves them unset.
@@ -502,9 +515,9 @@ impl StealthHttpClient {
         let _repair = CHAIN_REPAIR_LOCK.lock().await;
         if fetched_generation() <= sent_with {
             let proxy = self.proxy_url.clone();
-            let (task_url, allow, platform) = (url.clone(), self.allow_private_network, self.platform);
+            let (task_url, allow, platform, family) = (url.clone(), self.allow_private_network, self.platform, self.family);
             let added = crate::client::on_net_runtime(async move {
-                fetch_missing_intermediates(&task_url, proxy.as_deref(), allow, platform).await
+                fetch_missing_intermediates(&task_url, proxy.as_deref(), allow, platform, family).await
             }).await.unwrap_or(false);
             if !added {
                 return Ok(false);
@@ -512,7 +525,7 @@ impl StealthHttpClient {
         }
         if self.generation() < fetched_generation() {
             let generation = fetched_generation();
-            let rebuilt = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform)?;
+            let rebuilt = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform, self.family)?;
             if let Ok(mut slot) = self.rebuilt.lock() {
                 *slot = (Some(rebuilt), generation);
             }
@@ -573,8 +586,15 @@ impl StealthHttpClient {
     /// Overrides the emulation's User-Agent for every request (`--user-agent`),
     /// with `sec-ch-ua`/`sec-ch-ua-platform` derived from it. `None` keeps the
     /// Chrome145 emulation UA and hints of the chosen platform untouched.
+    /// rbrowser: an Edge or Firefox User-Agent also gets that browser's handshake.
     pub fn with_user_agent(mut self, user_agent: Option<String>) -> Self {
-        self.user_agent_hints = user_agent.as_deref().map(chrome_client_hints);
+        let family = user_agent.as_deref().map_or(BrowserFamily::Chrome, BrowserFamily::from_user_agent);
+        if family != self.family {
+            self.family = family;
+            self.rebuilt = std::sync::Mutex::new((None, fetched_generation()));
+            self.client = Self::build_client(self.proxy_url.as_deref(), self.allow_private_network, self.platform, family);
+        }
+        self.user_agent_hints = user_agent.as_deref().and_then(client_hints);
         self.user_agent = user_agent;
         self
     }
@@ -685,7 +705,7 @@ impl StealthHttpClient {
             let mut req = self.client()?.request(method.clone(), current_url.as_str());
 
             req = req
-                .header("accept", request.accept())
+                .header("accept", self.family.accept(request.accept()))
                 .header("sec-fetch-site", request_fetch_site(&request, &current_url, redirect_tainted))
                 .header("sec-fetch-mode", request.mode.header_value())
                 .header("sec-fetch-dest", request.destination());
@@ -721,7 +741,7 @@ impl StealthHttpClient {
             let effective_headers = supplied.unwrap_or(&extra_headers);
             let header_ua = effective_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str());
             if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-                let computed_hints = header_ua.map(chrome_client_hints);
+                let computed_hints = header_ua.and_then(client_hints);
                 req = req.header("user-agent", ua);
                 if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
                     if !effective_headers.keys().any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
@@ -933,7 +953,7 @@ impl StealthHttpClient {
         let header_ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str())
             .or_else(|| extra_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()));
         if let Some(ua) = header_ua.or(self.user_agent.as_deref()) {
-            let computed_hints = header_ua.map(chrome_client_hints);
+            let computed_hints = header_ua.and_then(client_hints);
             req = req.header("user-agent", ua);
             if let Some((sec_ch_ua, sec_ch_ua_platform)) = computed_hints.as_ref().or(self.user_agent_hints.as_ref()) {
                 if !headers.keys().chain(extra_headers.keys()).any(|name| name.eq_ignore_ascii_case("sec-ch-ua")) {
@@ -947,6 +967,9 @@ impl StealthHttpClient {
         // rbrowser: `header()` appends; the request's own headers replace the extra ones, and both the defaults.
         for supplied in [&*extra_headers, headers] {
             req = req.headers(header_map(supplied.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("user-agent")))?);
+        }
+        if let Some((_, accept)) = headers.iter().find(|(k, v)| k.eq_ignore_ascii_case("accept") && self.family.accept(v) != v.as_str()) {
+            req = req.headers(header_map([(&"accept".to_string(), &self.family.accept(accept).to_string())].into_iter())?);
         }
         drop(extra_headers);
         if !body.is_empty() {
@@ -1182,7 +1205,7 @@ mod tests {
         ];
         let hints = [
             "\"Not_A Brand\";v=\"8\", \"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\"",
-            "\"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\", \"Chromium\";v=\"130\"",
+            "\"Chromium\";v=\"130\", \"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\"",
             "\"Chromium\";v=\"140\", \"Not=A?Brand\";v=\"24\", \"Google Chrome\";v=\"140\"",
         ];
         let platforms = ["\"Windows\"", "\"macOS\"", "\"Linux\""];
@@ -1218,6 +1241,58 @@ mod tests {
                     assert_eq!(values, vec![expected], "{name}: scripted={scripted}, override={override_mode}: {wire}");
                 }
             }
+        }
+    }
+
+    /// rbrowser: the vendored profiles hold the headers real browsers send.
+    #[test]
+    fn client_hints_match_real_browsers() {
+        let real = include_str!("../../../vendor/wreq-util/src/emulate/profile/chrome.rs");
+        for major in 140..=148 {
+            for (brand, suffix) in [("Google Chrome", String::new()), ("Microsoft Edge", format!(" Edg/{major}.0.0.0"))] {
+                let ua = format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36{suffix}");
+                let (hint, platform) = crate::client::client_hints(&ua).unwrap();
+                assert!(hint.contains(brand), "{major}: {hint}");
+                // The table's older Edge rows are not what Edge sent (one lacks its closing quote).
+                assert!(brand == "Microsoft Edge" && major < 147 || real.contains(&format!("r#\"{hint}\"#")), "{major}: {hint}");
+                assert_eq!(platform, "\"Windows\"");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_and_firefox_user_agents_get_that_browsers_headers() {
+        let edge = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0";
+        let firefox = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:151.0) Gecko/20100101 Firefox/151.0";
+        for (ua, scripted) in [(edge, false), (edge, true), (firefox, false), (firefox, true)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut bytes = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let n = Read::read(&mut socket, &mut bytes).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&bytes[..n]);
+                }
+                Write::write_all(&mut socket, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                String::from_utf8(request).unwrap()
+            });
+            let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true).with_user_agent(Some(ua.into()));
+            // What a page's iframe load passes on (ops.rs page_fetch_metadata).
+            let accept = [("accept".to_string(), crate::stealth_platform::CHROME_ACCEPT_DOCUMENT.to_string())].into();
+            if scripted { client.send_single("GET", &url, &accept, &[], true, true).await.unwrap(); } else { client.fetch(&url).await.unwrap(); }
+            let wire = server.join().unwrap();
+            let values = |name: &str| wire.lines().filter_map(|line| line.split_once(": "))
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value.to_string()).collect::<Vec<_>>();
+            assert_eq!(values("user-agent"), [ua], "{wire}");
+            assert_eq!(values("accept").len(), 1, "{wire}");
+            let firefox = ua == firefox;
+            assert_eq!(values("accept")[0].contains("signed-exchange"), !firefox, "{wire}");
+            assert_eq!(values("accept-language"), [if firefox { "en-US,en;q=0.5" } else { "en-US,en;q=0.9" }], "{wire}");
+            assert_eq!(wire.to_ascii_lowercase().contains("sec-ch-ua"), !firefox, "{wire}");
+            assert_eq!(wire.contains("Microsoft Edge"), !firefox, "{wire}");
         }
     }
 
@@ -1576,6 +1651,7 @@ mod tests {
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             platform: StealthPlatform::Windows,
+            family: crate::BrowserFamily::Chrome,
             user_agent: None,
             user_agent_hints: None,
         };

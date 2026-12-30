@@ -3,6 +3,8 @@
 use crate::addons::{Addons, Kind};
 use crate::bookmarks::Bookmarks;
 use crate::intercept::Interceptor;
+use crate::edge_view::{self, EdgeEvent, EdgeView};
+use crate::identity::Identity;
 use crate::settings::Settings;
 use crate::theme::{ACCENT, FIELD_BG, TEXT};
 use crate::cdp::{Cdp, Incoming};
@@ -28,6 +30,8 @@ const BUTTON_HOVER: Color32 = Color32::from_rgb(0x52, 0x52, 0x5e);
 const CAPTION_W: f32 = 46.0;
 /// Title-bar space that tabs never take, so the window can always be dragged.
 const GRAB_W: f32 = 48.0;
+/// Width of the window's resize border.
+const EDGE: f32 = 5.0;
 const TEXT_DIM: Color32 = Color32::from_rgb(0x8f, 0x8f, 0x9d);
 
 const NEW_TAB_TITLE: &str = "New Tab";
@@ -39,6 +43,7 @@ struct Tab {
     title: String,
     url: String,
     /// URL to open once the tab is attached.
+    /// Where the tab is going: ahead of `url` until the page commits.
     initial_url: String,
     /// A form POST to submit to `initial_url` (its Page.navigate parameters), sent once.
     initial_post: Option<serde_json::Map<String, Value>>,
@@ -63,6 +68,23 @@ struct Tab {
     idle_bonus: Duration,
     /// Unloaded: no engine page; selecting the tab opens `initial_url` again.
     discarded: bool,
+    /// The browser the tab says it is.
+    identity: Identity,
+    /// The tab runs in the real Edge engine and has no page in ours.
+    edge: Option<EdgeView>,
+}
+
+impl Tab {
+    fn destination(&self) -> &str {
+        if matches!(self.initial_url.as_str(), "" | "about:blank") { &self.url } else { &self.initial_url }
+    }
+}
+
+/// What the tab's right-click menu offers.
+#[derive(Clone, Copy, PartialEq)]
+enum TabAction {
+    Identify(Identity),
+    RealEdge(bool),
 }
 
 enum Pending {
@@ -100,6 +122,7 @@ pub struct BrowserApp {
     viewport_changed: Instant,
     scale: f32,
     page_id: egui::Id,
+    page_rect: Rect,
     buttons_down: u32,
     last_press: Option<(Instant, Pos2, PointerButton, u32)>,
     fatal: Option<String>,
@@ -122,6 +145,8 @@ pub struct BrowserApp {
     bookmarks_menu_open: bool,
     updater: crate::updater::UpdateManager,
     update_dismissed: Option<String>,
+    /// Our window's handle, the parent of Edge tabs, and what repaints it; `None` in tests without a window.
+    window: Option<(isize, egui::Context)>,
 }
 
 impl BrowserApp {
@@ -142,6 +167,7 @@ impl BrowserApp {
             viewport_changed: Instant::now(),
             scale: 1.0,
             page_id: egui::Id::unique("page"),
+            page_rect: Rect::NOTHING,
             buttons_down: 0,
             last_press: None,
             fatal: None,
@@ -164,6 +190,7 @@ impl BrowserApp {
             bookmarks_menu_open: false,
             updater: crate::updater::UpdateManager::new(),
             update_dismissed: None,
+            window: None,
         };
         app.cdp.send("Target.setDiscoverTargets", json!({ "discover": true }), None);
         app.new_tab(start_url.unwrap_or_else(|| "about:blank".into()));
@@ -175,7 +202,7 @@ impl BrowserApp {
         self.next_key += 1;
         let id = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
         self.pending.insert(id, Pending::Create(key));
-        self.tabs.push(new_tab_state(key, None, url));
+        self.tabs.push(new_tab_state(key, None, url, self.settings.identify_as));
         self.activate(self.tabs.len() - 1);
         self.url_focus_request = self.tabs[self.active].initial_url == "about:blank";
     }
@@ -219,6 +246,145 @@ impl BrowserApp {
         self.bookmarks.toggle(&title, &url);
     }
 
+    /// Like `new_tab`, for a page opened from tab `from`: the same browser as that one.
+    fn new_tab_from(&mut self, url: String, from: Option<usize>) {
+        let parent = from.and_then(|i| self.tabs.get(i)).map(|t| (t.identity, t.edge.is_some()));
+        self.new_tab(url);
+        if let Some((identity, edge)) = parent {
+            self.tabs[self.active].identity = identity;
+            if edge {
+                self.set_real_edge(self.active, true);
+            }
+        }
+    }
+
+    fn tab_action(&mut self, index: usize, action: TabAction) {
+        match action {
+            TabAction::Identify(identity) => {
+                let tab = &mut self.tabs[index];
+                if tab.identity == identity {
+                    return;
+                }
+                tab.identity = identity;
+                if let Some(s) = tab.session.clone() {
+                    self.identify(index, &s);
+                    let tab = &self.tabs[index];
+                    match tab.destination() {
+                        "" | "about:blank" => {}
+                        url if url == tab.url => drop(self.cdp.send("Page.reload", json!({}), Some(&s))),
+                        url => drop(self.cdp.send("Page.navigate", json!({ "url": url }), Some(&s))),
+                    }
+                }
+            }
+            TabAction::RealEdge(on) => self.set_real_edge(index, on),
+        }
+    }
+
+    fn identify(&self, index: usize, session: &str) {
+        self.cdp.send("Emulation.setUserAgentOverride", json!({ "userAgent": self.tabs[index].identity.user_agent() }), Some(session));
+    }
+
+    /// Moves a tab to the real Edge engine or back; the page loads anew there.
+    fn set_real_edge(&mut self, index: usize, on: bool) {
+        if self.tabs[index].edge.is_some() == on {
+            return;
+        }
+        if !on {
+            // As after unloading: the page is opened when the tab is selected.
+            let tab = &mut self.tabs[index];
+            tab.initial_url = tab.destination().to_string();
+            (tab.edge, tab.discarded, tab.loading) = (None, true, false);
+            if index == self.active {
+                self.revive(index);
+            }
+            return;
+        }
+        let Some((window, ctx)) = self.window.clone() else { return };
+        self.discard(index);
+        let dir = self.profile.clone().unwrap_or_else(|| std::env::temp_dir().join("rbrowser")).join("edge");
+        let tab = &mut self.tabs[index];
+        let url = if tab.initial_url.is_empty() { "about:blank" } else { &tab.initial_url };
+        tab.edge = Some(EdgeView::new(window, &dir, url, &ctx));
+        (tab.discarded, tab.texture, tab.initial_post) = (false, None, None);
+        tab.layers.clear();
+    }
+
+    /// Opens the engine page of an unloaded tab.
+    fn revive(&mut self, index: usize) {
+        if std::mem::take(&mut self.tabs[index].discarded) {
+            let id = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
+            self.pending.insert(id, Pending::Create(self.tabs[index].key));
+        }
+    }
+
+    fn restart_edge(&mut self) {
+        self.tabs[self.active].edge = None;
+        self.set_real_edge(self.active, true);
+    }
+
+    fn active_edge(&self) -> Option<&EdgeView> {
+        self.tabs.get(self.active)?.edge.as_ref()
+    }
+
+    /// Takes over what happened in the Edge tabs since the last frame.
+    fn pump_edge(&mut self, ctx: &egui::Context) {
+        let mut happened = Vec::new();
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(edge) = &tab.edge else { continue };
+            (tab.title, tab.loading) = (edge.title(), edge.loading());
+            let url = edge.url();
+            if tab.url != url {
+                (tab.initial_url, tab.url) = (url.clone(), url);
+                if i == self.active && !self.url_focus_request && !self.url_edited {
+                    self.url_text = display_url(&tab.url);
+                }
+            }
+            happened.extend(edge.take_events().into_iter().map(|e| (tab.key, e)));
+        }
+        for (key, event) in happened {
+            let Some(index) = self.tabs.iter().position(|t| t.key == key) else { continue };
+            match event {
+                EdgeEvent::NewTab(url) => self.new_tab_from(url, Some(index)),
+                EdgeEvent::Close => self.close_tab(index),
+                EdgeEvent::Focused if index == self.active => ctx.memory_mut(|m| m.request_focus(self.page_id)),
+                EdgeEvent::Focused => {}
+                EdgeEvent::Shortcut(key, modifiers) => {
+                    if let (Key::L | Key::F6, Some((window, _))) = (key, &self.window) {
+                        edge_view::focus_window(*window); // typing goes to the address bar
+                    }
+                    ctx.input_mut(|i| i.events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }));
+                }
+            }
+        }
+    }
+
+    /// Lays the selected Edge tab over the page area. It is a window of its own, so whatever of ours
+    /// lies over the page would be behind it: the page hides while a menu or window is open there.
+    fn place_edge(&mut self, ctx: &egui::Context) {
+        let mut page = self.page_rect;
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            // The window is resized by its edges, which must stay ours.
+            (page.min.x, page.max) = (page.min.x + EDGE, page.max - vec2(EDGE, EDGE));
+        }
+        let covered = ctx.memory(|m| m.areas().visible_layer_ids().into_iter()
+            .filter(|l| matches!(l.order, egui::Order::Middle | egui::Order::Foreground))
+            .any(|l| m.area_rect(l.id).is_some_and(|r| r.intersects(page))));
+        let (scale, window_pos) = (ctx.pixels_per_point(), ctx.input(|i| i.viewport().outer_rect).map(|r| r.min));
+        let (clicked_ours, mut back_to_page) = ctx.input(|i| (i.pointer.any_pressed(), i.pointer.any_released()));
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            let Some(edge) = &mut tab.edge else { continue };
+            back_to_page |= edge.place(page, scale, i == self.active && !covered && edge.error().is_none(), window_pos);
+            if let (true, true, Some((window, _))) = (i == self.active, clicked_ours, &self.window) {
+                edge_view::focus_window(*window); // the click was on our part of the window
+            }
+        }
+        // After the loop: hiding another tab takes the keyboard.
+        let typing_elsewhere = self.url_focus_request || ctx.memory(|m| m.focused()).is_some_and(|id| id != self.page_id);
+        if let (true, false, false, Some(edge)) = (back_to_page, covered, typing_elsewhere, self.active_edge()) {
+            edge.focus();
+        }
+    }
+
     fn close_tab(&mut self, index: usize) {
         let tab = self.tabs.remove(index);
         if let Some(s) = &tab.session {
@@ -258,11 +424,7 @@ impl BrowserApp {
         }
         self.active = index;
         (self.tabs[index].last_active, self.tabs[index].idle_bonus) = (Instant::now(), Duration::ZERO);
-        if self.tabs[index].discarded {
-            self.tabs[index].discarded = false;
-            let id = self.cdp.send("Target.createTarget", json!({ "url": "about:blank" }), None);
-            self.pending.insert(id, Pending::Create(self.tabs[index].key));
-        }
+        self.revive(index);
         let tab = &self.tabs[index];
         self.url_text = display_url(&tab.url);
         self.url_edited = false;
@@ -307,6 +469,15 @@ impl BrowserApp {
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.initial_url = url.clone();
         }
+        if let Some(edge) = self.active_edge() {
+            if edge.error().is_some() {
+                return self.restart_edge();
+            }
+            edge.navigate(&url);
+            edge.focus();
+            self.focus_page_later();
+            return;
+        }
         self.send_active("Page.navigate", json!({ "url": url }));
         self.focus_page_later();
     }
@@ -317,13 +488,22 @@ impl BrowserApp {
 
     fn go_history(&self, delta: isize) {
         let Some(tab) = self.tabs.get(self.active) else { return };
+        if let Some(edge) = &tab.edge {
+            return edge.go(delta);
+        }
         let target = tab.history_index as isize + delta;
         if let Some(&entry) = usize::try_from(target).ok().and_then(|i| tab.history.get(i)) {
             self.send_active("Page.navigateToHistoryEntry", json!({ "entryId": entry }));
         }
     }
 
-    fn reload_or_stop(&self) {
+    fn reload_or_stop(&mut self) {
+        if let Some(edge) = self.active_edge() {
+            if edge.error().is_none() {
+                return edge.reload_or_stop();
+            }
+            return self.restart_edge();
+        }
         let loading = self.tabs.get(self.active).is_some_and(|t| t.loading);
         self.send_active(if loading { "Page.stopLoading" } else { "Page.reload" }, json!({}));
     }
@@ -378,8 +558,8 @@ impl BrowserApp {
                     self.fatal = Some(format!("Could not open a tab: {}", v["error"]));
                     return;
                 };
-                let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key) else {
-                    // Closed before the engine answered.
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.key == key && t.edge.is_none() && t.target_id.is_none()) else {
+                    // Closed, or moved to Edge, before the engine answered.
                     self.cdp.send("Target.closeTarget", json!({ "targetId": target }), None);
                     return;
                 };
@@ -393,6 +573,7 @@ impl BrowserApp {
                 for method in ["Page.enable", "Runtime.enable"] {
                     self.cdp.send(method, json!({}), Some(&session));
                 }
+                self.identify(index, &session);
                 // Before the first navigation, so add-ons see the first page too.
                 self.setup_addons(index, &session);
                 if self.viewport != (0, 0) {
@@ -461,7 +642,8 @@ impl BrowserApp {
             "Page.windowOpen" => {
                 // A noopener window (target=_blank link, window.open with noopener): a new tab of its own.
                 if let Some(url) = params["url"].as_str() {
-                    self.new_tab(url.to_string());
+                    let from = self.tabs.iter().position(|t| t.session.as_deref() == Some(session.as_str()));
+                    self.new_tab_from(url.to_string(), from);
                     // A form POST (target=_blank) is submitted in the new tab.
                     let post: serde_json::Map<String, Value> = ["__method", "__body", "__bodyBase64", "__contentType", "__initiator"].into_iter()
                         .filter_map(|key| params.get(key).map(|value| (key.to_string(), value.clone()))).collect();
@@ -477,7 +659,10 @@ impl BrowserApp {
                 if info["type"] == "page" && info["openerId"].is_string() && self.tab_by_target(&target).is_none() {
                     let key = self.next_key;
                     self.next_key += 1;
-                    self.tabs.push(new_tab_state(key, Some(target.clone()), String::new()));
+                    // The engine opened it as the same browser as its opener.
+                    let opener = info["openerId"].as_str();
+                    let identity = self.tabs.iter().find(|t| t.target_id.as_deref() == opener).map_or(self.settings.identify_as, |t| t.identity);
+                    self.tabs.push(new_tab_state(key, Some(target.clone()), String::new(), identity));
                     self.attach(key, &target);
                     self.activate(self.tabs.len() - 1);
                 }
@@ -510,6 +695,9 @@ impl BrowserApp {
                     if main {
                         if let Some(url) = params["frame"]["url"].as_str().or(params["url"].as_str()) {
                             tab.url = url.to_string();
+                            if url != "about:blank" {
+                                tab.initial_url = tab.url.clone();
+                            }
                         }
                     }
                     let (key, url) = (tab.key, tab.url.clone());
@@ -566,9 +754,7 @@ impl BrowserApp {
         if let Some(s) = tab.session.take() {
             self.interceptor.blocker.forget(&s);
         }
-        if !tab.url.is_empty() && tab.url != "about:blank" {
-            tab.initial_url = tab.url.clone();
-        }
+        tab.initial_url = tab.destination().to_string();
         tab.discarded = true;
         tab.loading = false;
         tab.loader_id = None;
@@ -972,6 +1158,7 @@ impl BrowserApp {
         let mut activate = None;
         let mut close = None;
         let mut add = false;
+        let mut action = None;
         ui.horizontal(|outer| {
             // The window buttons and a grab strip keep their place; tabs get the rest and clip.
             let tabs_w = (outer.available_width() - CAPTION_W * 3.0 - GRAB_W).max(0.0);
@@ -1010,6 +1197,12 @@ impl BrowserApp {
                     egui::FontId::proportional(13.0),
                     if selected { TEXT } else { TEXT_DIM.gamma_multiply(1.4) },
                 );
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Tab {}", i + 1)));
+                egui::Popup::context_menu(&resp).style(crate::theme::menu).show(|ui| {
+                    if let Some(chosen) = tab_menu(ui, tab, self.window.is_some() && edge_view::available()) {
+                        action = Some((i, chosen));
+                    }
+                });
                 if close_resp.clicked() || resp.middle_clicked() {
                     close = Some(i);
                 } else if resp.clicked() {
@@ -1021,6 +1214,9 @@ impl BrowserApp {
             grab_area(ui, rest);
             self.window_controls(outer);
         });
+        if let Some((i, action)) = action {
+            self.tab_action(i, action);
+        }
         if let Some(i) = close {
             self.close_tab(i);
         } else if let Some(i) = activate {
@@ -1059,7 +1255,6 @@ impl BrowserApp {
 
     /// Resizing from the window edges, which an undecorated window doesn't do by itself.
     fn resize_edges(&self, ctx: &egui::Context) {
-        const EDGE: f32 = 5.0;
         if ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             return;
         }
@@ -1086,7 +1281,8 @@ impl BrowserApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let (can_back, can_fwd, loading) = self.tabs.get(self.active).map_or((false, false, false), |t| {
-            (t.history_index > 0, t.history_index + 1 < t.history.len(), t.loading)
+            let (back, forward) = t.edge.as_ref().map_or((t.history_index > 0, t.history_index + 1 < t.history.len()), |e| e.history());
+            (back, forward, t.loading)
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1129,8 +1325,8 @@ impl BrowserApp {
                 self.url_edited = false;
                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                     let text = self.url_text.clone();
-                    self.navigate(&text);
                     ui.memory_mut(|m| m.request_focus(self.page_id));
+                    self.navigate(&text);
                 } else if let Some(t) = self.tabs.get(self.active) {
                     self.url_text = display_url(&t.url); // it may have changed while the user typed
                 }
@@ -1156,8 +1352,9 @@ impl BrowserApp {
             let session = self.tabs.get(self.active).and_then(|t| t.session.clone()).unwrap_or_default();
             let blocked = blocker.blocked_count(&session);
             let host = self.tabs.get(self.active).and_then(|t| url::Url::parse(&t.url).ok()?.host_str().map(String::from));
-            let active = blocker.enabled() && !host.as_deref().is_some_and(|h| blocker.site_allowed(h));
-            let tip = if active { format!("Ad blocker: {blocked} blocked on this page") } else { "Ad blocker is off here".into() };
+            let real_edge = self.active_edge().is_some();
+            let active = !real_edge && blocker.enabled() && !host.as_deref().is_some_and(|h| blocker.site_allowed(h));
+            let tip = if active { format!("Ad blocker: {blocked} blocked on this page") } else if real_edge { "The ad blocker and add-ons do not work in a real Edge tab".into() } else { "Ad blocker is off here".into() };
             let shield = icon_button(ui, if active { Icon::Shield } else { Icon::ShieldOff }, true, &tip);
             if active && blocked > 0 {
                 let r = shield.rect;
@@ -1366,6 +1563,7 @@ impl BrowserApp {
 
     fn page(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
+        self.page_rect = rect;
         let resp = ui.interact(rect, self.page_id, Sense::click_and_drag());
         if resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
             resp.request_focus();
@@ -1404,6 +1602,17 @@ impl BrowserApp {
         painter.rect_filled(rect, CornerRadius::ZERO, Color32::WHITE);
         if let Some(why) = &self.fatal {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, format!("The engine stopped: {why}"), egui::FontId::proportional(16.0), Color32::DARK_RED);
+            return;
+        }
+        if let Some(edge) = self.active_edge() {
+            // Seen while Edge starts, fails, or is hidden for a menu.
+            painter.rect_filled(rect, CornerRadius::ZERO, TOOLBAR_BG);
+            let text = match edge.error() {
+                Some(e) => format!("Edge could not show this page: {e}\nReload (F5) tries again."),
+                None if edge.ready() => String::new(),
+                None => "Starting Edge…".into(),
+            };
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(16.0), TEXT);
             return;
         }
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -1462,7 +1671,12 @@ impl eframe::App for BrowserApp {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        self.window = match frame.window_handle().map(|h| h.as_raw()) {
+            Ok(RawWindowHandle::Win32(h)) => Some((h.hwnd.get(), ui.ctx().clone())),
+            _ => None,
+        };
         self.show(ui);
     }
 
@@ -1553,6 +1767,7 @@ impl BrowserApp {
         self.poll_titles(&ctx);
         self.unload_idle_tabs();
         self.sync_addons();
+        self.pump_edge(&ctx);
         self.shortcuts(&ctx);
         self.resize_edges(&ctx);
 
@@ -1589,6 +1804,8 @@ impl BrowserApp {
             });
         }
 
+        self.place_edge(&ctx);
+
         let title = match self.tabs.get(self.active) {
             Some(t) if !t.title.is_empty() => format!("{} — rBrowser", t.title),
             _ => "rBrowser".to_string(),
@@ -1616,7 +1833,7 @@ const UNLOAD_CHECK: &str = "(() => {
   return { media, form };
 })()";
 
-fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Tab {
+fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String, identity: Identity) -> Tab {
     Tab {
         key,
         target_id,
@@ -1638,7 +1855,34 @@ fn new_tab_state(key: u64, target_id: Option<String>, initial_url: String) -> Ta
         last_active: Instant::now(),
         idle_bonus: Duration::ZERO,
         discarded: false,
+        identity,
+        edge: None,
     }
+}
+
+/// A tab's right-click menu.
+fn tab_menu(ui: &mut egui::Ui, tab: &Tab, edge_available: bool) -> Option<TabAction> {
+    let mut action = None;
+    let real_edge = tab.edge.is_some();
+    ui.set_min_width(230.0);
+    ui.weak("Identify as");
+    for identity in Identity::ALL {
+        if ui.add_enabled(!real_edge, egui::RadioButton::new(!real_edge && tab.identity == identity, identity.label())).clicked() {
+            action = Some(TabAction::Identify(identity));
+        }
+    }
+    ui.separator();
+    let mut on = real_edge;
+    let real = ui.add_enabled(edge_available, egui::Checkbox::new(&mut on, "Use the real Edge engine"));
+    let real = real.on_disabled_hover_text("Needs Microsoft's WebView2 runtime");
+    if real.on_hover_text("Separate cookies; no ad blocker or add-ons").changed() {
+        action = Some(TabAction::RealEdge(on));
+    }
+    ui.weak("The page is loaded again.");
+    if action.is_some() {
+        ui.close();
+    }
+    action
 }
 
 enum BookmarkAction {

@@ -5942,6 +5942,7 @@ async fn fetch_url_inner(
             for (name, value) in page_fetch_metadata(&destination, &mode, &page_origin, &document_url,
                 &target, &mut site_rank, has_accept) {
                 if !current_headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
+                    let value = if name == "accept" { obscura_net::BrowserFamily::from_user_agent(&user_agent).accept(&value) } else { &value };
                     req = req.header(name, value);
                 }
             }
